@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Build the firmware in the espressif/idf-rust container. The whole monorepo is mounted so
+# path dependencies (crates/voice-core) resolve; ESP-IDF itself is cached under firmware/.embuild.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+PROFILE="${PROFILE:-release}"
+docker run --rm \
+    -v "$ROOT":/project -w /project/firmware \
+    -v w7c-cargo-registry:/home/esp/.cargo/registry \
+    espressif/idf-rust:esp32s3_latest \
+    bash -lc ". ~/export-esp.sh && cargo build $( [ "$PROFILE" = release ] && echo --release ) $*"

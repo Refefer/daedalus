@@ -1,0 +1,6 @@
+# Name,     Type, SubType, Offset,   Size
+nvs,        data, nvs,     0x9000,   0xF7000
+phy_init,   data, phy,     0x100000, 0x1000
+factory,    app,  factory, 0x110000, 8M
+model,      data, spiffs,  ,         6M
+storage,    data, spiffs,  ,         2M

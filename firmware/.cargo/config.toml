@@ -1,0 +1,14 @@
+[build]
+target = "xtensa-esp32s3-espidf"
+
+[target.xtensa-esp32s3-espidf]
+linker = "ldproxy"
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32s3"
+# Keep ESP-IDF and its tools inside the project (survives container restarts via the mount).
+ESP_IDF_TOOLS_INSTALL_DIR = "workspace"

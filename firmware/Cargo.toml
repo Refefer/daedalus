@@ -1,0 +1,31 @@
+[package]
+name = "w7c-firmware"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Firmware for the Waveshare ESP32-S3-Touch-LCD-7C: local voice assistant"
+
+[[bin]]
+name = "w7c"
+path = "src/main.rs"
+harness = false
+
+[profile.release]
+opt-level = "s"
+debug = "line-tables-only"
+
+[profile.dev]
+debug = true
+opt-level = "z"
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+esp-idf-svc = "0.53"
+
+[build-dependencies]
+embuild = "0.33"
+
+[package.metadata.esp-idf-sys]
+esp_idf_version = "v5.5.6"
+esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]

@@ -1,0 +1,26 @@
+# Waveshare ESP32-S3-Touch-LCD-7C (values carried over from the working xiaozhi build)
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# Octal PSRAM, used for framebuffers, AFE buffers and large heap allocations
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=102400
+CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
+CONFIG_SPIRAM_RODATA=y
+
+# Console on USB-Serial-JTAG only: UART0's pins (43/44) are the I2S data/clock lines on this board
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Rust std needs a larger main task stack
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+CONFIG_FREERTOS_HZ=1000
+
+# The partition table is written by espflash at flash time (partitions.csv); the app finds
+# partitions by name at runtime, so the build keeps ESP-IDF's default table.
