@@ -1,6 +1,8 @@
 //! The UI thread: Slint on the RGB panel.
 
 mod bench;
+mod damage;
+mod line_copy;
 mod platform;
 
 use std::cell::RefCell;
@@ -53,9 +55,10 @@ pub fn run(lcd: Lcd, touch: Gt911) -> Result<()> {
         let stack_at = std::hint::black_box(&probe) as *const u32 as usize;
         let touch = s.last_touch_latency.map_or("-".to_string(), |d| format!("{} ms", d.as_millis()));
         let text = format!(
-            "render {:.1} ms, present {:.1} ms\ntouch to frame {touch}\ninternal RAM {free} KB (min {min_free} KB)\nstack left {stack_left} B at 0x{stack_at:08x}",
+            "render {:.1} ms, copy {:.1} ms, wait {:.1} ms\ntouch to frame {touch}\ninternal RAM {free} KB (min {min_free} KB)\nstack left {stack_left} B at 0x{stack_at:08x}",
             s.render_time.as_secs_f32() * 1000.0 / frames as f32,
-            s.present_time.as_secs_f32() * 1000.0 / frames as f32,
+            s.copy_time.as_secs_f32() * 1000.0 / frames as f32,
+            s.wait_time.as_secs_f32() * 1000.0 / frames as f32,
         );
         let [pressed, moved, released] = s.pointer;
         log::info!("{} fps | {} | pointer {pressed}/{moved}/{released}", s.frames, text.replace('\n', " | "));

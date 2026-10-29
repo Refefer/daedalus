@@ -1,5 +1,5 @@
-//! A Slint `Platform` for the 7C: the software renderer draws straight into the panel's PSRAM
-//! framebuffers (swapped on vsync), and GT911 reports become pointer events.
+//! A Slint `Platform` for the 7C: the software renderer draws into the panel's three PSRAM
+//! framebuffers (see `board::lcd` and `damage`), and GT911 reports become pointer events.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,19 +11,23 @@ use slint::platform::software_renderer::{LineBufferProvider, MinimalSoftwareWind
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{LogicalPosition, PhysicalSize, PlatformError};
 
-use crate::board::lcd::Lcd;
+use crate::board::lcd::{Lcd, REFRESH_PERIOD};
+
+use super::damage::{Copier, Rect};
+use super::line_copy::LineCopier;
 use crate::board::touch::{Gt911, Point};
 use crate::board::{LCD_HEIGHT, LCD_WIDTH};
 
 use super::bench::Bench;
 
-/// How the software renderer writes into the PSRAM framebuffer.
+/// How the software renderer writes into the PSRAM framebuffer. (Rendering straight into the
+/// framebuffer was measured too: slower than either, since every overdrawn pixel is a PSRAM write.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderMode {
-    /// Render directly into the framebuffer.
-    Framebuffer,
     /// Render each line into an internal-RAM buffer, then copy it into the framebuffer.
     Lines,
+    /// As `Lines`, with the copies done by a thread on core 0 while the next lines render.
+    LinesOffloaded,
 }
 
 /// Renders a line into internal RAM (the UI thread's stack), then copies it to the framebuffer.
@@ -43,6 +47,9 @@ impl LineBufferProvider for StagedLines<'_> {
     }
 }
 
+/// A frame that took less than this paces itself to the panel (see `run_event_loop`).
+const PACE_BELOW: Duration = REFRESH_PERIOD.saturating_sub(Duration::from_millis(3));
+
 /// Longest the loop sleeps when idle; also the touch polling interval.
 const IDLE_POLL: Duration = Duration::from_millis(10);
 
@@ -51,7 +58,10 @@ const IDLE_POLL: Duration = Duration::from_millis(10);
 pub struct Stats {
     pub frames: u32,
     pub render_time: Duration,
-    pub present_time: Duration,
+    /// Catching the target buffer up with the two frames it missed.
+    pub copy_time: Duration,
+    /// Waiting for a framebuffer the panel no longer reads.
+    pub wait_time: Duration,
     /// From reading a touch report to the first frame presented after it.
     pub last_touch_latency: Option<Duration>,
     pub touch_errors: u32,
@@ -77,7 +87,7 @@ pub struct EspPlatform {
 
 impl EspPlatform {
     pub fn new(lcd: Lcd, touch: Gt911, stats: Rc<RefCell<Stats>>, variant_hook: VariantHook) -> Self {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::SwappedBuffers);
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
         window.set_size(PhysicalSize::new(LCD_WIDTH as u32, LCD_HEIGHT as u32));
         Self { window, variant_hook, devices: RefCell::new(Devices { lcd, touch }), stats, start: Instant::now() }
     }
@@ -103,14 +113,21 @@ impl Platform for EspPlatform {
         let mut devices = self.devices.borrow_mut();
         let mut touching: Option<LogicalPosition> = None;
         let mut touch_seen: Option<Instant> = None;
-        psram_write_probe(&mut devices.lcd);
-        let mut mode = RenderMode::Framebuffer;
-        let mut bench = Some(Bench::new(&[
-            (RenderMode::Framebuffer, 0),
+        let full = Rect { x: 0, y: 0, w: LCD_WIDTH, h: LCD_HEIGHT };
+        // What the last two frames redrew (newest first); the buffers start out undefined.
+        let mut history: [Vec<Rect>; 2] = [vec![full], vec![full]];
+        let mut copier = Copier::default();
+        // How long the previous frame took to produce. Quick frames wait for the panel to show
+        // the previous one before starting (otherwise they outrun the 39 Hz panel and are thrown
+        // away unseen); slow frames run free, since waiting would halve their rate.
+        let mut last_frame_work = Duration::ZERO;
+        let line_copier = LineCopier::start().map_err(|e| PlatformError::Other(format!("line copier: {e:#}")))?;
+        let mut mode = RenderMode::LinesOffloaded;
+        // `--features scroll-bench`: scripted drags at boot, comparing render modes.
+        let mut bench = cfg!(feature = "scroll-bench").then(|| Bench::new(&[
             (RenderMode::Lines, 0),
-            (RenderMode::Lines, 1),
-            (RenderMode::Lines, 2),
-            (RenderMode::Lines, 3),
+            (RenderMode::LinesOffloaded, 0),
+            (RenderMode::LinesOffloaded, 1),
         ]));
         let set_variant = |v: i32| {
             if let Some(hook) = self.variant_hook.borrow().as_ref() {
@@ -171,35 +188,64 @@ impl Platform for EspPlatform {
 
             let mut rendered = false;
             self.window.draw_if_needed(|renderer| {
+                let lcd = &mut devices.lcd;
+                let waited = Instant::now();
+                if last_frame_work < PACE_BELOW {
+                    lcd.wait_until_shown();
+                }
+                let target = lcd.acquire();
                 let started = Instant::now();
-                let buffer = devices.lcd.back_buffer();
+                let buffer = lcd.pixels(target);
                 // SAFETY: Rgb565Pixel is #[repr(transparent)] over u16.
                 let pixels = unsafe {
                     std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<Rgb565Pixel>(), buffer.len())
                 };
                 let region = match mode {
-                    RenderMode::Framebuffer => renderer.render(pixels, LCD_WIDTH),
                     RenderMode::Lines => {
                         let lines = StagedLines { framebuffer: pixels, line: [Rgb565Pixel(0); LCD_WIDTH] };
                         renderer.render_by_line(lines)
                     }
+                    RenderMode::LinesOffloaded => {
+                        let mut frame = line_copier.frame(pixels);
+                        renderer.render_by_line(&mut frame)
+                    }
                 };
-                let dirty_px: u32 = region.iter().map(|(_, size)| size.width * size.height).sum();
-                let took = started.elapsed();
-                self.stats.borrow_mut().render_time += took;
+                let rendered_at = Instant::now();
+                let redrawn: Vec<Rect> = region
+                    .iter()
+                    .map(|(origin, size)| Rect {
+                        x: origin.x.max(0) as usize,
+                        y: origin.y.max(0) as usize,
+                        w: size.width as usize,
+                        h: size.height as usize,
+                    })
+                    .collect();
+
+                // Bring the rest of the target up to date from the newest frame.
+                let missed: Vec<Rect> = history.iter().flatten().copied().collect();
+                let (dst, src) = lcd.pixels_pair(target, lcd.shown());
+                copier.copy_except(dst, src, LCD_WIDTH, &missed, &redrawn);
+                let copied_at = Instant::now();
+
+                if let Err(e) = lcd.present(target) {
+                    log::error!("present failed: {e:#}");
+                }
+                last_frame_work = started.elapsed();
+                let dirty_px: u32 = redrawn.iter().map(|r| (r.w * r.h) as u32).sum();
+                history = [redrawn, std::mem::take(&mut history[0])];
+
+                let mut stats = self.stats.borrow_mut();
+                stats.wait_time += started - waited;
+                stats.render_time += rendered_at - started;
+                stats.copy_time += copied_at - rendered_at;
                 if let Some(b) = &mut bench {
-                    b.frame(took, dirty_px);
+                    b.frame(copied_at - started, dirty_px);
                 }
                 rendered = true;
             });
 
             if rendered {
-                let started = Instant::now();
-                if let Err(e) = devices.lcd.present() {
-                    log::error!("present failed: {e:#}");
-                }
                 let mut stats = self.stats.borrow_mut();
-                stats.present_time += started.elapsed();
                 stats.frames += 1;
                 if let Some(seen) = touch_seen.take() {
                     stats.last_touch_latency = Some(seen.elapsed());
@@ -210,33 +256,4 @@ impl Platform for EspPlatform {
             }
         }
     }
-}
-
-/// Times copying a full frame, line by line from internal RAM, into the (hidden) back buffer
-/// while the panel is scanning out: the PSRAM write bandwidth left for rendering.
-fn psram_write_probe(lcd: &mut Lcd) {
-    let line = [0u16; LCD_WIDTH];
-    let buffer = lcd.back_buffer();
-    let started = Instant::now();
-    for rows in buffer.chunks_exact_mut(LCD_WIDTH) {
-        rows.copy_from_slice(&line);
-    }
-    let elapsed = started.elapsed();
-    let bytes = (LCD_WIDTH * LCD_HEIGHT * 2) as f32;
-    log::info!(
-        "PSRAM write probe: full frame in {:.1} ms ({:.1} MB/s)",
-        elapsed.as_secs_f32() * 1000.0,
-        bytes / elapsed.as_secs_f32() / 1e6
-    );
-    let mut fill = [0u16; LCD_WIDTH];
-    let addr = fill.as_ptr() as usize;
-    // ESP32-S3 internal data RAM is 0x3FC88000..0x3FD00000; PSRAM is mapped at 0x3C000000+.
-    let internal = (0x3FC8_8000..0x3FD0_0000).contains(&addr);
-    log::info!("UI stack at 0x{addr:08x} (internal: {internal})");
-    let started = Instant::now();
-    for v in 0..LCD_HEIGHT as u16 {
-        fill.fill(v);
-        std::hint::black_box(&mut fill);
-    }
-    log::info!("internal RAM fill probe: frame-sized in {:.1} ms", started.elapsed().as_secs_f32() * 1000.0);
 }

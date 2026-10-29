@@ -1,10 +1,15 @@
-//! The 800x480 RGB565 parallel panel through ESP-IDF's esp_lcd RGB driver, with two framebuffers
-//! in PSRAM. Rendering goes into the back buffer; `present` hands it to the driver, which switches
-//! on the next vsync (no copy), and waits for that switch so the next frame never draws into the
-//! buffer being scanned out.
+//! The 800x480 RGB565 parallel panel through ESP-IDF's esp_lcd RGB driver, with three
+//! framebuffers in PSRAM. Frames are rendered into a free buffer and handed to the driver without
+//! waiting; the driver switches to the newest one at the end of the frame it is scanning.
+//!
+//! When is a buffer free again? The driver's bounce-buffer interrupt (core 0) reads which buffer
+//! to show next when it wraps at the end of a frame, and calls `on_frame_buf_complete` right
+//! after. A wrap that read the index just before our present can call back just after it, so the
+//! replaced buffer is only known to be unused after a wrap callback well after the present: the
+//! read-to-callback gap is about a microsecond, the margin is a millisecond.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use esp_idf_svc::sys::{self, esp};
@@ -19,21 +24,55 @@ const PIN_PCLK: i32 = 7;
 /// B3..B7, G2..G7, R3..R7
 const PIN_DATA: [i32; 16] = [14, 38, 18, 17, 10, 39, 0, 45, 9, 8, 21, 1, 2, 42, 41, 40];
 
-static VSYNC_COUNT: AtomicU32 = AtomicU32::new(0);
+/// The driver's maximum.
+pub const NUM_BUFFERS: usize = 3;
+/// A wrap this long after a present has seen it (see above).
+const WRAP_MARGIN_US: u32 = 1_000;
+/// Longer than any frame: a buffer replaced this long ago is unused even if wraps stopped.
+const STALE_US: u32 = 100_000;
+/// One refresh: (800 + 20 blanking) x (480 + 20 blanking) pixels at 16 MHz.
+pub const REFRESH_PERIOD: Duration = Duration::from_micros(25_625);
 
-unsafe extern "C" fn on_vsync(
+/// Low 32 bits of `esp_timer_get_time()` at the latest end-of-frame wrap.
+static LAST_WRAP_US: AtomicU32 = AtomicU32::new(0);
+
+fn now_us() -> u32 {
+    // SAFETY: plain timer read; usable from ISRs.
+    unsafe { sys::esp_timer_get_time() as u32 }
+}
+
+unsafe extern "C" fn on_frame_buf_complete(
     _panel: sys::esp_lcd_panel_handle_t,
     _data: *const sys::esp_lcd_rgb_panel_event_data_t,
     _ctx: *mut core::ffi::c_void,
 ) -> bool {
-    VSYNC_COUNT.fetch_add(1, Ordering::Release);
+    LAST_WRAP_US.store(now_us(), Ordering::Release);
     false
 }
 
+/// What the panel is doing with a framebuffer.
+#[derive(Clone, Copy, Debug)]
+enum Use {
+    /// Not read by the panel.
+    Free,
+    /// Shown, or queued to be shown.
+    Shown,
+    /// Replaced by a later present at this time; read until a wrap after it (see above).
+    Replaced { at_us: u32 },
+}
+
+/// Identifies one of the panel's framebuffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferId(usize);
+
 pub struct Lcd {
     panel: sys::esp_lcd_panel_handle_t,
-    buffers: [*mut u16; 2],
-    back: usize,
+    buffers: [*mut u16; NUM_BUFFERS],
+    uses: [Use; NUM_BUFFERS],
+    /// The buffer presented last (the driver shows buffer 0 from init), and when, if we
+    /// presented it.
+    shown: BufferId,
+    shown_at_us: Option<u32>,
 }
 
 // SAFETY: the panel and its framebuffers are only used from the thread that owns `Lcd`.
@@ -55,7 +94,7 @@ impl Lcd {
         config.timings.flags.set_pclk_active_neg(1);
         config.data_width = 16;
         config.bits_per_pixel = 16;
-        config.num_fbs = 2;
+        config.num_fbs = NUM_BUFFERS;
         config.bounce_buffer_size_px = LCD_WIDTH * 10;
         config.__bindgen_anon_1.dma_burst_size = 64;
         config.hsync_gpio_num = PIN_HSYNC;
@@ -69,31 +108,95 @@ impl Lcd {
         let mut panel = std::ptr::null_mut();
         // SAFETY: config is fully initialised.
         esp!(unsafe { sys::esp_lcd_new_rgb_panel(&config, &mut panel) }).context("creating the RGB panel")?;
-        let callbacks = sys::esp_lcd_rgb_panel_event_callbacks_t { on_vsync: Some(on_vsync), ..Default::default() };
+        let mut callbacks = sys::esp_lcd_rgb_panel_event_callbacks_t::default();
+        callbacks.__bindgen_anon_1.on_frame_buf_complete = Some(on_frame_buf_complete);
         // SAFETY: the callbacks struct is copied by the driver; the callback is 'static.
         esp!(unsafe { sys::esp_lcd_rgb_panel_register_event_callbacks(panel, &callbacks, std::ptr::null_mut()) })?;
         esp!(unsafe { sys::esp_lcd_panel_reset(panel) })?;
         esp!(unsafe { sys::esp_lcd_panel_init(panel) })?;
 
-        let mut fb0: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut fb1: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: the panel was created with num_fbs = 2.
-        esp!(unsafe { sys::esp_lcd_rgb_panel_get_frame_buffer(panel, 2, &mut fb0, &mut fb1) })?;
-        let lcd = Self { panel, buffers: [fb0.cast(), fb1.cast()], back: 1 };
-        log::info!("RGB panel ready: {LCD_WIDTH}x{LCD_HEIGHT}, framebuffers at {fb0:p} / {fb1:p}");
-        Ok(lcd)
+        let mut fbs: [*mut core::ffi::c_void; NUM_BUFFERS] = [std::ptr::null_mut(); NUM_BUFFERS];
+        let out = fbs.as_mut_ptr();
+        // SAFETY: the panel was created with num_fbs = NUM_BUFFERS; the variadic call takes one
+        // out-pointer per buffer, all within `fbs`.
+        esp!(unsafe { sys::esp_lcd_rgb_panel_get_frame_buffer(panel, NUM_BUFFERS as u32, out, out.add(1), out.add(2)) })?;
+        log::info!("RGB panel ready: {LCD_WIDTH}x{LCD_HEIGHT}, {NUM_BUFFERS} framebuffers at {fbs:?}");
+        let mut uses = [Use::Free; NUM_BUFFERS];
+        uses[0] = Use::Shown;
+        Ok(Self { panel, buffers: fbs.map(|fb| fb.cast()), uses, shown: BufferId(0), shown_at_us: None })
     }
 
-    /// The buffer to draw the next frame into.
-    pub fn back_buffer(&mut self) -> &mut [u16] {
+    /// The buffer holding the frame presented last.
+    pub fn shown(&self) -> BufferId {
+        self.shown
+    }
+
+    /// Waits until a buffer is no longer read by the panel, and returns it (preferring one that
+    /// was never shown, then the one replaced longest ago, so it holds the oldest frame).
+    pub fn acquire(&mut self) -> BufferId {
+        loop {
+            let wrap = LAST_WRAP_US.load(Ordering::Acquire);
+            let now = now_us();
+            let mut best: Option<(usize, u32)> = None; // (index, age in us; never shown = MAX)
+            for (i, used) in self.uses.iter().enumerate() {
+                let age = match *used {
+                    Use::Free => u32::MAX,
+                    Use::Shown => continue,
+                    Use::Replaced { at_us } => {
+                        let wrapped_after = wrap.wrapping_sub(at_us) as i32 > WRAP_MARGIN_US as i32;
+                        let age = now.wrapping_sub(at_us);
+                        if !wrapped_after && age < STALE_US {
+                            continue;
+                        }
+                        age
+                    }
+                };
+                if best.is_none_or(|(_, best_age)| age > best_age) {
+                    best = Some((i, age));
+                }
+            }
+            if let Some((i, _)) = best {
+                self.uses[i] = Use::Free;
+                return BufferId(i);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until the panel has picked up the frame presented last, so the next one isn't
+    /// presented over it before it was ever shown.
+    pub fn wait_until_shown(&self) {
+        let Some(at_us) = self.shown_at_us else { return };
+        loop {
+            let wrap = LAST_WRAP_US.load(Ordering::Acquire);
+            if wrap.wrapping_sub(at_us) as i32 > WRAP_MARGIN_US as i32 || now_us().wrapping_sub(at_us) >= STALE_US {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn pixels(&mut self, id: BufferId) -> &mut [u16] {
         // SAFETY: each framebuffer is WIDTH*HEIGHT u16s allocated by the driver for the panel's
-        // lifetime; the back buffer is not being scanned out (see `present`).
-        unsafe { std::slice::from_raw_parts_mut(self.buffers[self.back], LCD_WIDTH * LCD_HEIGHT) }
+        // lifetime; `&mut self` keeps this the only Rust reference.
+        unsafe { std::slice::from_raw_parts_mut(self.buffers[id.0], LCD_WIDTH * LCD_HEIGHT) }
     }
 
-    /// Show the back buffer from the next vsync, and wait until the switch has happened.
-    pub fn present(&mut self) -> Result<()> {
-        let before = VSYNC_COUNT.load(Ordering::Acquire);
+    /// Two buffers at once: (`dst` mutable, `src` shared). Panics if they are the same buffer.
+    pub fn pixels_pair(&mut self, dst: BufferId, src: BufferId) -> (&mut [u16], &[u16]) {
+        assert_ne!(dst, src, "a framebuffer can't be copied onto itself");
+        let len = LCD_WIDTH * LCD_HEIGHT;
+        // SAFETY: distinct, non-overlapping driver allocations (see `pixels`).
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(self.buffers[dst.0], len),
+                std::slice::from_raw_parts(self.buffers[src.0], len),
+            )
+        }
+    }
+
+    /// Queues `id` to be shown from the end of the frame being scanned; doesn't wait.
+    pub fn present(&mut self, id: BufferId) -> Result<()> {
         // SAFETY: passing one of the panel's own framebuffers makes the driver switch to it
         // instead of copying.
         esp!(unsafe {
@@ -103,14 +206,14 @@ impl Lcd {
                 0,
                 LCD_WIDTH as i32,
                 LCD_HEIGHT as i32,
-                self.buffers[self.back].cast(),
+                self.buffers[id.0].cast(),
             )
         })?;
-        let deadline = Instant::now() + Duration::from_millis(60);
-        while VSYNC_COUNT.load(Ordering::Acquire) == before && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        self.back ^= 1;
+        let now = now_us();
+        self.uses[self.shown.0] = Use::Replaced { at_us: now };
+        self.uses[id.0] = Use::Shown;
+        self.shown = id;
+        self.shown_at_us = Some(now);
         Ok(())
     }
 }
