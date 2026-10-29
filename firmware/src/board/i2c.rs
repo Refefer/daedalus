@@ -31,8 +31,7 @@ impl I2cBus {
         Ok(Self { handle })
     }
 
-    /// For C components that take the bus handle (the audio codecs, from S3).
-    #[allow(dead_code)]
+    /// For C components that take the bus handle (the audio codecs).
     pub fn raw(&self) -> sys::i2c_master_bus_handle_t {
         self.handle
     }

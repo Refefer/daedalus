@@ -3,6 +3,7 @@
 //! Pin assignments and init sequences are carried over from the working xiaozhi board code
 //! (xiaozhi-esp32/main/boards/waveshare/esp32-s3-touch-lcd-7c).
 
+pub mod codec;
 pub mod expander;
 pub mod i2c;
 pub mod lcd;

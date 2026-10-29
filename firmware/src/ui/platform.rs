@@ -124,11 +124,17 @@ impl Platform for EspPlatform {
         let line_copier = LineCopier::start().map_err(|e| PlatformError::Other(format!("line copier: {e:#}")))?;
         let mut mode = RenderMode::LinesOffloaded;
         // `--features scroll-bench`: scripted drags at boot, comparing render modes.
-        let mut bench = cfg!(feature = "scroll-bench").then(|| Bench::new(&[
-            (RenderMode::Lines, 0),
-            (RenderMode::LinesOffloaded, 0),
-            (RenderMode::LinesOffloaded, 1),
-        ]));
+        use crate::audio::{STAGE_AEC, STAGE_VAD, set_stages};
+        let mut bench = cfg!(feature = "scroll-bench").then(|| {
+            Bench::new(&[
+                (RenderMode::Lines, 0, "AFE full", || set_stages(STAGE_VAD | STAGE_AEC)),
+                (RenderMode::LinesOffloaded, 0, "AFE full", || set_stages(STAGE_VAD | STAGE_AEC)),
+                (RenderMode::LinesOffloaded, 0, "no VAD", || set_stages(STAGE_AEC)),
+                (RenderMode::LinesOffloaded, 0, "no VAD, no AEC", || set_stages(0)),
+                (RenderMode::Lines, 0, "no VAD, no AEC", || set_stages(0)),
+                (RenderMode::LinesOffloaded, 0, "AFE full", || set_stages(STAGE_VAD | STAGE_AEC)),
+            ])
+        });
         let set_variant = |v: i32| {
             if let Some(hook) = self.variant_hook.borrow().as_ref() {
                 hook(v);

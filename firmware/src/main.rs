@@ -1,19 +1,30 @@
 //! Waveshare ESP32-S3-Touch-LCD-7C firmware (M0/S2: display, touch and Slint spike).
 
+mod audio;
 mod board;
+mod task;
 mod ui;
 
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::hal::peripherals::Peripherals;
-use esp_idf_svc::hal::task::thread::ThreadSpawnConfiguration;
 use esp_idf_svc::sys;
 
+use board::codec::Codec;
 use board::expander::Expander;
 use board::i2c::I2cBus;
 use board::lcd::Lcd;
 use board::sdcard::{self, SdCard};
 use board::touch::Gt911;
+
+/// Logs free internal RAM (total and largest block) at an init step.
+pub fn internal_ram(step: &str) {
+    // SAFETY: plain heap queries.
+    let (free, largest) = unsafe {
+        (sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL), sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL))
+    };
+    log::info!("internal RAM after {step}: {} KB free, largest block {} KB", free / 1024, largest / 1024);
+}
 
 fn main() -> Result<()> {
     sys::link_patches();
@@ -49,17 +60,29 @@ fn main() -> Result<()> {
         }
     };
     let touch = Gt911::new(&bus, &mut expander)?;
+    internal_ram("touch + SD");
     let lcd = Lcd::new()?;
+    internal_ram("panel");
+    match Codec::new(&bus, 70).and_then(|codec| {
+        internal_ram("codec");
+        audio::start(codec)
+    }) {
+        Ok(()) => {}
+        Err(e) => log::error!("audio unavailable: {e:#}"),
+    }
+    internal_ram("audio threads");
     expander.set_backlight(80)?;
 
     // The UI renders on core 1: core 0 (where the panel was created) services the RGB driver's
     // bounce-buffer interrupt, which copies framebuffer lines out of PSRAM ~39 times a second.
     // The bus and expander stay alive in this frame while the UI thread runs.
-    ThreadSpawnConfiguration { name: Some(c"ui"), pin_to_core: Some(Core::Core1), ..Default::default() }.set()?;
-    let ui = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || ui::run(lcd, touch))?;
-    ThreadSpawnConfiguration::default().set()?;
-    match ui.join() {
-        Ok(result) => result,
-        Err(_) => anyhow::bail!("UI thread panicked"),
+    let ui = task::spawn(c"ui", Core::Core1, 5, task::Stack::Internal(24 * 1024), move || {
+        if let Err(e) = ui::run(lcd, touch) {
+            log::error!("UI stopped: {e:#}");
+        }
+    })?;
+    if ui.join().is_err() {
+        anyhow::bail!("UI thread panicked");
     }
+    Ok(())
 }

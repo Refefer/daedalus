@@ -38,3 +38,14 @@ slint-build = "1.18"
 [package.metadata.esp-idf-sys]
 esp_idf_version = "v5.5.6"
 esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]
+
+# Audio codecs (ES7210 mic ADC, ES8389 DAC) and Espressif's speech front end (AEC, VAD,
+# WakeNet), at the versions proven on this board by the xiaozhi firmware.
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_codec_dev", version = "~1.6.2" }
+
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp-sr", version = "==2.4.7" }
+
+[[package.metadata.esp-idf-sys.extra_components]]
+bindings_header = "components/bindings.h"

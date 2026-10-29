@@ -18,6 +18,8 @@ pub enum Action {
     SetMode(RenderMode),
     /// Switch the test screen's content (the `variant` property).
     Variant(i32),
+    /// Run a setup function for the next measurements, labelled in the log.
+    Setup(&'static str, fn()),
     Wait(Duration),
     Event(WindowEvent),
     Start,
@@ -29,6 +31,7 @@ pub struct Bench {
     waiting_until: Option<Instant>,
     measuring: Option<Measurement>,
     variant: i32,
+    label: &'static str,
 }
 
 struct Measurement {
@@ -39,11 +42,12 @@ struct Measurement {
 }
 
 impl Bench {
-    /// Runs every (mode, variant) pair: two drags each, down and up.
-    pub fn new(runs: &[(RenderMode, i32)]) -> Self {
+    /// Runs every (mode, variant, label, setup) entry: two drags each, down and up.
+    pub fn new(runs: &[(RenderMode, i32, &'static str, fn())]) -> Self {
         let mut actions = VecDeque::new();
         actions.push_back(Action::Wait(Duration::from_secs(3)));
-        for &(mode, variant) in runs {
+        for &(mode, variant, label, setup) in runs {
+            actions.push_back(Action::Setup(label, setup));
             actions.push_back(Action::SetMode(mode));
             actions.push_back(Action::Variant(variant));
             for round in 0..2 {
@@ -66,7 +70,7 @@ impl Bench {
                 actions.push_back(Action::Event(WindowEvent::PointerExited));
             }
         }
-        Self { actions, waiting_until: None, measuring: None, variant: 0 }
+        Self { actions, waiting_until: None, measuring: None, variant: 0, label: "" }
     }
 
     /// The next scripted step, if one is due. Called once per event-loop iteration.
@@ -80,6 +84,10 @@ impl Bench {
         loop {
             match self.actions.pop_front()? {
                 Action::SetMode(m) => *mode = m,
+                Action::Setup(label, setup) => {
+                    setup();
+                    self.label = label;
+                }
                 Action::Variant(v) => {
                     set_variant(v);
                     self.variant = v;
@@ -97,7 +105,8 @@ impl Bench {
                         let elapsed = m.started.elapsed();
                         let frames = m.frames.max(1);
                         log::info!(
-                            "bench {mode:?} variant {} {what}: {} frames in {} ms = {:.1} fps, render {:.1} ms/frame, dirty {} kpx/frame",
+                            "bench [{}] {mode:?} variant {} {what}: {} frames in {} ms = {:.1} fps, render {:.1} ms/frame, dirty {} kpx/frame",
+                            self.label,
                             self.variant,
                             m.frames,
                             elapsed.as_millis(),
