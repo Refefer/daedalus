@@ -4,7 +4,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PROFILE="${PROFILE:-release}"
-docker run --rm \
+# Local, untracked settings (Wi-Fi credentials etc.): firmware/local.env, KEY=VALUE lines.
+ENV_FILE="$ROOT/firmware/local.env"
+docker run --rm $( [ -f "$ENV_FILE" ] && echo --env-file "$ENV_FILE" ) \
     -v "$ROOT":/project -w /project/firmware \
     -v w7c-cargo-registry:/home/esp/.cargo/registry \
     espressif/idf-rust:esp32s3_latest \

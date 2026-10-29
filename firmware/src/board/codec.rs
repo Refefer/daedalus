@@ -2,6 +2,8 @@
 //! one duplex I2S port at 24 kHz. Setup follows the working xiaozhi 7C board code: the ES7210
 //! delivers the microphone on slot 0 and the DAC loopback (the echo reference) on slot 1.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use anyhow::{Result, bail};
 use esp_idf_svc::sys::{self, esp};
 
@@ -25,6 +27,24 @@ const MIC_GAIN_DB: f32 = 37.5;
 
 const DMA_DESC_NUM: u32 = 6;
 const DMA_FRAME_NUM: u32 = 240;
+
+/// Times the I2S receive queue overflowed: microphone audio lost because the capture thread
+/// didn't read in time (the S4 "audio deadline" check).
+static RX_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn on_rx_overflow(
+    _handle: sys::i2s_chan_handle_t,
+    _event: *mut sys::i2s_event_data_t,
+    _ctx: *mut core::ffi::c_void,
+) -> bool {
+    RX_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+    false
+}
+
+/// Microphone overflows since boot.
+pub fn rx_overflows() -> u32 {
+    RX_OVERFLOWS.load(Ordering::Relaxed)
+}
 
 fn channel_mask(channel: u16) -> u16 {
     1 << channel
@@ -203,6 +223,8 @@ fn duplex_i2s() -> Result<(sys::i2s_chan_handle_t, sys::i2s_chan_handle_t)> {
         tdm_cfg.gpio_cfg.dout = -1;
         tdm_cfg.gpio_cfg.din = PIN_DIN;
         esp!(sys::i2s_channel_init_tdm_mode(rx, &tdm_cfg))?;
+        let callbacks = sys::i2s_event_callbacks_t { on_recv_q_ovf: Some(on_rx_overflow), ..Default::default() };
+        esp!(sys::i2s_channel_register_event_callback(rx, &callbacks, std::ptr::null_mut()))?;
 
         esp!(sys::i2s_channel_enable(tx))?;
         esp!(sys::i2s_channel_enable(rx))?;

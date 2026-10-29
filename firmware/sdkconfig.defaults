@@ -11,22 +11,24 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
-CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=102400
+# Internal RAM held back for DMA and explicitly-internal allocations
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 
 # Console on USB-Serial-JTAG only: UART0's pins (43/44) are the I2S data/clock lines on this board
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 
-# Rust std needs a larger main task stack
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+# The main task only runs init and then waits for the UI thread
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_FREERTOS_HZ=1000
 
 # The partition table is written by espflash at flash time (partitions.csv); the app finds
 # partitions by name at runtime, so the build keeps ESP-IDF's default table.
 
-# RGB panel: larger data cache lines speed up PSRAM framebuffer reads (bounce-buffer copies)
-CONFIG_ESP32S3_DATA_CACHE_64KB=y
+# RGB panel: larger data cache lines speed up PSRAM framebuffer reads (bounce-buffer copies).
+# The cache stays 32 KB: 64 KB would take another 32 KB of internal SRAM.
+CONFIG_ESP32S3_DATA_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 
 # esp-idf-hal links ESP-IDF's legacy I2C driver, whose startup check aborts when the new
@@ -57,3 +59,25 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="/project/firmware/partitions.csv"
 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# Wi-Fi and TLS memory (buffer counts as in the xiaozhi build); Wi-Fi/lwIP buffers in PSRAM
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Wi-Fi code in flash/PSRAM rather than IRAM, which shares internal SRAM with the heap
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=3
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_TX_BA_WIN=6
+CONFIG_ESP_WIFI_RX_BA_WIN=3
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN=y
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
+CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=4096
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+
+# Static data (.bss) in PSRAM where allowed: lwIP's and Wi-Fi's move automatically; our own
+# statics opt in with EXT_RAM_BSS_ATTR-style placement. (From ~/Projects/ai-town, same board family.)
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+# ESP-IDF's C code (drivers, codecs, heap) at -O2 rather than the -Og debug default
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

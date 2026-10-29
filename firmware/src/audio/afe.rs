@@ -23,6 +23,8 @@ pub struct Fetched<'a> {
     pub audio: &'a [i16],
     pub speech: bool,
     pub wake_word: bool,
+    /// Free space left in the AFE's input ring, 0..=1: near 0 means fetching falls behind.
+    pub ring_free: f32,
 }
 
 fn model_name(name: *const core::ffi::c_char) -> String {
@@ -140,6 +142,7 @@ impl Afe {
                 audio: std::slice::from_raw_parts(result.data, len),
                 speech: result.vad_state == sys::vad_state_t_VAD_SPEECH,
                 wake_word: result.wakeup_state == sys::wakenet_state_t_WAKENET_DETECTED,
+                ring_free: result.ringbuff_free_pct,
             })
         }
     }

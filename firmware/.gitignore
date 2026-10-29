@@ -1,3 +1,6 @@
 /target
 /.embuild
 /workspace
+/local.env
+# editor swap files (may hold local.env contents)
+.*.sw?

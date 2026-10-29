@@ -14,7 +14,7 @@ use esp_idf_svc::hal::cpu::Core;
 
 use crate::task::{Stack, spawn, stack_left};
 
-use crate::board::codec::{Codec, SAMPLE_RATE};
+use crate::board::codec::{Codec, SAMPLE_RATE, rx_overflows};
 use afe::Afe;
 use resample::Resampler3to2;
 
@@ -66,6 +66,8 @@ fn capture(codec: &Codec, afe: &Afe) {
     let mut feed = Vec::with_capacity(afe.feed_samples() * 2);
     let mut levels = Levels::default();
     let mut failures = 0u32;
+    // Overflows before this point are from init, when nothing was reading yet.
+    let overflows_at_start = rx_overflows();
 
     loop {
         if let Err(e) = codec.read(&mut raw) {
@@ -82,7 +84,7 @@ fn capture(codec: &Codec, afe: &Afe) {
             mic_in.push(boosted);
             ref_in.push(frame[1]);
         }
-        levels.add(&mic_in, &ref_in);
+        levels.add(&mic_in, &ref_in, rx_overflows() - overflows_at_start);
         mic_rs.process(&mic_in, &mut mic_16k);
         ref_rs.process(&ref_in, &mut ref_16k);
 
@@ -108,6 +110,7 @@ fn speech(afe: &Afe, play: &Sender<Vec<i16>>) {
     // The AFE starts with every stage on; the first iteration applies STAGES.
     let mut stages = STAGE_VAD | STAGE_AEC;
     let mut listening_until: Option<Instant> = None;
+    let mut ring_free_min = 1f32;
     loop {
         let wanted = STAGES.load(Ordering::Relaxed);
         if wanted != stages {
@@ -118,8 +121,14 @@ fn speech(afe: &Afe, play: &Sender<Vec<i16>>) {
         }
         let Some(frame) = afe.fetch() else { continue };
         fetched += 1;
+        ring_free_min = ring_free_min.min(frame.ring_free);
         if fetched == 1 || fetched % 600 == 0 {
-            crate::internal_ram(&format!("{fetched} AFE fetches (speech stack left {} B)", stack_left()));
+            crate::internal_ram(&format!(
+                "{fetched} AFE fetches (ring free min {:.0}%, speech stack left {} B)",
+                ring_free_min * 100.0,
+                stack_left()
+            ));
+            ring_free_min = 1.0;
         }
         if frame.wake_word {
             wakes += 1;
@@ -177,7 +186,7 @@ struct Levels {
 }
 
 impl Levels {
-    fn add(&mut self, mic: &[i16], reference: &[i16]) {
+    fn add(&mut self, mic: &[i16], reference: &[i16], overflows: u32) {
         let started = *self.started.get_or_insert_with(Instant::now);
         for (&m, &r) in mic.iter().zip(reference) {
             self.mic_peak = self.mic_peak.max(m.saturating_abs());
@@ -188,10 +197,11 @@ impl Levels {
         if started.elapsed() >= Duration::from_secs(5) {
             let rms = (self.mic_sq / self.count.max(1) as f64).sqrt();
             log::info!(
-                "levels: mic peak {} rms {:.0}, reference peak {} | capture stack left {} B",
+                "levels: mic peak {} rms {:.0}, reference peak {} | mic overflows {} | capture stack left {} B",
                 self.mic_peak,
                 rms,
                 self.ref_peak,
+                overflows,
                 stack_left()
             );
             *self = Self::default();

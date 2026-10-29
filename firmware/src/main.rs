@@ -2,10 +2,12 @@
 
 mod audio;
 mod board;
+mod net;
 mod task;
 mod ui;
 
 use anyhow::Result;
+use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys;
@@ -20,10 +22,19 @@ use board::touch::Gt911;
 /// Logs free internal RAM (total and largest block) at an init step.
 pub fn internal_ram(step: &str) {
     // SAFETY: plain heap queries.
-    let (free, largest) = unsafe {
-        (sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL), sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL))
+    let (free, min, largest) = unsafe {
+        (
+            sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL),
+            sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_INTERNAL),
+            sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL),
+        )
     };
-    log::info!("internal RAM after {step}: {} KB free, largest block {} KB", free / 1024, largest / 1024);
+    log::info!(
+        "internal RAM after {step}: {} KB free (min {} KB), largest block {} KB",
+        free / 1024,
+        min / 1024,
+        largest / 1024
+    );
 }
 
 fn main() -> Result<()> {
@@ -34,6 +45,8 @@ fn main() -> Result<()> {
     let peripherals = Peripherals::take()?;
     let bus = I2cBus::new(board::I2C_SDA, board::I2C_SCL)?;
     let mut expander = Expander::new(&bus)?;
+    internal_ram("start");
+    let network = net::Network::init(peripherals.modem, EspSystemEventLoop::take()?)?;
     let pins = peripherals.pins;
     let _sdcard = match SdCard::mount(peripherals.spi2, pins.gpio12, pins.gpio11, pins.gpio13, &mut expander) {
         Ok((card, info)) => {
@@ -71,6 +84,9 @@ fn main() -> Result<()> {
         Err(e) => log::error!("audio unavailable: {e:#}"),
     }
     internal_ram("audio threads");
+    if let Some(network) = network {
+        network.start()?;
+    }
     expander.set_backlight(80)?;
 
     // The UI renders on core 1: core 0 (where the panel was created) services the RGB driver's

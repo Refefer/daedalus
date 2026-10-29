@@ -27,6 +27,7 @@ scroll-bench = []
 anyhow = "1"
 log = "0.4"
 esp-idf-svc = "0.53"
+embedded-svc = "0.29"
 slint = { version = "1.18", default-features = false, features = ["compat-1-2", "unsafe-single-threaded", "libm", "renderer-software"] }
 # Not slint/std: in 1.18 it enables system-font discovery (fontique, memmap2), which does not
 # build for ESP-IDF. Fonts are embedded at build time instead.
@@ -47,5 +48,7 @@ remote_component = { name = "espressif/esp_codec_dev", version = "~1.6.2" }
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/esp-sr", version = "==2.4.7" }
 
+# Our own C helpers (components/w7c_shim) and the extra bindings.
 [[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["components/w7c_shim"]
 bindings_header = "components/bindings.h"
