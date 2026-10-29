@@ -1,0 +1,6 @@
+target
+models
+.env
+.git
+*.wav
+**/__pycache__

@@ -1,0 +1,8 @@
+9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6  silero_vad.onnx
+a32b12d17bbbc309d0686fbbcc2987b5e9b8333a7da83fa6b089f0a2acd651ab  sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/encoder.int8.onnx
+b6bb64963457237b900e496ee9994b59294526439fbcc1fecf705b31a15c6b4e  sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/decoder.int8.onnx
+7946164367946e7f9f29a122407c3252b680dbae9a51343eb2488d057c3c43d2  sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/joiner.int8.onnx
+ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d  sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/tokens.txt
+b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11  kokoro-multi-lang-v1_0/model.onnx
+1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29  kokoro-multi-lang-v1_0/voices.bin
+6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425  kokoro-multi-lang-v1_0/tokens.txt

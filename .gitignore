@@ -1,0 +1,6 @@
+# Flash dumps contain Wi-Fi passwords and cloud credentials: never commit.
+/backup/
+/.venv/
+/.claude/
+# Generated from the firmware submodule; the submodule branch is the source of truth.
+/*.patch

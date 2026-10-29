@@ -1,0 +1,70 @@
+# Built-in defaults (compiled into the binary). Override any key in a config file passed
+# with --config, or with XZL_<SECTION>__<KEY> environment variables.
+# The LLM endpoint has no defaults: set LLM_BASE_URL and LLM_MODEL.
+
+[server]
+bind = "0.0.0.0:8090"
+models_dir = "/models"
+stt_workers = 1
+tts_workers = 1
+
+[llm]
+system_prompt = """You are a voice assistant on a small device with a screen and speaker. \
+Your replies are spoken aloud: answer in natural spoken English, usually one to three \
+sentences, with no markdown, lists, code or emoji. If you don't know something, say so briefly."""
+token_timeout = "30s"
+
+[stt]
+backend = "sherpa-transducer"
+encoder = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/encoder.int8.onnx"
+decoder = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/decoder.int8.onnx"
+joiner = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/joiner.int8.onnx"
+tokens = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/tokens.txt"
+model_type = "nemo_transducer"
+num_threads = 4
+
+[tts]
+backend = "sherpa-kokoro"
+model = "kokoro-multi-lang-v1_0/model.onnx"
+voices = "kokoro-multi-lang-v1_0/voices.bin"
+tokens = "kokoro-multi-lang-v1_0/tokens.txt"
+phonemizer = { espeak = { lang = "en-us" } }
+speaker_id = 3
+speed = 1.0
+num_threads = 8
+# Kokoro v1.0 voices in speaker-id order (from the model metadata); speaker_id 3 = af_heart
+voice_names = [
+    "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore", "af_nicole", "af_nova",
+    "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam",
+    "am_michael", "am_onyx", "am_puck", "am_santa", "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
+    "bm_daniel", "bm_fable", "bm_george", "bm_lewis", "ef_dora", "em_alex", "ff_siwis", "hf_alpha",
+    "hf_beta", "hm_omega", "hm_psi", "if_sara", "im_nicola", "jf_alpha", "jf_gongitsune", "jf_nezumi",
+    "jf_tebukuro", "jm_kumo", "pf_dora", "pm_alex", "pm_santa", "zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao",
+    "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang", "em_santa",
+]
+
+[vad]
+model = "silero_vad.onnx"
+threshold = 0.5
+min_silence = "600ms"
+min_speech = "250ms"
+max_speech = "30s"
+
+[conversation]
+greeting = "Yes?"
+llm_error_line = "Sorry, I can't reach the language model right now."
+no_answer_line = "Sorry, I don't have an answer for that."
+idle_timeout = "30s"
+history_turns = 20
+history_ttl = "10m"
+post_tts_guard = "300ms"
+barge_in = false
+ignore_transcripts = ["", "uh", "um", "hmm", "mm"]
+
+[gateway]
+enabled = true
+stt_model = "parakeet-tdt-0.6b-v2"
+tts_model = "kokoro-v1.0"
+max_upload_mb = 25
+max_audio = "10m"
+max_speech_chars = 4096

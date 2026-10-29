@@ -1,0 +1,17 @@
+services:
+  xzl:
+    build: .
+    image: xiaozhi-local-server:latest
+    # Host networking: devices on the LAN reach the server directly, and the container
+    # resolves LAN hostnames through the host's /etc/hosts.
+    network_mode: host
+    env_file: .env
+    restart: unless-stopped
+    volumes:
+      # Local time for the device clock and the LLM's date/time context.
+      - /etc/localtime:/etc/localtime:ro
+      # Optional: a config file layered over the defaults (then use the command below).
+      # - ./config.toml:/config.toml:ro
+      # Optional: extra models or Python backends referenced from config.toml.
+      # - ./models-extra:/models-extra:ro
+    # command: ["--config", "/config.toml", "serve"]

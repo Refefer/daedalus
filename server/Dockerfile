@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1.7
+
+# Speech models: their own stage and layer, so code changes don't re-download ~1 GB.
+FROM debian:bookworm-slim AS models
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl bzip2 \
+ && rm -rf /var/lib/apt/lists/*
+COPY scripts/fetch-models.sh scripts/models.sha256 /opt/fetch/
+RUN /opt/fetch/fetch-models.sh /models
+
+FROM rust:1.97.1-bookworm AS builder
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake python3-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock config.default.toml ./
+COPY src src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --features python \
+ && cp target/release/xzl /usr/local/bin/xzl
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl python3 libpython3.11 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --create-home --uid 10001 xzl
+COPY --from=models /models /models
+COPY --from=builder /usr/local/bin/xzl /usr/local/bin/xzl
+COPY python /app/python
+USER xzl
+ENV RUST_LOG=info
+EXPOSE 8090
+# Assumes the default bind port; adjust if you change XZL_SERVER__BIND.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=30s \
+    CMD curl -fsS http://127.0.0.1:8090/healthz || exit 1
+ENTRYPOINT ["xzl"]
+CMD ["serve"]

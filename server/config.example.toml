@@ -1,0 +1,106 @@
+# Example config file. Every key is optional: values here are layered over the built-in
+# defaults (config.default.toml), and environment variables override both.
+#   docker:  mount as /config.toml and run `xzl --config /config.toml serve`
+#   local:   xzl --config config.toml serve
+# Switching a section's `backend` replaces that section entirely, so list all of its keys.
+
+[server]
+# bind = "0.0.0.0:8090"
+# models_dir = "/models"            # relative model paths resolve against this
+# public_ws_url = "ws://192.168.8.254:8090/xiaozhi/v1/"   # default: from the OTA request's Host
+# device_token = "change-me"        # LAN-grade check of "Authorization: Bearer ..."
+# allowed_device_ids = ["aa:bb:cc:dd:ee:ff"]
+# stt_workers = 1
+# tts_workers = 1
+
+[llm]
+# base_url and model are required; usually set via LLM_BASE_URL / LLM_MODEL.
+# base_url = "http://localhost:PORT/v1"
+# model = "your-model-id"
+# api_key = ""
+# max_tokens = 300
+# temperature = 0.7
+# token_timeout = "30s"             # max wait for the first token and between tokens
+# system_prompt = """..."""
+
+# --- Speech to text -------------------------------------------------------------------
+[stt]
+# backend = "sherpa-transducer"     # NeMo Parakeet / Zipformer transducers
+# num_threads = 4
+
+# Whisper via sherpa-onnx (download a sherpa-onnx whisper export into models_dir):
+# backend = "sherpa-whisper"
+# encoder = "sherpa-onnx-whisper-small.en/small.en-encoder.int8.onnx"
+# decoder = "sherpa-onnx-whisper-small.en/small.en-decoder.int8.onnx"
+# tokens = "sherpa-onnx-whisper-small.en/small.en-tokens.txt"
+# language = "en"
+# num_threads = 4
+
+# A remote OpenAI-compatible transcription server:
+# backend = "openai-compatible"
+# base_url = "http://localhost:PORT/v1"
+# model = "<stt model id>"
+# api_key = ""
+# timeout = "60s"
+
+# Python (image is built with the `python` feature); see python/xzl_example/backends.py:
+# backend = "python"
+# module = "my_backends"
+# class = "MyStt"
+# python_path = ["/models-extra/python"]
+# options = { model_size = "small" }
+
+# --- Text to speech -------------------------------------------------------------------
+[tts]
+# backend = "sherpa-kokoro"
+# speaker_id = 3                    # Kokoro v1.0 voice index (0..53)
+# speed = 1.0                       # 0.25..4.0
+# num_threads = 8
+# phonemizer = { espeak = { lang = "en-us" } }
+# phonemizer = { lexicon = { path = "kokoro-multi-lang-v1_0/lexicon-us-en.txt", lang = "en-us" } }
+# voice_names = ["af_alloy", ...]   # speaker-id order; defaults to the 54 Kokoro v1.0 names
+
+# A remote OpenAI-compatible speech server:
+# backend = "openai-compatible"
+# base_url = "http://localhost:PORT/v1"
+# model = "<tts model id>"
+# voice = "<default voice>"
+# api_key = ""
+# timeout = "60s"
+
+# Piper / VITS voice exported for sherpa-onnx:
+# backend = "sherpa-vits"
+# model = "vits-piper-en_US-amy-medium/en_US-amy-medium.onnx"
+# tokens = "vits-piper-en_US-amy-medium/tokens.txt"
+# phonemizer = { espeak = { lang = "en-us" } }
+# speaker_id = 0
+# speed = 1.0
+# num_threads = 4
+
+# --- Turn taking ----------------------------------------------------------------------
+[vad]
+# threshold = 0.5
+# min_silence = "600ms"             # silence that ends an utterance
+# min_speech = "250ms"
+# max_speech = "30s"
+
+[conversation]
+# greeting = "Yes?"                 # spoken after the wake word; "" disables
+# idle_timeout = "30s"              # close the session after this long without speech
+# history_turns = 20
+# history_ttl = "10m"
+# post_tts_guard = "300ms"          # ignore the mic briefly after speaking (echo tail)
+# barge_in = false                  # let speech interrupt a reply
+# ignore_transcripts = ["", "uh", "um", "hmm", "mm"]
+# llm_error_line = "Sorry, I can't reach the language model right now."
+# no_answer_line = "Sorry, I don't have an answer for that."
+
+# --- OpenAI-compatible gateway (/v1) -----------------------------------------------------
+[gateway]
+# enabled = true
+# api_key = ""                      # set to require "Authorization: Bearer <key>" on /v1
+# stt_model = "parakeet-tdt-0.6b-v2" # ids listed in /v1/models
+# tts_model = "kokoro-v1.0"
+# max_upload_mb = 25
+# max_audio = "10m"
+# max_speech_chars = 4096
