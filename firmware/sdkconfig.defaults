@@ -24,3 +24,15 @@ CONFIG_FREERTOS_HZ=1000
 
 # The partition table is written by espflash at flash time (partitions.csv); the app finds
 # partitions by name at runtime, so the build keeps ESP-IDF's default table.
+
+# RGB panel: larger data cache lines speed up PSRAM framebuffer reads (bounce-buffer copies)
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+# esp-idf-hal links ESP-IDF's legacy I2C driver, whose startup check aborts when the new
+# i2c_master driver (used by board::i2c and the C codec/touch components) is also present.
+# Nothing here uses the legacy driver.
+CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y
+# Code runs from PSRAM (SPIRAM_FETCH_INSTRUCTIONS); a larger instruction cache keeps the
+# renderer's hot loops off the bus the panel DMA is reading framebuffers from.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y

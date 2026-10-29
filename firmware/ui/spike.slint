@@ -1,0 +1,77 @@
+// M0/S2 test screen: scrolling, a button, a continuous animation, colour-order swatches, stats.
+import { Button, ListView } from "std-widgets.slint";
+import "fonts/NotoSans-Regular.ttf";
+import "fonts/NotoSans-Bold.ttf";
+
+export component Spike inherits Window {
+    width: 800px;
+    height: 480px;
+    default-font-family: "Noto Sans";
+    background: #10141a;
+
+    in property <int> fps;
+    in property <string> stats;
+    // Benchmark variants: 0 ListView with text, 1 ListView without text,
+    // 2 bare Flickable with text, 3 bare Flickable without text.
+    in property <int> variant;
+    property <bool> row-text: root.variant == 0 || root.variant == 2;
+    property <int> taps;
+
+    HorizontalLayout {
+        padding: 16px;
+        spacing: 16px;
+
+        VerticalLayout {
+            width: 320px;
+            spacing: 12px;
+            Text { text: "Display spike"; font-size: 28px; font-weight: 700; color: white; }
+            Text { text: "\{root.fps} fps"; font-size: 22px; color: #9bd0ff; }
+            Text { text: root.stats; font-size: 16px; color: #aab4c4; wrap: word-wrap; }
+            HorizontalLayout {
+                height: 40px;
+                spacing: 8px;
+                Rectangle { background: #ff0000; }
+                Rectangle { background: #00ff00; }
+                Rectangle { background: #0000ff; }
+                Rectangle { background: #ffffff; }
+            }
+            Button {
+                text: "Tapped \{root.taps} times";
+                clicked => { root.taps += 1; }
+            }
+            Rectangle {
+                height: 56px;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    y: 8px;
+                    x: (parent.width - self.width) * (0.5 + 0.5 * sin(animation-tick() / 2000ms * 360deg));
+                    background: #ff8a00;
+                    border-radius: 8px;
+                }
+            }
+        }
+
+        if root.variant < 2: ListView {
+            // The platform delivers GT911 contacts as pointer events; since Slint 1.18 those only
+            // pan a Flickable when mouse drag panning is enabled. Every scrollable needs this.
+            mouse-drag-pan-enabled: true;
+            for i in 100: Rectangle {
+                height: 56px;
+                background: mod(i, 2) == 0 ? #1c2230 : #161b26;
+                if root.row-text: Text { x: 16px; text: "Row \{i + 1}: drag to scroll"; font-size: 20px; color: white; }
+            }
+        }
+
+        if root.variant >= 2: Flickable {
+            content-height: 100 * 56px;
+            VerticalLayout {
+                for i in 100: Rectangle {
+                    height: 56px;
+                    background: mod(i, 2) == 0 ? #1c2230 : #161b26;
+                    if root.row-text: Text { x: 16px; text: "Row \{i + 1}: drag to scroll"; font-size: 20px; color: white; }
+                }
+            }
+        }
+    }
+}

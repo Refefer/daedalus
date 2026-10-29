@@ -11,7 +11,8 @@ path = "src/main.rs"
 harness = false
 
 [profile.release]
-opt-level = "s"
+# The software renderer is CPU-bound; the 8 MB app partition has room for -O3.
+opt-level = 3
 debug = "line-tables-only"
 
 [profile.dev]
@@ -22,9 +23,13 @@ opt-level = "z"
 anyhow = "1"
 log = "0.4"
 esp-idf-svc = "0.53"
+slint = { version = "1.18", default-features = false, features = ["compat-1-2", "unsafe-single-threaded", "libm", "renderer-software"] }
+# Not slint/std: in 1.18 it enables system-font discovery (fontique, memmap2), which does not
+# build for ESP-IDF. Fonts are embedded at build time instead.
 
 [build-dependencies]
 embuild = "0.33"
+slint-build = "1.18"
 
 [package.metadata.esp-idf-sys]
 esp_idf_version = "v5.5.6"
