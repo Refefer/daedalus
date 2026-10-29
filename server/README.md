@@ -192,7 +192,7 @@ voice = "<default voice>"
 
 **Auth.** The gateway is open on the LAN by default. Set `XZL_GATEWAY__API_KEY` to require `Authorization: Bearer <key>` on `/v1`. Set `XZL_GATEWAY__ENABLED=false` to turn the gateway off; the device WebSocket path is unaffected either way.
 
-**Phase-2 device contract** (the on-device agent):
+**On-device agent.** The Waveshare 7C firmware now runs the agent itself against this gateway; see `xiaozhi-esp32/docs/on-device-agent.md` for the flow, tools and settings. The contract it relies on:
 1. The device cuts each utterance with its own VAD and POSTs it to `/audio/transcriptions` as 16 kHz mono WAV.
 2. It streams `/chat/completions` and splits the reply into sentences.
 3. For each sentence it requests `/audio/speech` with `response_format=opus`. That's the Ogg/Opus stream its demuxer already plays: OpusHead rate 24000, mono, packets ≤120 ms. The tests check this exact format.
