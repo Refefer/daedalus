@@ -13,6 +13,8 @@ const REG_PWM: u8 = 0x05; // backlight, 0..=255
 pub const PIN_TOUCH_RST: u8 = 1 << 1;
 pub const PIN_BACKLIGHT: u8 = 1 << 2;
 pub const PIN_SPEAKER_AMP: u8 = 1 << 3;
+/// microSD chip select, active low.
+pub const PIN_SD_CS: u8 = 1 << 4;
 /// Driven high by the vendor init; purpose undocumented (likely panel power).
 pub const PIN_6: u8 = 1 << 6;
 
@@ -24,9 +26,10 @@ pub struct Expander {
 impl Expander {
     pub fn new(bus: &I2cBus) -> Result<Self> {
         let dev = bus.device(ADDRESS, 400_000)?;
-        dev.write(&[REG_DIRECTION, PIN_TOUCH_RST | PIN_BACKLIGHT | PIN_SPEAKER_AMP | PIN_6])?;
+        dev.write(&[REG_DIRECTION, PIN_TOUCH_RST | PIN_BACKLIGHT | PIN_SPEAKER_AMP | PIN_SD_CS | PIN_6])?;
         let mut expander = Self { dev, output: 0 };
-        expander.set_outputs(PIN_TOUCH_RST | PIN_BACKLIGHT | PIN_SPEAKER_AMP | PIN_6, true)?;
+        // SD chip select starts high (deselected) until the card is set up.
+        expander.set_outputs(PIN_TOUCH_RST | PIN_BACKLIGHT | PIN_SPEAKER_AMP | PIN_SD_CS | PIN_6, true)?;
         Ok(expander)
     }
 

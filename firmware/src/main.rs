@@ -5,12 +5,14 @@ mod ui;
 
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
+use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::task::thread::ThreadSpawnConfiguration;
 use esp_idf_svc::sys;
 
 use board::expander::Expander;
 use board::i2c::I2cBus;
 use board::lcd::Lcd;
+use board::sdcard::{self, SdCard};
 use board::touch::Gt911;
 
 fn main() -> Result<()> {
@@ -18,8 +20,34 @@ fn main() -> Result<()> {
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("w7c firmware {} starting", env!("CARGO_PKG_VERSION"));
 
+    let peripherals = Peripherals::take()?;
     let bus = I2cBus::new(board::I2C_SDA, board::I2C_SCL)?;
     let mut expander = Expander::new(&bus)?;
+    let pins = peripherals.pins;
+    let _sdcard = match SdCard::mount(peripherals.spi2, pins.gpio12, pins.gpio11, pins.gpio13, &mut expander) {
+        Ok((card, info)) => {
+            log::info!(
+                "SD card: {} {:.1} GB at {} kHz, mounted at {}",
+                info.name,
+                info.capacity_bytes as f64 / 1e9,
+                info.speed_khz,
+                sdcard::MOUNT_POINT
+            );
+            match std::fs::read_dir(sdcard::MOUNT_POINT) {
+                Ok(entries) => {
+                    let names: Vec<String> =
+                        entries.flatten().take(10).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                    log::info!("SD card root: {names:?}");
+                }
+                Err(e) => log::warn!("SD card present but its filesystem can't be read: {e}"),
+            }
+            Some(card)
+        }
+        Err(e) => {
+            log::warn!("SD card: {e:#}");
+            None
+        }
+    };
     let touch = Gt911::new(&bus, &mut expander)?;
     let lcd = Lcd::new()?;
     expander.set_backlight(80)?;

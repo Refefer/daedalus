@@ -36,3 +36,6 @@ CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y
 # Code runs from PSRAM (SPIRAM_FETCH_INSTRUCTIONS); a larger instruction cache keeps the
 # renderer's hot loops off the bus the panel DMA is reading framebuffers from.
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+
+# Long file names on the SD card (FAT), buffers on the heap
+CONFIG_FATFS_LFN_HEAP=y

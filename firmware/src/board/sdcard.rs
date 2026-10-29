@@ -1,0 +1,74 @@
+//! The microSD slot: SPI on GPIO 11 (MOSI) / 12 (SCK) / 13 (MISO). Chip select is EXIO4 on the IO
+//! expander, which is too slow to toggle per transfer, so it is held low (the card is the only
+//! device on this bus) and the SPI driver gets no CS pin. Same as Waveshare's own demo.
+
+use anyhow::{Context, Result};
+use esp_idf_svc::fs::fatfs::Fatfs;
+use esp_idf_svc::hal::gpio::{AnyIOPin, Gpio11, Gpio12, Gpio13};
+use esp_idf_svc::hal::sd::spi::SdSpiHostDriver;
+use esp_idf_svc::hal::sd::{SdCardConfiguration, SdCardDriver};
+use esp_idf_svc::hal::gpio::AnyOutputPin;
+use esp_idf_svc::hal::spi::{SPI2, SpiDeviceDriver, SpiDriver, config::{Config, DriverConfig}, Dma};
+use esp_idf_svc::hal::units::FromValueType;
+use esp_idf_svc::sys;
+use esp_idf_svc::io::vfs::MountedFatfs;
+
+use super::expander::{Expander, PIN_SD_CS};
+
+pub const MOUNT_POINT: &str = "/sdcard";
+
+type Card = SdCardDriver<SdSpiHostDriver<'static, SpiDriver<'static>>>;
+
+/// A mounted card; unmounted on drop.
+pub struct SdCard {
+    _mounted: MountedFatfs<Fatfs<Card>>,
+}
+
+/// What was found in the slot.
+pub struct CardInfo {
+    pub name: String,
+    pub capacity_bytes: u64,
+    pub speed_khz: u32,
+}
+
+impl SdCard {
+    /// Initialises the card and mounts its FAT filesystem at [`MOUNT_POINT`]. Never formats.
+    pub fn mount(
+        spi: SPI2<'static>,
+        sck: Gpio12<'static>,
+        mosi: Gpio11<'static>,
+        miso: Gpio13<'static>,
+        expander: &mut Expander,
+    ) -> Result<(Self, CardInfo)> {
+        let spi = SpiDriver::new(spi, sck, mosi, Some(miso), &DriverConfig::default().dma(Dma::Auto(4096)))
+            .context("SD SPI bus")?;
+        // SAFETY: plain pad configuration of the MISO pin, which the SPI driver now owns.
+        unsafe { sys::gpio_pullup_en(13) };
+
+        // The card enters SPI mode on CMD0 with CS low, after at least 74 clocks with CS high.
+        // The SD host can't drive our CS, so send those clocks here first.
+        expander.set_outputs(PIN_SD_CS, true)?;
+        {
+            let mut wake = SpiDeviceDriver::new(&spi, None::<AnyOutputPin>, &Config::new().baudrate(400.kHz().into()))?;
+            wake.write(&[0xFF; 10])?;
+            expander.set_outputs(PIN_SD_CS, false)?;
+        }
+        let host = SdSpiHostDriver::new(spi, None::<AnyIOPin>, AnyIOPin::none(), AnyIOPin::none(), AnyIOPin::none(), None)
+            .context("SD SPI host")?;
+        let card = SdCardDriver::new_spi(host, &SdCardConfiguration::new()).context("no card answered")?;
+
+        let raw = card.card();
+        // SAFETY: for SD (not MMC) cards the init decodes the CID into this union variant.
+        let raw_name = unsafe { raw.__bindgen_anon_1.cid.name };
+        let name: String =
+            raw_name.iter().map(|&c| c as u8).take_while(|&c| c != 0).map(char::from).collect();
+        let info = CardInfo {
+            name,
+            capacity_bytes: raw.csd.capacity as u64 * raw.csd.sector_size as u64,
+            speed_khz: raw.real_freq_khz as u32,
+        };
+
+        let mounted = MountedFatfs::mount(Fatfs::new_sdcard(0, card)?, MOUNT_POINT, 4).context("mounting FAT")?;
+        Ok((Self { _mounted: mounted }, info))
+    }
+}

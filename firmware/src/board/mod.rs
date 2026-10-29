@@ -6,6 +6,7 @@
 pub mod expander;
 pub mod i2c;
 pub mod lcd;
+pub mod sdcard;
 pub mod touch;
 
 pub const I2C_SDA: i32 = 47;
