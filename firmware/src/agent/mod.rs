@@ -27,7 +27,7 @@ use voice_core::settings::Settings;
 use voice_core::sse::SseParser;
 use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise};
 use voice_core::tool_markup::{MarkupFilter, RETRY_NUDGE, recover};
-use w7c_ui::{AssistantState, Speaker, UiEvent, UiHandle};
+use w7c_ui::{AssistantState, Dictation, Speaker, UiEvent, UiHandle};
 
 use crate::audio::{Audio, Capture, Player, clips, set_capture};
 use crate::task::{Stack, spawn, stack_left};
@@ -53,7 +53,13 @@ pub enum Request {
     /// it, which tests recording and the note taker without a person talking).
     #[cfg_attr(not(feature = "dev-console"), allow(dead_code))]
     Say(String),
+    /// Listen for one phrase and add it as a list item or a list (the lists screen); no model,
+    /// nothing spoken.
+    Dictate(Dictation),
 }
+
+/// How long dictation waits for speech to start.
+const DICTATE_WAIT: Duration = Duration::from_secs(8);
 
 /// How long a session listens without hearing speech.
 const IDLE: Duration = Duration::from_secs(30);
@@ -147,6 +153,8 @@ struct Agent {
     history: History,
     session: bool,
     last_activity: Instant,
+    /// Waiting for a phrase to dictate, since when.
+    dictation: Option<(Dictation, Instant)>,
     notes: Vec<String>,
     /// A scene over the home screen, if any.
     scene: Option<Scene>,
@@ -166,6 +174,7 @@ impl Agent {
             history: History::new(HISTORY_EXCHANGES, HISTORY_TTL),
             session: false,
             last_activity: Instant::now(),
+            dictation: None,
             notes: Vec::new(),
             scene: None,
             home: crate::settings::home().unwrap_or_else(Scene::default_home),
@@ -183,11 +192,29 @@ impl Agent {
     fn run(mut self, requests: Receiver<Request>) {
         loop {
             let listening = self.session && crate::audio::capture_mode() == Capture::Listening;
-            let timeout = if listening { IDLE.saturating_sub(self.last_activity.elapsed()) } else { Duration::from_secs(3600) };
+            let timeout = match &self.dictation {
+                Some((_, since)) => DICTATE_WAIT.saturating_sub(since.elapsed()),
+                None if listening => IDLE.saturating_sub(self.last_activity.elapsed()),
+                None => Duration::from_secs(3600),
+            };
             match requests.recv_timeout(timeout) {
-                Ok(Request::Wake | Request::Talk) => self.open_session(),
-                Ok(Request::Stop) => self.close_session(),
-                Ok(Request::SpeechStarted) => self.last_activity = Instant::now(),
+                Ok(Request::Wake | Request::Talk) => {
+                    self.end_dictation(None);
+                    self.open_session();
+                }
+                Ok(Request::Stop) => {
+                    self.end_dictation(None);
+                    self.close_session();
+                }
+                Ok(Request::SpeechStarted) => {
+                    self.last_activity = Instant::now();
+                    if let Some((_, since)) = self.dictation.as_mut() {
+                        // Speech started: wait for it to end instead.
+                        *since = Instant::now() + Duration::from_secs(30);
+                    }
+                }
+                Ok(Request::Dictate(dictation)) => self.start_dictation(dictation),
+                Ok(Request::Utterance(samples)) if self.dictation.is_some() => self.dictate(samples),
                 Ok(Request::Utterance(samples)) => self.turn(Input::Speech(samples)),
                 Ok(Request::Text(text)) => {
                     if !self.session {
@@ -212,6 +239,11 @@ impl Agent {
                         self.player().wait_idle(Duration::from_secs(120));
                     }
                 }
+                Err(RecvTimeoutError::Timeout)
+                    if self.dictation.as_ref().is_some_and(|(_, since)| since.elapsed() >= DICTATE_WAIT) =>
+                {
+                    self.end_dictation(Some("Didn't hear anything.".into()));
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     if listening && self.last_activity.elapsed() >= IDLE {
                         log::info!("no speech for {} s; closing the conversation", IDLE.as_secs());
@@ -221,6 +253,66 @@ impl Agent {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+    }
+
+    fn start_dictation(&mut self, dictation: Dictation) {
+        if self.session {
+            self.close_session();
+        }
+        let prompt = match &dictation {
+            Dictation::Item(list) => format!("Say what to add to {list}…"),
+            Dictation::NewList => "Say the new list's name…".to_owned(),
+        };
+        self.dictation = Some((dictation, Instant::now()));
+        self.player().play(clips::chime());
+        set_capture(Capture::Listening);
+        self.ui.send(UiEvent::Assistant(AssistantState::Listening));
+        self.ui.send(UiEvent::Line { speaker: Speaker::Notice, text: prompt });
+    }
+
+    /// Stops waiting for dictation, saying `notice` if there's one.
+    fn end_dictation(&mut self, notice: Option<String>) {
+        if self.dictation.take().is_none() {
+            return;
+        }
+        set_capture(Capture::Off);
+        self.ui.send(UiEvent::Assistant(AssistantState::Idle));
+        if let Some(text) = notice {
+            self.ui.send(UiEvent::Said { speaker: Speaker::Notice, text });
+        }
+    }
+
+    /// Transcribes the dictated phrase and adds it.
+    fn dictate(&mut self, samples: Vec<i16>) {
+        let Some((dictation, _)) = self.dictation.clone() else { return };
+        set_capture(Capture::Busy);
+        self.ui.send(UiEvent::Assistant(AssistantState::Thinking));
+        let settings = crate::settings::current();
+        let heard = match Api::new(&settings.assistant).map(|api| api.transcribe(&samples)) {
+            Some(Ok(text)) => text,
+            Some(Err(e)) => {
+                log::warn!("dictation: {e:#}");
+                return self.end_dictation(Some("Couldn't reach speech-to-text.".into()));
+            }
+            None => return self.end_dictation(Some("No assistant endpoint is set.".into())),
+        };
+        let text = settings.recording.corrections.apply(heard.trim()).trim_end_matches(['.', '!', '?']).trim().to_owned();
+        log::info!("dictated {text:?}");
+        if text.is_empty() || is_noise(&voice_core::text::normalize_transcript(&text)) {
+            return self.end_dictation(Some("Didn't catch that.".into()));
+        }
+        let notice = match &dictation {
+            Dictation::Item(list) => match crate::lists::change(|l| l.add_items(list, std::slice::from_ref(&text))) {
+                Ok((list, 1)) => format!("Added \"{text}\" to {list}."),
+                Ok((list, _)) => format!("\"{text}\" is already on {list}."),
+                Err(e) => format!("Couldn't add it: {e}."),
+            },
+            Dictation::NewList => match crate::lists::change(|l| l.create(&text)) {
+                Ok(_) => format!("Made the list \"{text}\"."),
+                Err(e) => format!("Couldn't make the list: {e}."),
+            },
+        };
+        self.end_dictation(Some(notice));
     }
 
     fn open_session(&mut self) {

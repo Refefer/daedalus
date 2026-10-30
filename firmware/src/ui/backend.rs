@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use voice_core::scene::{Action, Widget};
 use voice_core::settings::{Percent, Settings};
 use voice_core::capture::SessionKind;
-use w7c_ui::{Backend, CaptureKind, Change, LocalTime, Speaker, UiEvent, UiHandle, WidgetInput};
+use w7c_ui::{Backend, CaptureKind, Change, Dictation, ListAction, LocalTime, Speaker, UiEvent, UiHandle, WidgetInput};
 
 use crate::agent::{self, Request};
 use crate::audio::Audio;
@@ -118,6 +118,46 @@ impl Backend for FirmwareBackend {
 
     fn stop_capture(&self) {
         crate::capture::request_stop();
+    }
+
+    fn refresh_lists(&self) {
+        crate::lists::refresh();
+        crate::reminders::refresh();
+    }
+
+    fn list_action(&self, action: ListAction) {
+        let result = crate::lists::change(|lists| {
+            let at = |list: &str| lists.find(list);
+            let gone = || "that item is no longer there".to_owned();
+            match &action {
+                ListAction::Toggle { list, id, done } => {
+                    let i = at(list)?;
+                    lists.set_done_at(i, *id, *done).then_some(()).ok_or_else(gone)
+                }
+                ListAction::Remove { list, id } => {
+                    let i = at(list)?;
+                    lists.remove_at(i, *id).then_some(()).ok_or_else(gone)
+                }
+                ListAction::Edit { list, id, text } => {
+                    let i = at(list)?;
+                    lists.edit_at(i, *id, text).then_some(()).ok_or_else(gone)
+                }
+                ListAction::Add { list, text } => lists.add_items(list, std::slice::from_ref(text)).map(|_| ()),
+                ListAction::NewList { name } => lists.create(name).map(|_| ()),
+            }
+        });
+        if let Err(e) = result {
+            log::warn!("list action {action:?}: {e}");
+            UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: format!("Couldn't change the list: {e}.") });
+        }
+    }
+
+    fn dictate(&self, dictation: Dictation) {
+        agent::send(Request::Dictate(dictation));
+    }
+
+    fn cancel_reminder(&self, id: u32) {
+        crate::reminders::cancel_id(id);
     }
 
     fn new_web_token(&self) {

@@ -109,6 +109,25 @@ pub enum WebStatus {
     },
 }
 
+/// A change made on the lists screen (lists are named, items are by id).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListAction {
+    Toggle { list: String, id: u32, done: bool },
+    Remove { list: String, id: u32 },
+    Edit { list: String, id: u32, text: String },
+    Add { list: String, text: String },
+    NewList { name: String },
+}
+
+/// What a dictated phrase becomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dictation {
+    /// An item on this list.
+    Item(String),
+    /// A new list's name.
+    NewList,
+}
+
 /// A reminder as the lists screen shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReminderRow {

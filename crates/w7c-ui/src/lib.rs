@@ -8,13 +8,14 @@
 mod app;
 mod chart;
 mod events;
+mod lists_view;
 mod notes_view;
 mod qr;
 mod scene_view;
 
 pub use app::{App, Backend, Change, LocalTime, WidgetInput};
 pub use events::{
-    BatteryLevel, CaptureKind, CaptureStatus, NoteSessionRow, NotesShown, ReminderRow, SetupStatus, UiEvent, UiHandle, WebStatus, WifiStatus,
+    BatteryLevel, CaptureKind, CaptureStatus, Dictation, ListAction, NoteSessionRow, NotesShown, ReminderRow, SetupStatus, UiEvent, UiHandle, WebStatus, WifiStatus,
 };
 pub use slint;
 

@@ -9,7 +9,8 @@ use voice_core::scene::{Scene, Widget};
 use voice_core::settings::{Percent, Settings};
 use w7c_ui::slint::{Timer, TimerMode};
 use w7c_ui::{
-    App, AssistantState, Backend, CaptureKind, CaptureStatus, Change, LocalTime, SetupStatus, Speaker, UiEvent, WidgetInput,
+    App, AssistantState, Backend, CaptureKind, CaptureStatus, Change, Dictation, ListAction, LocalTime, SetupStatus, Speaker,
+    UiEvent, WidgetInput,
 };
 
 pub struct FakeBackend {
@@ -89,6 +90,23 @@ impl Backend for FakeBackend {
     fn stop_capture(&self) {
         println!("stop recording");
         self.later(Duration::ZERO, || UiEvent::Capture(None));
+    }
+
+    fn refresh_lists(&self) {
+        self.later(Duration::ZERO, || UiEvent::Lists(Box::new(crate::states::sample_lists())));
+        self.later(Duration::ZERO, || UiEvent::Reminders(crate::states::sample_reminders()));
+    }
+
+    fn list_action(&self, action: ListAction) {
+        println!("list action {action:?}");
+    }
+
+    fn dictate(&self, dictation: Dictation) {
+        println!("dictate {dictation:?}");
+    }
+
+    fn cancel_reminder(&self, id: u32) {
+        println!("cancel reminder {id}");
     }
 
     fn new_web_token(&self) {

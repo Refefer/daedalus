@@ -191,3 +191,52 @@ export component Segmented inherits Rectangle {
         }
     }
 }
+
+// A button that also has a long press: tap to dictate, hold to type.
+export component HoldButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: true;
+    callback clicked;
+    callback held;
+    // The long press fired; the release that follows isn't a tap.
+    property <bool> fired;
+
+    height: 48px;
+    min-width: 120px;
+    border-radius: 24px;
+    background: root.primary ? (touch.pressed ? Theme.accent.darker(20%) : Theme.accent) : (touch.pressed ? Theme.line : Theme.surface-high);
+    HorizontalLayout {
+        padding-left: 24px;
+        padding-right: 24px;
+        Text {
+            text: root.text;
+            font-size: 18px;
+            font-weight: 700;
+            color: root.primary ? Theme.on-accent : Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.fired = false;
+            }
+        }
+        clicked => {
+            if !root.fired {
+                root.clicked();
+            }
+        }
+    }
+
+    Timer {
+        interval: 600ms;
+        running: touch.pressed && !root.fired;
+        triggered => {
+            root.fired = true;
+            root.held();
+        }
+    }
+}

@@ -48,6 +48,7 @@ export global Status {
     // 1: record audio only; 2: take notes (and record).
     callback start-capture(int);
     callback show-notes();
+    callback show-lists();
     callback open-settings();
     callback talk();
     callback interrupt();
@@ -234,6 +235,20 @@ export component TopBar inherits Rectangle {
             width: 24px;
             height: 24px;
             y: (parent.height - self.height) / 2;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.lists;
+                tint: Theme.text-dim;
+                width: 48px;
+                height: 40px;
+                size: 36px;
+                clicked => {
+                    Status.show-lists();
+                }
+            }
         }
 
         VerticalLayout {

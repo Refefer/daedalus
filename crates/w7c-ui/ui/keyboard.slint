@@ -1,0 +1,199 @@
+// An on-screen keyboard for short text (list items and names): letters with shift, a layer of
+// digits and symbols, space and backspace. Typed text is printable ASCII, all embedded glyphs.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Button } from "controls.slint";
+
+export global KeyboardModel {
+    in-out property <bool> open;
+    in-out property <string> title;
+    in-out property <string> text;
+    // What Done does (the controller reads these): 0 add an item, 1 edit item `item-id`,
+    // 2 make a list.
+    in-out property <int> purpose;
+    in-out property <int> item-id;
+    callback done(string);
+    // `text` without its last character (Slint has no substrings).
+    pure callback drop-last(string) -> string;
+}
+
+component Key inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> special;
+    callback typed;
+
+    border-radius: 8px;
+    background: touch.pressed ? Theme.accent : root.special ? Theme.surface-high : Theme.surface;
+    if root.label != "": Text {
+        text: root.label;
+        font-size: 24px;
+        color: touch.pressed ? Theme.on-accent : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.label == "": Image {
+        source: root.icon;
+        colorize: touch.pressed ? Theme.on-accent : Theme.text;
+        width: 24px;
+        height: 24px;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.typed();
+        }
+    }
+}
+
+export component Keyboard inherits Rectangle {
+    // Letters (0), or digits and symbols (1).
+    property <int> layer;
+    property <bool> shift: true;
+    property <length> key-w: (root.width - 16px - 9 * 6px) / 10;
+    // The four rows fill what's under the text field.
+    property <length> key-h: (root.height - 16px - 56px - 4 * 6px) / 4;
+    property <[[string]]> lower: [["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"], ["a", "s", "d", "f", "g", "h", "j", "k", "l"], ["z", "x", "c", "v", "b", "n", "m"]];
+    property <[[string]]> upper: [["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"], ["A", "S", "D", "F", "G", "H", "J", "K", "L"], ["Z", "X", "C", "V", "B", "N", "M"]];
+    property <[[string]]> symbols: [["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"], ["-", "/", ":", ";", "(", ")", "$", "&", "@"], ["?", "!", "'", "\"", "#", "%", "+"]];
+    property <[[string]]> rows: root.layer == 1 ? root.symbols : root.shift ? root.upper : root.lower;
+
+    function type(s: string) {
+        if KeyboardModel.text.character-count < 200 {
+            KeyboardModel.text += s;
+        }
+        // Shift lasts one letter.
+        root.shift = false;
+    }
+
+    function backspace() {
+        KeyboardModel.text = KeyboardModel.drop-last(KeyboardModel.text);
+    }
+
+    background: Theme.bg;
+    // Swallow touches between keys.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 12px;
+            height: 56px;
+            Text {
+                text: KeyboardModel.title;
+                font-size: 18px;
+                font-weight: 700;
+                color: Theme.text-dim;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 8px;
+                background: Theme.surface;
+                Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    text: KeyboardModel.text + "|";
+                    font-size: 24px;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            Button {
+                text: "Cancel";
+                primary: false;
+                clicked => {
+                    KeyboardModel.open = false;
+                }
+            }
+        }
+
+        for row[r] in root.rows: HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            height: root.key-h;
+            if r == 2: Key {
+                width: root.key-w * 1.5;
+                special: true;
+                icon: Icons.shift;
+                label: root.layer == 1 ? " " : "";
+                background: root.shift && root.layer == 0 ? Theme.accent.with-alpha(0.4) : Theme.surface-high;
+                typed => {
+                    root.shift = !root.shift;
+                }
+            }
+            for key in row: Key {
+                width: root.key-w;
+                label: key;
+                typed => {
+                    root.type(key);
+                }
+            }
+            if r == 2: Key {
+                width: root.key-w * 1.5;
+                special: true;
+                icon: Icons.backspace;
+                typed => {
+                    root.backspace();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            height: root.key-h;
+            Key {
+                width: root.key-w * 1.5;
+                special: true;
+                label: root.layer == 0 ? "123" : "ABC";
+                typed => {
+                    root.layer = root.layer == 0 ? 1 : 0;
+                }
+            }
+            Key {
+                width: root.key-w;
+                label: ",";
+                typed => {
+                    root.type(",");
+                }
+            }
+            Key {
+                width: root.key-w * 4.5;
+                label: "space";
+                special: true;
+                typed => {
+                    root.type(" ");
+                }
+            }
+            Key {
+                width: root.key-w;
+                label: ".";
+                typed => {
+                    root.type(".");
+                }
+            }
+            Rectangle {
+                width: root.key-w * 2;
+                border-radius: 8px;
+                background: done-touch.pressed ? Theme.accent.darker(20%) : Theme.accent;
+                Text {
+                    text: "Done";
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Theme.on-accent;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                done-touch := TouchArea {
+                    clicked => {
+                        KeyboardModel.open = false;
+                        KeyboardModel.done(KeyboardModel.text);
+                    }
+                }
+            }
+        }
+    }
+}

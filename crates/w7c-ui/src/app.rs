@@ -10,11 +10,12 @@ use voice_core::display_text::sanitize;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
-use crate::events::{CaptureKind, NotesShown, ReminderRow, SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::events::{CaptureKind, Dictation, ListAction, NotesShown, ReminderRow, SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::lists_view;
 use crate::notes_view;
 use crate::scene_view::{self, Shown};
 use crate::{
-    AppWindow, AssistantState, CanvasActions, Clock, ItemData, NetworkRow, NotesModel, Screen, SettingsModel, Setup, Speaker,
+    AppWindow, AssistantState, CanvasActions, Clock, ItemData, KeyboardModel, ListsModel, NetworkRow, NotesModel, Screen, SettingsModel, Setup, Speaker,
     Status, Theme, TimerChip, TranscriptEntry,
 };
 
@@ -74,6 +75,13 @@ pub trait Backend {
     fn open_notes(&self, id: &str);
     /// Stops the recording or note taking (the top bar's chip).
     fn stop_capture(&self);
+    /// Sends the lists and reminders (`UiEvent::Lists`, `UiEvent::Reminders`): the lists screen
+    /// opened.
+    fn refresh_lists(&self);
+    fn list_action(&self, action: ListAction);
+    /// Listens for one phrase and adds it as an item or a list.
+    fn dictate(&self, dictation: Dictation);
+    fn cancel_reminder(&self, id: u32);
     /// The microphone button: start listening.
     fn talk(&self);
     /// Stop speaking or listening.
@@ -103,6 +111,11 @@ pub struct App {
     notes_open: Cell<bool>,
     lists: RefCell<voice_core::lists::Lists>,
     reminders: RefCell<Vec<ReminderRow>>,
+    /// The lists screen is open, and the list it shows (`Some("")`: the reminders).
+    lists_open: Cell<bool>,
+    lists_section: RefCell<Option<String>>,
+    /// Lists arrived from the card at least once.
+    lists_loaded: Cell<bool>,
     /// The section shown: `None` for the overview, else a topic's title (kept as notes grow).
     notes_section: RefCell<Option<String>>,
     shown: RefCell<Vec<Shown>>,
@@ -144,6 +157,9 @@ impl App {
             notes_open: Cell::new(false),
             lists: RefCell::default(),
             reminders: RefCell::default(),
+            lists_open: Cell::new(false),
+            lists_section: RefCell::new(None),
+            lists_loaded: Cell::new(false),
             notes_section: RefCell::new(None),
             shown: RefCell::new(Vec::new()),
             transcript,
@@ -222,9 +238,26 @@ impl App {
                     .collect();
                 status.set_timers(ModelRc::new(VecModel::from(chips)));
             }
-            // Shown by the lists screen (see `lists_view`).
-            UiEvent::Lists(lists) => *self.lists.borrow_mut() = *lists,
-            UiEvent::Reminders(rows) => *self.reminders.borrow_mut() = rows,
+            UiEvent::Lists(lists) => {
+                // A list that just appeared is the one to show.
+                let made: Vec<String> = lists
+                    .iter()
+                    .filter(|l| self.lists.borrow().find(&l.name).is_err())
+                    .map(|l| l.name.clone())
+                    .collect();
+                if self.lists_loaded.get()
+                    && let [name] = made.as_slice()
+                {
+                    *self.lists_section.borrow_mut() = Some(name.clone());
+                }
+                *self.lists.borrow_mut() = *lists;
+                self.lists_loaded.set(true);
+                self.render_lists();
+            }
+            UiEvent::Reminders(rows) => {
+                *self.reminders.borrow_mut() = rows;
+                self.render_lists();
+            }
             UiEvent::Wake => {
                 self.last_activity.set(Instant::now());
                 self.wake();
@@ -280,6 +313,7 @@ impl App {
                 *self.notes.borrow_mut() = Some(*shown);
                 if opens {
                     self.notes_open.set(true);
+                    self.lists_open.set(false);
                     self.window.global::<NotesModel>().set_browsing(false);
                 }
                 self.render_notes();
@@ -289,6 +323,7 @@ impl App {
                 model.set_sessions(ModelRc::new(VecModel::from(notes_view::session_rows(rows))));
                 model.set_browsing(true);
                 self.notes_open.set(true);
+                self.lists_open.set(false);
                 self.render_notes();
             }
             UiEvent::Web(status) => self.apply_web(status),
@@ -391,8 +426,7 @@ impl App {
     fn render_scene(&self) {
         let rows = self.with_scene(|scene| scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut()));
         self.window.set_rows(rows);
-        // The agent's scenes go over the notes screen.
-        self.window.set_notes_visible(self.notes_open.get() && self.overlay.borrow().is_none());
+        self.show_screens();
     }
 
     /// Fills the notes screen from the current notes and section.
@@ -411,7 +445,39 @@ impl App {
             model.set_selected(selected);
             model.set_lines(ModelRc::new(VecModel::from(lines)));
         }
-        self.window.set_notes_visible(self.notes_open.get() && self.overlay.borrow().is_none());
+        self.show_screens();
+    }
+
+    /// The notes or lists screen over the canvas; the agent's own scenes go over both.
+    fn show_screens(&self) {
+        let free = self.overlay.borrow().is_none();
+        self.window.set_notes_visible(self.notes_open.get() && free);
+        self.window.set_lists_visible(self.lists_open.get() && free);
+    }
+
+    fn render_lists(&self) {
+        if self.lists_open.get() {
+            let model = self.window.global::<ListsModel>();
+            let r = lists_view::render(
+                &self.lists.borrow(),
+                &self.reminders.borrow(),
+                &mut self.lists_section.borrow_mut(),
+                self.lists_loaded.get(),
+            );
+            model.set_sections(ModelRc::new(VecModel::from(r.sections)));
+            model.set_selected(r.selected);
+            model.set_reminders_selected(r.reminders_selected);
+            model.set_items(ModelRc::new(VecModel::from(r.items)));
+            model.set_reminders(ModelRc::new(VecModel::from(r.reminders)));
+            model.set_message(r.message.into());
+            model.set_available(self.lists_loaded.get());
+        }
+        self.show_screens();
+    }
+
+    /// The list the lists screen shows, if it shows one.
+    fn shown_list(&self) -> Option<String> {
+        self.lists_section.borrow().clone().filter(|name| !name.is_empty())
     }
 
     fn current_widget(&self, index: i32, f: impl FnOnce(&Widget, &Shown)) {
@@ -437,9 +503,85 @@ impl App {
         status.on_stop_capture(on(|app| app.backend.stop_capture()));
         status.on_show_notes(on(|app| {
             app.notes_open.set(true);
+            app.lists_open.set(false);
             app.window.global::<NotesModel>().set_browsing(false);
             app.render_notes();
         }));
+        status.on_show_lists(on(|app| {
+            app.lists_open.set(true);
+            app.notes_open.set(false);
+            app.backend.refresh_lists();
+            app.render_lists();
+            app.render_notes();
+        }));
+        let lists_model = self.window.global::<ListsModel>();
+        lists_model.on_close(on(|app| {
+            app.lists_open.set(false);
+            app.render_lists();
+        }));
+        let weak = Rc::downgrade(self);
+        lists_model.on_select(move |i| {
+            if let Some(app) = weak.upgrade() {
+                let name = app.lists.borrow().list_at(i as usize).map_or(String::new(), |l| l.name.clone());
+                *app.lists_section.borrow_mut() = Some(name);
+                app.render_lists();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_toggle(move |id, done| {
+            if let Some(app) = weak.upgrade()
+                && let Some(list) = app.shown_list()
+            {
+                app.backend.list_action(ListAction::Toggle { list, id: id as u32, done });
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_remove(move |id| {
+            if let Some(app) = weak.upgrade()
+                && let Some(list) = app.shown_list()
+            {
+                app.backend.list_action(ListAction::Remove { list, id: id as u32 });
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_dictate_item(move || {
+            if let Some(app) = weak.upgrade()
+                && let Some(list) = app.shown_list()
+            {
+                app.backend.dictate(Dictation::Item(list));
+            }
+        });
+        lists_model.on_dictate_list(on(|app| app.backend.dictate(Dictation::NewList)));
+        let weak = Rc::downgrade(self);
+        lists_model.on_cancel_reminder(move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.backend.cancel_reminder(id as u32);
+            }
+        });
+        let keyboard = self.window.global::<KeyboardModel>();
+        keyboard.on_drop_last(|text| {
+            let mut text = text.to_string();
+            text.pop();
+            text.into()
+        });
+        let weak = Rc::downgrade(self);
+        keyboard.on_done(move |text| {
+            let Some(app) = weak.upgrade() else { return };
+            let text = text.trim().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            let keyboard = app.window.global::<KeyboardModel>();
+            match (keyboard.get_purpose(), app.shown_list()) {
+                (0, Some(list)) => app.backend.list_action(ListAction::Add { list, text }),
+                (1, Some(list)) => app.backend.list_action(ListAction::Edit { list, id: keyboard.get_item_id() as u32, text }),
+                (2, _) => {
+                    *app.lists_section.borrow_mut() = Some(text.clone());
+                    app.backend.list_action(ListAction::NewList { name: text });
+                }
+                _ => {}
+            }
+        });
         let notes_model = self.window.global::<NotesModel>();
         notes_model.on_browse(on(|app| app.backend.list_notes()));
         notes_model.on_close(on(|app| {

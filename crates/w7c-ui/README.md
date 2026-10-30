@@ -14,6 +14,11 @@ settings storage, Wi-Fi setup, the web page's access code, talk/stop).
 - Line charts are alpha masks drawn in Rust (`src/chart.rs`) and tinted by Slint: Slint 1.18.1's
   no-std `Path` doesn't compile.
 - Icons are Material Symbols (Apache 2.0); see `ui/icons/README.md`.
+- Full screens over the canvas: notes (`ui/notes.slint`, `src/notes_view.rs`) and lists with
+  reminders (`ui/lists.slint`, `src/lists_view.rs`); the agent's own scenes go over both.
+  `ui/keyboard.slint` is an on-screen keyboard for list items and names (printable ASCII; Slint
+  has no substrings, so backspace asks the controller). Long presses are a `TouchArea` plus a
+  `Timer` (`HoldButton`).
 
 Features: `mcu` (Slint without std, as on the device) or `desktop` (std and a winit window).
 

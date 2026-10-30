@@ -41,6 +41,7 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 | `agent` | 0 | 4 | PSRAM 16 KB | conversation turns, HTTP, tools |
 | `http-pump` | 1 | 4 | PSRAM 8 KB | reads the chat stream as it arrives (see below) |
 | `timers` | 0 | 3 | PSRAM 4 KB | timer deadlines and alarms |
+| `reminders` | 1 | 3 | PSRAM 6 KB | checks reminders against the local clock every 10 s |
 | `recorder` | 1 | 3 | PSRAM 8 KB | writes a recording to the card (one per session) |
 | `notes` | 1 | 3 | PSRAM 16 KB | the note taker: transcribes pieces, updates the notes (one per session) |
 | `ask` | 1 | 3 | PSRAM 16 KB | answers questions typed on the web page (started with the first one) |
@@ -96,13 +97,25 @@ speak the text for its own microphone to hear, which tests recordings and the no
 ## Using it
 
 - **Top bar:** time and date, assistant state, timers, a running recording, battery, Wi-Fi; the
-  notes button (take notes or record, without speaking) and the gear (Settings).
+  lists button, the notes button (take notes or record, without speaking) and the gear
+  (Settings). The screen sleeps after the time in Settings (backlight off); touch wakes it, and
+  so do alarms and reminders.
 - **Canvas:** the home scene (a clock until the agent pins something else) or whatever the agent
   shows.
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the
   microphone, then talk; the assistant answers out loud, sentence by sentence, and listens for a
   follow-up (30 s). Say "Computer" again or tap the stop button to interrupt; "goodbye" ends the
   conversation. Swipe up for the whole transcript.
+- **Lists:** "Computer, add milk and eggs to my groceries list", "I got the eggs", "what's on my
+  to-do list?" (`lists_get`, `list_show`, `list_add`, `list_check`, `list_edit`, `list_remove`,
+  `list_delete`), or the lists button: tap an item to check it off, ✕ to remove it, hold it to
+  edit it on the on-screen keyboard; Add item / New list — tap to say it (one phrase, no model,
+  nothing spoken), hold to type it. Kept in `/sdcard/w7c/lists.json`.
+- **Reminders:** "Computer, remind me Monday at 9 to call Jessie" or "every weekday at 9:30"
+  (`reminder_set`, `reminder_list`, `reminder_cancel`). They survive restarts
+  (`/sdcard/w7c/reminders.json`), sound the alarm and wake the screen when due, and show under
+  Reminders on the lists screen (✕ cancels). One missed while the device was off goes off once
+  when it's back. Timers stay for up to 24 hours (and don't survive a restart).
 - **Agent tools:** volume, brightness, theme, screen off, device status, timers, and the screen
   itself (`ui_show`/`ui_update`/`ui_clear`: cards of lists, numbers, charts, countdowns, QR codes,
   buttons). A scene pinned with `keep: home` becomes the idle screen and survives reboots.
@@ -122,7 +135,12 @@ speak the text for its own microphone to hear, which tests recordings and the no
   to update the notes: summary, topics, decisions, action items with owners, open questions.
   The live notes replace the home screen while it runs (the assistant's own cards still go over
   them), and are saved as `notes.md`; when it stops, a final pass finishes them. Ask "what did we
-  decide?" during the meeting and the assistant reads the notes (`notes_get`). Only the notes
+  decide?" during the meeting and the assistant reads the notes (`notes_get`); afterwards it
+  searches every saved session's notes and transcript (`notes_search`, `notes_list`,
+  `notes_get` with an id). "Desi is actually Jessie" fixes a misheard name in a session's
+  transcript and notes (`notes_correct`) and remembers it (Settings → Recording → Transcription
+  fixes on the web page) for later transcripts, the notes model and the assistant's own
+  speech-to-text. Only the notes
   and the newest lines go to the model each time, so long meetings don't grow the prompt.
   Everything is kept on the card as it goes: each transcript line is appended when it's
   transcribed, and `notes.md` is replaced (written beside, then swapped in) at every update. If

@@ -9,7 +9,8 @@ use voice_core::settings::{Settings, Theme, WifiNetwork};
 use w7c_ui::slint::{ComponentHandle, ModelRc, VecModel};
 use w7c_ui::{
     App, AssistantState, BatteryLevel, Screen, SettingsModel, SetupStatus, Speaker, Status, TimerChip, UiEvent,
-    CaptureKind, CaptureStatus, NoteSessionRow, NotesModel, NotesShown, WebStatus, WifiStatus,
+    CaptureKind, CaptureStatus, KeyboardModel, ListsModel, NoteSessionRow, NotesModel, NotesShown, ReminderRow, WebStatus,
+    WifiStatus,
 };
 
 pub const SCREENSHOT_TIME: w7c_ui::LocalTime =
@@ -35,6 +36,9 @@ pub const ALL: &[(&str, &str)] = &[
     ("notes-topic", "the notes screen: one topic"),
     ("notes-all", "the notes screen: every saved session"),
     ("notes-menu", "the notes button's choice"),
+    ("lists", "the lists screen: a list with items done and to do"),
+    ("lists-reminders", "the lists screen: the reminders"),
+    ("keyboard", "the on-screen keyboard, adding an item"),
     ("setup", "Wi-Fi setup hotspot"),
     ("setup-failed", "Wi-Fi setup after a wrong password"),
 ];
@@ -182,6 +186,20 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.window().global::<NotesModel>().invoke_select(1);
         }
         "notes-all" => app.handle(UiEvent::NoteSessions(sample_sessions())),
+        "lists" | "lists-reminders" | "keyboard" => {
+            app.handle(UiEvent::Lists(Box::new(sample_lists())));
+            app.handle(UiEvent::Reminders(sample_reminders()));
+            app.window().global::<Status>().invoke_show_lists();
+            if name == "lists-reminders" {
+                app.window().global::<ListsModel>().invoke_select(sample_lists().iter().count() as i32);
+            }
+            if name == "keyboard" {
+                let keyboard = app.window().global::<KeyboardModel>();
+                keyboard.set_title("Add".into());
+                keyboard.set_text("Oat milk".into());
+                keyboard.set_open(true);
+            }
+        }
         "notes-menu" => app.window().global::<Status>().set_capture_menu(true),
         "settings-web" => {
             app.handle(UiEvent::Web(WebStatus::Serving {
@@ -238,4 +256,25 @@ fn sample_sessions() -> Vec<NoteSessionRow> {
     .into_iter()
     .map(|(id, title, detail)| NoteSessionRow { id: id.into(), title: title.into(), detail: detail.into() })
     .collect()
+}
+
+pub fn sample_lists() -> voice_core::lists::Lists {
+    let mut lists = voice_core::lists::Lists::default();
+    let items = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    lists.add_items("Groceries", &items(&["Oat milk", "Eggs", "Sourdough bread", "Coffee beans (the dark roast from the market, not the supermarket one)", "Tomatoes"])).unwrap();
+    lists.set_done("groceries", "eggs", true).unwrap();
+    lists.set_done("groceries", "tomatoes", true).unwrap();
+    lists.add_items("To-do", &items(&["Call Jessie about the launch", "Send the deck to Sam", "Book the dentist"])).unwrap();
+    lists.add_items("Packing", &items(&["Passport", "Chargers"])).unwrap();
+    lists.set_done("packing", "passport", true).unwrap();
+    lists.set_done("packing", "chargers", true).unwrap();
+    lists
+}
+
+pub fn sample_reminders() -> Vec<ReminderRow> {
+    vec![
+        ReminderRow { id: 1, label: "Call Jessie".into(), when: "Monday, November 2 at 9:00".into() },
+        ReminderRow { id: 2, label: "Standup".into(), when: "Monday, November 2 at 9:30, every weekday".into() },
+        ReminderRow { id: 3, label: "Take out the bins".into(), when: "Thursday, November 5 at 19:00, every week".into() },
+    ]
 }

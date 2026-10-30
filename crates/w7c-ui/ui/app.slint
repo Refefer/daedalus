@@ -10,11 +10,14 @@ import { NetworkRow, SettingsModel, SettingsScreen, Setup, SetupScreen } from "s
 import { GlyphCoverage } from "glyphs.slint";
 import { Button } from "controls.slint";
 import { NoteLine, NoteSection, NoteSession, NotesModel, NotesView } from "notes.slint";
+import { ListRow, ListSection, ListsModel, ListsView, ReminderEntry } from "lists.slint";
+import { Keyboard, KeyboardModel } from "keyboard.slint";
 
 export { Theme, Icons, CanvasActions, CardData, Clock, ItemData, RowData, WidgetData, WidgetKind }
 export { AssistantState, Speaker, Status, TimerChip, TranscriptEntry }
 export { NetworkRow, SettingsModel, Setup }
 export { NoteLine, NoteSection, NoteSession, NotesModel }
+export { ListRow, ListSection, ListsModel, ReminderEntry, KeyboardModel }
 
 export enum Screen { home, settings, setup }
 
@@ -31,6 +34,8 @@ export component AppWindow inherits Window {
     in-out property <bool> transcript-open;
     // The notes screen is over the canvas (the agent's own scenes take precedence).
     in property <bool> notes-visible;
+    // The lists screen, likewise.
+    in property <bool> lists-visible;
 
     // The software renderer draws everything under an opaque layer too, so layers that are
     // fully covered are hidden: scrolling the transcript would otherwise redraw the canvas.
@@ -51,10 +56,16 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;
         rows: root.rows;
-        visible: !root.covered && !root.sheet-covers && !root.notes-visible;
+        visible: !root.covered && !root.sheet-covers && !root.notes-visible && !root.lists-visible;
     }
 
     if root.notes-visible && !root.covered && !root.sheet-covers: NotesView {
+        y: Theme.bar-height;
+        width: root.width;
+        height: root.height - Theme.bar-height - Theme.line-height;
+    }
+
+    if root.lists-visible && !root.covered && !root.sheet-covers: ListsView {
         y: Theme.bar-height;
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;
@@ -233,6 +244,12 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    // Over everything but settings: typing a list item or name.
+    if KeyboardModel.open && !root.covered: Keyboard {
+        width: root.width;
+        height: root.height;
     }
 
     if root.screen == Screen.settings: SettingsScreen {
