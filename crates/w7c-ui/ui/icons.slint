@@ -1,0 +1,84 @@
+// The embedded icons (see icons/README.md). Content icons are indexed in the order of
+// voice_core::scene::IconName::ALL.
+
+export global Icons {
+    out property <image> settings: @image-url("icons/chrome/settings.svg");
+    out property <image> back: @image-url("icons/chrome/back.svg");
+    out property <image> mic: @image-url("icons/chrome/mic.svg");
+    out property <image> wifi-4: @image-url("icons/chrome/wifi-4.svg");
+    out property <image> wifi-3: @image-url("icons/chrome/wifi-3.svg");
+    out property <image> wifi-2: @image-url("icons/chrome/wifi-2.svg");
+    out property <image> wifi-1: @image-url("icons/chrome/wifi-1.svg");
+    out property <image> wifi-0: @image-url("icons/chrome/wifi-0.svg");
+    out property <image> wifi-off: @image-url("icons/chrome/wifi-off.svg");
+    out property <image> bolt: @image-url("icons/chrome/bolt.svg");
+    out property <image> up: @image-url("icons/chrome/up.svg");
+    out property <image> down: @image-url("icons/chrome/down.svg");
+    out property <image> close: @image-url("icons/chrome/close.svg");
+    out property <image> add: @image-url("icons/chrome/add.svg");
+    out property <image> delete: @image-url("icons/chrome/delete.svg");
+    out property <image> hotspot: @image-url("icons/chrome/hotspot.svg");
+    out property <image> trend-up: @image-url("icons/chrome/trend-up.svg");
+    out property <image> trend-down: @image-url("icons/chrome/trend-down.svg");
+    out property <image> trend-flat: @image-url("icons/chrome/trend-flat.svg");
+    out property <image> box-checked: @image-url("icons/chrome/box-checked.svg");
+    out property <image> box-empty: @image-url("icons/chrome/box-empty.svg");
+    out property <image> chevron: @image-url("icons/chrome/chevron.svg");
+    out property <image> stop: @image-url("icons/chrome/stop.svg");
+    out property <image> timer-chip: @image-url("icons/chrome/timer-chip.svg");
+
+    pure public function content(index: int) -> image {
+        if index == 0 {
+            return @image-url("icons/content/sun.svg");
+        } else if index == 1 {
+            return @image-url("icons/content/moon.svg");
+        } else if index == 2 {
+            return @image-url("icons/content/cloud.svg");
+        } else if index == 3 {
+            return @image-url("icons/content/rain.svg");
+        } else if index == 4 {
+            return @image-url("icons/content/snow.svg");
+        } else if index == 5 {
+            return @image-url("icons/content/storm.svg");
+        } else if index == 6 {
+            return @image-url("icons/content/wind.svg");
+        } else if index == 7 {
+            return @image-url("icons/content/thermometer.svg");
+        } else if index == 8 {
+            return @image-url("icons/content/droplet.svg");
+        } else if index == 9 {
+            return @image-url("icons/content/home.svg");
+        } else if index == 10 {
+            return @image-url("icons/content/lightbulb.svg");
+        } else if index == 11 {
+            return @image-url("icons/content/power.svg");
+        } else if index == 12 {
+            return @image-url("icons/content/music.svg");
+        } else if index == 13 {
+            return @image-url("icons/content/calendar.svg");
+        } else if index == 14 {
+            return @image-url("icons/content/alarm.svg");
+        } else if index == 15 {
+            return @image-url("icons/content/timer.svg");
+        } else if index == 16 {
+            return @image-url("icons/content/check.svg");
+        } else if index == 17 {
+            return @image-url("icons/content/warning.svg");
+        } else if index == 18 {
+            return @image-url("icons/content/info.svg");
+        } else if index == 19 {
+            return @image-url("icons/content/star.svg");
+        } else if index == 20 {
+            return @image-url("icons/content/cart.svg");
+        } else if index == 21 {
+            return @image-url("icons/content/mail.svg");
+        } else if index == 22 {
+            return @image-url("icons/content/car.svg");
+        } else if index == 23 {
+            return @image-url("icons/content/map.svg");
+        } else if index == 24 {
+            return @image-url("icons/content/news.svg");
+        }
+        return @image-url("icons/content/info.svg");
+    }
+}

@@ -1,0 +1,87 @@
+//! What other threads tell the UI.
+
+use voice_core::scene::Scene;
+use voice_core::settings::Settings;
+
+use crate::{AssistantState, Speaker};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WifiStatus {
+    /// No saved networks, or Wi-Fi is off.
+    Off,
+    Connecting { ssid: String },
+    Connected { ssid: String, rssi: i8, ip: String },
+    /// Saved networks exist but none is reachable; the next attempt is due.
+    Offline { retry_in_s: u32 },
+}
+
+impl WifiStatus {
+    /// Signal bars (0–4) when connected.
+    pub fn bars(&self) -> Option<u8> {
+        match self {
+            Self::Connected { rssi, .. } => Some(match rssi {
+                -55.. => 4,
+                -65..=-56 => 3,
+                -75..=-66 => 2,
+                -85..=-76 => 1,
+                _ => 0,
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatteryLevel {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+/// The first-run (or "add a network") Wi-Fi setup hotspot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupStatus {
+    /// The hotspot is up: show how to join it.
+    Started { ssid: String, password: String, url: String, closes_in_s: u32 },
+    /// Something is happening (e.g. "Trying HomeNet…").
+    Progress(String),
+    /// The last attempt failed; the hotspot stays up.
+    Failed(String),
+    /// Connected or cancelled: close the setup screen.
+    Closed,
+}
+
+#[derive(Debug)]
+pub enum UiEvent {
+    Assistant(AssistantState),
+    /// Microphone level 0..1 while listening.
+    MicLevel(f32),
+    /// Shows `text` on the conversation line without adding it to the transcript.
+    Line { speaker: Speaker, text: String },
+    /// Something said: shown on the line and added to the transcript.
+    Said { speaker: Speaker, text: String },
+    Wifi(WifiStatus),
+    Battery(Option<BatteryLevel>),
+    TimeSynced,
+    /// The stored settings changed elsewhere (setup portal, LAN page).
+    Settings(Box<Settings>),
+    Setup(SetupStatus),
+    /// A scene from the agent; `Keep::Home` replaces the idle screen.
+    Scene(Box<Scene>),
+    /// Back to the home scene.
+    ClearScene,
+    /// Rows for Settings → About.
+    About(Vec<(String, String)>),
+}
+
+/// Sends [`UiEvent`]s to the UI thread from any thread.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UiHandle;
+
+impl UiHandle {
+    pub fn send(&self, event: UiEvent) {
+        let sent = slint::invoke_from_event_loop(move || crate::app::with_app(|app| app.handle(event)));
+        if let Err(e) = sent {
+            log::warn!("UI event dropped: {e}");
+        }
+    }
+}

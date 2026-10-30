@@ -1,0 +1,517 @@
+// The settings screen (gear in the top bar) and the Wi-Fi setup screen.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Clock, ItemData } from "canvas.slint";
+import { Button, IconButton, Segmented, Slider } from "controls.slint";
+import { ListView } from "std-widgets.slint";
+
+export struct NetworkRow {
+    ssid: string,
+    connected: bool,
+}
+
+export global SettingsModel {
+    in-out property <int> section;
+    in-out property <float> brightness: 80;
+    in-out property <float> volume: 70;
+    in-out property <int> theme;
+    in property <[string]> sleep-options;
+    in-out property <int> sleep-choice;
+    in property <[string]> zones;
+    // Index into `zones`, or -1 for a zone set elsewhere (shown as `zone-custom`).
+    in-out property <int> zone;
+    in property <string> zone-custom;
+    in-out property <int> hour-format;
+    in property <string> time-status;
+    in property <string> wifi-status;
+    in property <[NetworkRow]> networks;
+    in property <[ItemData]> assistant;
+    in property <[ItemData]> about;
+
+    callback brightness-changed(float);
+    callback brightness-done(float);
+    callback volume-done(float);
+    callback theme-chosen(int);
+    callback sleep-chosen(int);
+    callback zone-chosen(int);
+    callback hour-format-chosen(int);
+    callback forget-network(string);
+    callback add-network();
+    callback close();
+}
+
+export global Setup {
+    in property <string> ssid;
+    in property <string> password;
+    in property <string> url;
+    in property <image> join-qr;
+    in property <image> page-qr;
+    in property <string> status;
+    in property <bool> failed;
+    // Deadline on Clock.now-s.
+    in property <int> ends-s;
+    callback cancel();
+}
+
+component SectionTitle inherits Text {
+    font-size: 14px;
+    font-weight: 700;
+    color: Theme.text-dim;
+}
+
+component Group inherits Rectangle {
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    VerticalLayout {
+        padding: Theme.pad;
+        spacing: 12px;
+        @children
+    }
+}
+
+component InfoRows inherits VerticalLayout {
+    in property <[ItemData]> rows;
+    spacing: 10px;
+    for row in root.rows: HorizontalLayout {
+        spacing: 12px;
+        Text {
+            text: row.text;
+            font-size: 18px;
+            color: Theme.text-dim;
+            width: 160px;
+        }
+
+        Text {
+            text: row.detail;
+            font-size: 18px;
+            color: Theme.text;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked;
+    height: 52px;
+    border-radius: 12px;
+    background: root.selected ? Theme.surface-high : transparent;
+    Text {
+        x: 16px;
+        text: root.text;
+        font-size: 18px;
+        font-weight: root.selected ? 700 : 400;
+        color: root.selected ? Theme.text : Theme.text-dim;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component SettingsScreen inherits Rectangle {
+    background: Theme.bg;
+
+    // Swallow touches that land between controls.
+    TouchArea { }
+
+    VerticalLayout {
+        Rectangle {
+            height: 56px;
+            HorizontalLayout {
+                padding-left: 4px;
+                spacing: 4px;
+                IconButton {
+                    icon: Icons.back;
+                    clicked => {
+                        SettingsModel.close();
+                    }
+                }
+
+                Text {
+                    text: "Settings";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 12px;
+            spacing: 12px;
+
+            VerticalLayout {
+                width: 200px;
+                spacing: 4px;
+                alignment: start;
+                for name[i] in ["Display", "Sound", "Time", "Wi-Fi", "Assistant", "About"]: NavItem {
+                    text: name;
+                    selected: SettingsModel.section == i;
+                    clicked => {
+                        SettingsModel.section = i;
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+
+                if SettingsModel.section == 0: VerticalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Group {
+                        SectionTitle {
+                            text: "Brightness";
+                        }
+
+                        Slider {
+                            value: SettingsModel.brightness;
+                            minimum: 5;
+                            changed(v) => {
+                                SettingsModel.brightness-changed(v);
+                            }
+                            released(v) => {
+                                SettingsModel.brightness = v;
+                                SettingsModel.brightness-done(v);
+                            }
+                        }
+                    }
+
+                    Group {
+                        SectionTitle {
+                            text: "Theme";
+                        }
+
+                        Segmented {
+                            options: ["Dark", "Light"];
+                            selected: SettingsModel.theme;
+                            chosen(i) => {
+                                SettingsModel.theme = i;
+                                SettingsModel.theme-chosen(i);
+                            }
+                        }
+                    }
+
+                    Group {
+                        SectionTitle {
+                            text: "Turn the screen off after";
+                        }
+
+                        Segmented {
+                            options: SettingsModel.sleep-options;
+                            selected: SettingsModel.sleep-choice;
+                            chosen(i) => {
+                                SettingsModel.sleep-choice = i;
+                                SettingsModel.sleep-chosen(i);
+                            }
+                        }
+                    }
+                }
+
+                if SettingsModel.section == 1: VerticalLayout {
+                    alignment: start;
+                    Group {
+                        SectionTitle {
+                            text: "Volume";
+                        }
+
+                        Slider {
+                            value: SettingsModel.volume;
+                            released(v) => {
+                                SettingsModel.volume = v;
+                                SettingsModel.volume-done(v);
+                            }
+                        }
+                    }
+                }
+
+                if SettingsModel.section == 2: VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: SettingsModel.time-status;
+                            font-size: 14px;
+                            color: Theme.text-dim;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        Segmented {
+                            width: 240px;
+                            options: ["24-hour", "12-hour"];
+                            selected: SettingsModel.hour-format;
+                            chosen(i) => {
+                                SettingsModel.hour-format = i;
+                                SettingsModel.hour-format-chosen(i);
+                            }
+                        }
+                    }
+
+                    if SettingsModel.zone < 0: Text {
+                        text: "Time zone: \{SettingsModel.zone-custom}";
+                        font-size: 18px;
+                        color: Theme.text;
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: Theme.radius;
+                        background: Theme.surface;
+                        clip: true;
+                        ListView {
+                            mouse-drag-pan-enabled: true;
+                            for name[i] in SettingsModel.zones: Rectangle {
+                                height: 48px;
+                                background: zone-touch.pressed ? Theme.surface-high : transparent;
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    Text {
+                                        text: name;
+                                        font-size: 18px;
+                                        font-weight: i == SettingsModel.zone ? 700 : 400;
+                                        color: i == SettingsModel.zone ? Theme.accent : Theme.text;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    if i == SettingsModel.zone: Image {
+                                        source: Icons.box-checked;
+                                        colorize: Theme.accent;
+                                        width: 24px;
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+
+                                zone-touch := TouchArea {
+                                    clicked => {
+                                        SettingsModel.zone = i;
+                                        SettingsModel.zone-chosen(i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if SettingsModel.section == 3: VerticalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Group {
+                        SectionTitle {
+                            text: "Status";
+                        }
+
+                        Text {
+                            text: SettingsModel.wifi-status;
+                            font-size: 18px;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Group {
+                        SectionTitle {
+                            text: SettingsModel.networks.length == 0 ? "No saved networks" : "Saved networks";
+                        }
+
+                        for network in SettingsModel.networks: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: network.ssid;
+                                font-size: 18px;
+                                font-weight: network.connected ? 700 : 400;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+
+                            if network.connected: Text {
+                                text: "Connected";
+                                font-size: 14px;
+                                color: Theme.good;
+                                vertical-alignment: center;
+                            }
+                            IconButton {
+                                icon: Icons.delete;
+                                tint: Theme.text-dim;
+                                clicked => {
+                                    SettingsModel.forget-network(network.ssid);
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: "Add a network";
+                                primary: false;
+                                clicked => {
+                                    SettingsModel.add-network();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if SettingsModel.section == 4: VerticalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Group {
+                        InfoRows {
+                            rows: SettingsModel.assistant;
+                        }
+                    }
+
+                    Text {
+                        text: "The assistant's endpoint and models are set from the LAN settings page.";
+                        font-size: 14px;
+                        color: Theme.text-dim;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if SettingsModel.section == 5: VerticalLayout {
+                    alignment: start;
+                    Group {
+                        InfoRows {
+                            rows: SettingsModel.about;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component QrPanel inherits VerticalLayout {
+    in property <string> step;
+    in property <image> qr;
+    in property <string> line1;
+    in property <string> line2;
+    spacing: 10px;
+    alignment: start;
+    Text {
+        text: root.step;
+        font-size: 18px;
+        font-weight: 700;
+        color: Theme.text;
+        horizontal-alignment: center;
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            background: #ffffff;
+            border-radius: 12px;
+            width: qr-image.width + 24px;
+            height: qr-image.height + 24px;
+            qr-image := Image {
+                source: root.qr;
+                image-rendering: pixelated;
+            }
+        }
+    }
+
+    Text {
+        text: root.line1;
+        font-size: 18px;
+        color: Theme.text;
+        horizontal-alignment: center;
+    }
+
+    Text {
+        text: root.line2;
+        font-size: 18px;
+        color: Theme.text-dim;
+        horizontal-alignment: center;
+    }
+}
+
+export component SetupScreen inherits Rectangle {
+    background: Theme.bg;
+
+    TouchArea { }
+
+    property <int> left: max(0, Setup.ends-s - Clock.now-s);
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            Image {
+                source: Icons.hotspot;
+                colorize: Theme.accent;
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+            }
+
+            Text {
+                text: "Connect to Wi-Fi";
+                font-size: 24px;
+                font-weight: 700;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            Text {
+                text: "Closes in \{floor(left / 60)}:\{mod(left, 60) < 10 ? "0" : ""}\{mod(left, 60)}";
+                font-size: 14px;
+                color: Theme.text-dim;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 24px;
+            vertical-stretch: 1;
+            QrPanel {
+                step: "1. Join this hotspot";
+                qr: Setup.join-qr;
+                line1: "Network: \{Setup.ssid}";
+                line2: "Password: \{Setup.password}";
+            }
+
+            QrPanel {
+                step: "2. Open the setup page";
+                qr: Setup.page-qr;
+                line1: Setup.url;
+                line2: "and choose your network";
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: Setup.status;
+                font-size: 18px;
+                color: Setup.failed ? Theme.danger : Theme.text-dim;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+
+            Button {
+                text: "Cancel";
+                primary: false;
+                clicked => {
+                    Setup.cancel();
+                }
+            }
+        }
+    }
+}

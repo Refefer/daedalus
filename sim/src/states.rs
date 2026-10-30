@@ -1,0 +1,174 @@
+//! Named UI states for the simulator and its screenshots.
+
+use std::rc::Rc;
+
+use anyhow::{Result, bail};
+use voice_core::scene::Scene;
+use voice_core::settings::{Settings, Theme, WifiNetwork};
+use w7c_ui::slint::{ComponentHandle, ModelRc, VecModel};
+use w7c_ui::{
+    App, AssistantState, BatteryLevel, Screen, SettingsModel, SetupStatus, Speaker, Status, TimerChip, UiEvent,
+    WifiStatus,
+};
+
+pub const SCREENSHOT_TIME: w7c_ui::LocalTime =
+    w7c_ui::LocalTime { year: 2026, month: 10, day: 29, weekday: 4, hour: 14, minute: 32 };
+
+pub const ALL: &[(&str, &str)] = &[
+    ("home", "idle home screen (dark)"),
+    ("home-light", "idle home screen (light theme)"),
+    ("home-pinned", "a home scene the agent pinned: clock, weather, timers"),
+    ("listening", "after the wake word"),
+    ("speaking", "an answer with a scene"),
+    ("transcript", "the transcript sheet, swiped up"),
+    ("demo", "every widget kind"),
+    ("demo-light", "every widget kind (light theme)"),
+    ("offline", "no network, low battery"),
+    ("settings-display", "settings: display"),
+    ("settings-time", "settings: time"),
+    ("settings-wifi", "settings: Wi-Fi"),
+    ("settings-assistant", "settings: assistant"),
+    ("setup", "Wi-Fi setup hotspot"),
+    ("setup-failed", "Wi-Fi setup after a wrong password"),
+];
+
+pub fn settings() -> Settings {
+    let mut settings = Settings::default();
+    for (ssid, password) in [("Cabin", "correct horse battery"), ("HomeNet", "staple-1234")] {
+        settings.wifi.add(WifiNetwork { ssid: ssid.try_into().unwrap(), password: password.try_into().unwrap() });
+    }
+    settings.assistant.base_url = Some("http://192.168.1.20/v1".try_into().unwrap());
+    settings.assistant.chat_model = Some("my-chat-model".try_into().unwrap());
+    settings
+}
+
+pub fn home() -> Scene {
+    Scene::default_home()
+}
+
+fn scene(json: &str) -> Box<Scene> {
+    Box::new(Scene::parse(json).unwrap_or_else(|e| panic!("bad demo scene: {e}")))
+}
+
+const DEMO: &str = r#"{"title":"Demo","cards":[
+  {"span":1,"title":"Outside","widgets":[{"type":"stat","label":"Temperature","value":"21","unit":"°C","trend":"up"},
+     {"type":"icon","name":"sun","label":"Sunny"}]},
+  {"span":1,"title":"Today","widgets":[{"type":"chart","label":"°C by hour","points":[12,13,15,18,20,21,21,19,17]},
+     {"type":"chart","style":"bars","label":"Rain mm","points":[0,0,1,3,2,0,0,0]}]},
+  {"span":2,"title":"Shopping","widgets":[{"type":"list","id":"shopping","checkable":true,
+     "items":["Milk",{"text":"Eggs","checked":true},{"text":"Coffee","detail":"the dark roast"},"Bread"]}]},
+  {"span":1,"widgets":[{"type":"progress","label":"Download","value":0.62},
+     {"type":"countdown","label":"Pasta","seconds":540}]},
+  {"span":1,"widgets":[{"type":"toggle","id":"lamp","label":"Desk lamp","on":true,"action":{"tool":"home__light","value_arg":"on"}},
+     {"type":"slider","id":"dim","label":"Dimmer","value":40,"action":{"tool":"home__dim","value_arg":"level"}}]},
+  {"span":1,"title":"Network","widgets":[{"type":"table","rows":[["IP","192.168.1.57"],["Signal","-58 dBm"],["Uptime","3 h 12 min"]]}]},
+  {"span":1,"widgets":[{"type":"qr","payload":"https://example.com/recipe","label":"Recipe on your phone"},
+     {"type":"button","label":"Read it out","action":{"say":"read the recipe"}}]}]}"#;
+
+const PINNED: &str = r#"{"keep":"home","cards":[
+  {"span":3,"widgets":[{"type":"clock"}]},
+  {"span":1,"widgets":[{"type":"icon","name":"cloud","label":"17 °C"},{"type":"text","size":"small","text":"Cloudy, rain after 6 pm."}]},
+  {"span":2,"title":"Next up","widgets":[{"type":"list","items":[{"text":"Dentist","detail":"Tomorrow 9:30"},{"text":"Bins out","detail":"Friday"}]}]},
+  {"span":2,"title":"Timers","widgets":[{"type":"countdown","label":"Bread","seconds":1260}]}]}"#;
+
+const WEATHER: &str = r#"{"title":"Weather","cards":[
+  {"span":2,"widgets":[{"type":"icon","name":"rain","label":"Showers from 3 pm"},{"type":"stat","label":"High","value":"16","unit":"°C","trend":"down"}]},
+  {"span":2,"title":"Chance of rain","widgets":[{"type":"chart","style":"bars","points":[5,10,20,60,80,70,40,20]}]}]}"#;
+
+fn connected() -> UiEvent {
+    UiEvent::Wifi(WifiStatus::Connected { ssid: "HomeNet".into(), rssi: -58, ip: "192.168.1.57".into() })
+}
+
+fn say(app: &App, speaker: Speaker, text: &str) {
+    app.handle(UiEvent::Said { speaker, text: text.into() });
+}
+
+fn light(app: &App) {
+    let mut s = settings();
+    s.display.theme = Theme::Light;
+    app.handle(UiEvent::Settings(Box::new(s)));
+}
+
+fn settings_section(app: &App, section: i32) {
+    app.window().global::<SettingsModel>().set_section(section);
+    app.window().set_screen(Screen::Settings);
+}
+
+fn setup(app: &App) {
+    app.handle(UiEvent::Setup(SetupStatus::Started {
+        ssid: "W7C-59EC".into(),
+        password: "k7m-p2x-9qr".into(),
+        url: "http://192.168.4.1/".into(),
+        closes_in_s: 600,
+    }));
+}
+
+/// Puts `app` into the named state.
+pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
+    if name != "offline" {
+        app.handle(connected());
+        app.handle(UiEvent::TimeSynced);
+    }
+    app.handle(UiEvent::About(vec![
+        ("Firmware".into(), "0.1.0 (simulator)".into()),
+        ("Address".into(), "192.168.1.57".into()),
+        ("Memory".into(), "73 KB internal, 10.4 MB PSRAM free".into()),
+    ]));
+    match name {
+        "home" => {}
+        "home-light" => light(app),
+        "home-pinned" => {
+            app.handle(UiEvent::Scene(scene(PINNED)));
+            let chips = vec![TimerChip { label: "Bread".into(), end_s: 1260 }];
+            app.window().global::<Status>().set_timers(ModelRc::new(VecModel::from(chips)));
+        }
+        "listening" => {
+            app.handle(UiEvent::Assistant(AssistantState::Listening));
+            app.handle(UiEvent::MicLevel(0.7));
+        }
+        "speaking" => {
+            say(app, Speaker::User, "What's the weather this afternoon?");
+            app.handle(UiEvent::Scene(scene(WEATHER)));
+            app.handle(UiEvent::Assistant(AssistantState::Speaking));
+            say(
+                app,
+                Speaker::Assistant,
+                "Showers are likely from about three o'clock, with a high of sixteen degrees — take an umbrella.",
+            );
+        }
+        "transcript" => {
+            say(app, Speaker::User, "What's the weather this afternoon?");
+            say(app, Speaker::Assistant, "Showers are likely from about three o'clock, with a high of sixteen degrees.");
+            app.handle(UiEvent::Said { speaker: Speaker::Notice, text: "Showed: Weather".into() });
+            say(app, Speaker::User, "And tomorrow?");
+            say(app, Speaker::Assistant, "Tomorrow looks dry and sunny, around nineteen degrees — a good day for the bins to go out.");
+            say(app, Speaker::User, "Thanks!");
+            say(app, Speaker::Assistant, "You're welcome. 👋");
+            app.window().set_transcript_open(true);
+        }
+        "demo" => app.handle(UiEvent::Scene(scene(DEMO))),
+        "demo-light" => {
+            light(app);
+            app.handle(UiEvent::Scene(scene(DEMO)));
+        }
+        "offline" => {
+            app.handle(UiEvent::Wifi(WifiStatus::Offline { retry_in_s: 30 }));
+            app.handle(UiEvent::Battery(Some(BatteryLevel { percent: 12, charging: false })));
+            app.handle(UiEvent::Assistant(AssistantState::Error));
+            app.handle(UiEvent::Line { speaker: Speaker::Notice, text: "Can't reach the assistant: no network.".into() });
+        }
+        "settings-display" => settings_section(app, 0),
+        "settings-time" => settings_section(app, 2),
+        "settings-wifi" => settings_section(app, 3),
+        "settings-assistant" => settings_section(app, 4),
+        "setup" => setup(app),
+        "setup-failed" => {
+            setup(app);
+            app.handle(UiEvent::Setup(SetupStatus::Failed(
+                "HomeNet rejected the password. Check it and try again.".into(),
+            )));
+        }
+        other => bail!("unknown state {other:?} (try --list)"),
+    }
+    Ok(())
+}

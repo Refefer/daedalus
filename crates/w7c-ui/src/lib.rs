@@ -1,0 +1,18 @@
+//! The 7C's user interface: the Slint components (`ui/*.slint`) and the controller that fills
+//! them ([`App`]). The firmware and the desktop simulator both run this crate; they differ only
+//! in the Slint platform and in the [`Backend`] that carries out what the UI asks for.
+//!
+//! Other threads talk to the UI through [`UiHandle::send`] with a [`UiEvent`]; everything else
+//! happens on the UI thread.
+
+mod app;
+mod chart;
+mod events;
+mod qr;
+mod scene_view;
+
+pub use app::{App, Backend, Change, LocalTime, WidgetInput};
+pub use events::{BatteryLevel, SetupStatus, UiEvent, UiHandle, WifiStatus};
+pub use slint;
+
+slint::include_modules!();

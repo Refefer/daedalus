@@ -484,6 +484,8 @@ pub struct Time {
     pub tz: TzString,
     /// Used alongside any NTP server the DHCP server announces.
     pub ntp_server: Hostname,
+    /// 24-hour clock (`14:05`) or 12-hour (`2:05 PM`).
+    pub clock_24h: bool,
 }
 
 impl Default for Time {
@@ -491,6 +493,7 @@ impl Default for Time {
         Self {
             tz: TzString("UTC0".into()),
             ntp_server: Hostname("pool.ntp.org".into()),
+            clock_24h: true,
         }
     }
 }

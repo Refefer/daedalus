@@ -1,0 +1,444 @@
+// The canvas: rows of cards holding widgets, as packed by voice_core::scene. The depth is fixed
+// (row → card → widget) since Slint components can't recurse; every widget kind is one branch
+// of WidgetView, fed from a flat WidgetData struct.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Button, Slider, Switch } from "controls.slint";
+
+export enum WidgetKind { clock, text, stat, list, table, progress, chart, countdown, icon, qr, button, toggle, slider }
+
+// A list item, or a table row (text = key, detail = value).
+export struct ItemData {
+    text: string,
+    detail: string,
+    checked: bool,
+}
+
+export struct WidgetData {
+    kind: WidgetKind,
+    // Position in the scene, passed back by CanvasActions.
+    index: int,
+    // Text body, or the label of everything else.
+    text: string,
+    // stat: the value and unit.
+    value-text: string,
+    unit: string,
+    // text: 0 small, 1 body, 2 large, 3 huge.
+    size: int,
+    // stat: 0 none, 1 up, 2 down, 3 flat.
+    trend: int,
+    checkable: bool,
+    items: [ItemData],
+    // progress: 0..1; slider: the value within minimum..maximum.
+    value: float,
+    minimum: float,
+    maximum: float,
+    on: bool,
+    // chart: a line (an alpha mask in `image`) or bars (heights 0..1).
+    bars: [float],
+    // countdown: deadline and length on Clock.now-s.
+    end-s: int,
+    total-s: int,
+    // icon: index into Icons.content; qr: the code; chart: the line.
+    icon: int,
+    image: image,
+    // clock: show the date.
+    date: bool,
+    // The card spans two or more columns (the clock picks its size from this).
+    wide: bool,
+}
+
+export struct CardData {
+    title: string,
+    span: int,
+    // The card has a widget that fills it (the clock) rather than stacking from the top.
+    fill: bool,
+    widgets: [WidgetData],
+}
+
+export struct RowData {
+    cards: [CardData],
+}
+
+export global Clock {
+    in property <string> time: "--:--";
+    in property <string> date;
+    // Monotonic seconds, for countdowns.
+    in property <int> now-s;
+}
+
+export global CanvasActions {
+    callback activated(int);
+    callback toggled(int, bool);
+    callback slid(int, float);
+    callback item-toggled(int, int, bool);
+}
+
+component Label inherits Text {
+    font-size: 14px;
+    color: Theme.text-dim;
+    overflow: elide;
+}
+
+component WidgetView inherits Rectangle {
+    in property <WidgetData> w;
+
+    property <int> remaining: max(0, w.end-s - Clock.now-s);
+    property <int> minutes: floor(remaining / 60);
+    property <int> seconds: mod(remaining, 60);
+
+    vertical-stretch: w.kind == WidgetKind.clock ? 1 : 0;
+
+    VerticalLayout {
+        spacing: 8px;
+        alignment: w.kind == WidgetKind.clock ? center : start;
+
+        if w.kind == WidgetKind.clock: VerticalLayout {
+            spacing: 0;
+            Text {
+                text: Clock.time;
+                font-size: w.wide ? 112px : 48px;
+                color: Theme.text;
+                horizontal-alignment: center;
+            }
+
+            if w.date: Text {
+                text: Clock.date;
+                font-size: w.wide ? 24px : 18px;
+                color: Theme.text-dim;
+                horizontal-alignment: center;
+            }
+        }
+
+        if w.kind == WidgetKind.text: Text {
+            text: w.text;
+            font-size: w.size == 0 ? 14px : w.size == 2 ? 24px : w.size == 3 ? 32px : 18px;
+            font-weight: w.size == 3 ? 700 : 400;
+            color: w.size == 0 ? Theme.text-dim : Theme.text;
+            wrap: word-wrap;
+        }
+
+        if w.kind == WidgetKind.stat: VerticalLayout {
+            spacing: 2px;
+            Label {
+                text: w.text;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: w.value-text;
+                    font-size: 48px;
+                    color: Theme.text;
+                    vertical-alignment: bottom;
+                }
+
+                if w.unit != "": Text {
+                    text: w.unit;
+                    font-size: 24px;
+                    color: Theme.text-dim;
+                    vertical-alignment: bottom;
+                }
+                if w.trend != 0: Image {
+                    source: w.trend == 1 ? Icons.trend-up : w.trend == 2 ? Icons.trend-down : Icons.trend-flat;
+                    colorize: w.trend == 1 ? Theme.good : w.trend == 2 ? Theme.danger : Theme.text-dim;
+                    width: 24px;
+                    height: 24px;
+                    y: parent.height - self.height - 8px;
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.list: VerticalLayout {
+            spacing: 0;
+            for item[i] in w.items: Rectangle {
+                HorizontalLayout {
+                    spacing: 10px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    if w.checkable: Image {
+                        source: item.checked ? Icons.box-checked : Icons.box-empty;
+                        colorize: item.checked ? Theme.accent : Theme.text-dim;
+                        width: 24px;
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: item.text;
+                            font-size: 18px;
+                            color: item.checked ? Theme.text-dim : Theme.text;
+                            overflow: elide;
+                        }
+
+                        if item.detail != "": Label {
+                            text: item.detail;
+                        }
+                    }
+                }
+
+                if i > 0: Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.line;
+                }
+                if w.checkable: TouchArea {
+                    clicked => {
+                        CanvasActions.item-toggled(w.index, i, !item.checked);
+                    }
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.table: VerticalLayout {
+            spacing: 6px;
+            for row in w.items: HorizontalLayout {
+                spacing: 12px;
+                Label {
+                    text: row.text;
+                    font-size: 18px;
+                    horizontal-stretch: 1;
+                }
+
+                Text {
+                    text: row.detail;
+                    font-size: 18px;
+                    color: Theme.text;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.progress: VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                Label {
+                    text: w.text;
+                    horizontal-stretch: 1;
+                }
+
+                Label {
+                    text: "\{round(w.value * 100)}%";
+                    horizontal-alignment: right;
+                }
+            }
+
+            Rectangle {
+                height: 10px;
+                border-radius: 5px;
+                background: Theme.surface-high;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * w.value;
+                    border-radius: 5px;
+                    background: Theme.accent;
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.chart: VerticalLayout {
+            spacing: 6px;
+            if w.text != "": Label {
+                text: w.text;
+            }
+            if w.bars.length == 0: Image {
+                height: 96px;
+                source: w.image;
+                colorize: Theme.accent;
+                image-fit: fill;
+            }
+            if w.bars.length > 0: HorizontalLayout {
+                height: 96px;
+                spacing: 4px;
+                for bar in w.bars: Rectangle {
+                    Rectangle {
+                        y: parent.height * (1 - bar);
+                        height: max(2px, parent.height * bar);
+                        border-radius: 3px;
+                        background: Theme.accent;
+                    }
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.countdown: VerticalLayout {
+            spacing: 6px;
+            if w.text != "": Label {
+                text: w.text;
+            }
+            Text {
+                text: "\{minutes}:\{seconds < 10 ? "0" : ""}\{seconds}";
+                font-size: 48px;
+                color: remaining == 0 ? Theme.speaking : Theme.text;
+            }
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.surface-high;
+                Rectangle {
+                    x: 0;
+                    width: w.total-s > 0 ? parent.width * remaining / w.total-s : 0;
+                    border-radius: 3px;
+                    background: Theme.accent;
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.icon: HorizontalLayout {
+            spacing: 12px;
+            alignment: start;
+            Image {
+                source: Icons.content(w.icon);
+                colorize: Theme.accent;
+                width: 56px;
+                height: 56px;
+            }
+
+            if w.text != "": Text {
+                text: w.text;
+                font-size: 24px;
+                color: Theme.text;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        if w.kind == WidgetKind.qr: VerticalLayout {
+            spacing: 8px;
+            alignment: start;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    // A light quiet zone, whatever the theme: scanners expect dark on light.
+                    background: #ffffff;
+                    border-radius: 8px;
+                    width: qr.width + 16px;
+                    height: qr.height + 16px;
+                    qr := Image {
+                        source: w.image;
+                        image-rendering: pixelated;
+                    }
+                }
+            }
+
+            if w.text != "": Label {
+                text: w.text;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        if w.kind == WidgetKind.button: Button {
+            text: w.text;
+            clicked => {
+                CanvasActions.activated(w.index);
+            }
+        }
+
+        if w.kind == WidgetKind.toggle: HorizontalLayout {
+            spacing: 12px;
+            min-height: 44px;
+            Text {
+                text: w.text;
+                font-size: 18px;
+                color: Theme.text;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    on: w.on;
+                    toggled(on) => {
+                        CanvasActions.toggled(w.index, on);
+                    }
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.slider: VerticalLayout {
+            spacing: 0;
+            HorizontalLayout {
+                Label {
+                    text: w.text;
+                    horizontal-stretch: 1;
+                }
+
+                Label {
+                    text: round(slider.value);
+                    horizontal-alignment: right;
+                }
+            }
+
+            slider := Slider {
+                value: w.value;
+                minimum: w.minimum;
+                maximum: w.maximum;
+                released(value) => {
+                    CanvasActions.slid(w.index, value);
+                }
+            }
+        }
+    }
+}
+
+component Card inherits Rectangle {
+    in property <CardData> card;
+
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    clip: true;
+
+    VerticalLayout {
+        padding: Theme.pad;
+        spacing: 12px;
+        // Widgets keep their natural height when the row is taller than the card needs; a
+        // clock instead takes the whole card.
+        alignment: card.fill ? LayoutAlignment.stretch : LayoutAlignment.start;
+        if card.title != "": Text {
+            text: card.title;
+            font-size: 14px;
+            font-weight: 700;
+            color: Theme.text-dim;
+            overflow: elide;
+        }
+        for widget in card.widgets: WidgetView {
+            w: widget;
+        }
+    }
+}
+
+// Scrolls vertically when the scene is taller than the canvas; otherwise rows stretch to fill
+// it, so a one-card scene (the home clock) takes the whole canvas.
+export component Canvas inherits Rectangle {
+    in property <[RowData]> rows;
+
+    property <length> column: (self.width - 2 * Theme.gap - 3 * Theme.gap) / 4;
+
+    flick := Flickable {
+        content-height: max(self.height, content.preferred-height);
+        mouse-drag-pan-enabled: true;
+
+        content := VerticalLayout {
+            padding: Theme.gap;
+            spacing: Theme.gap;
+            height: flick.content-height;
+            for row in root.rows: HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: start;
+                for card in row.cards: Card {
+                    card: card;
+                    width: root.column * card.span + Theme.gap * (card.span - 1);
+                }
+            }
+        }
+    }
+}

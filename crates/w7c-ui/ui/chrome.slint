@@ -1,0 +1,408 @@
+// The fixed frame around the canvas: the top bar, the conversation line and the transcript sheet.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Clock } from "canvas.slint";
+import { IconButton } from "controls.slint";
+import { ListView } from "std-widgets.slint";
+
+export enum AssistantState { idle, listening, thinking, speaking, error }
+
+export enum Speaker { user, assistant, notice }
+
+export struct TranscriptEntry {
+    speaker: Speaker,
+    text: string,
+}
+
+export struct TimerChip {
+    label: string,
+    end-s: int,
+}
+
+export global Status {
+    in property <AssistantState> assistant;
+    // -1: Wi-Fi off or not connected; 0..4 signal bars when connected.
+    in property <int> wifi-bars: -1;
+    // -1: no battery.
+    in property <int> battery: -1;
+    in property <bool> charging;
+    in property <[TimerChip]> timers;
+
+    // The conversation line.
+    in property <Speaker> line-speaker: Speaker.notice;
+    in property <string> line;
+    // Microphone level 0..1 while listening.
+    in property <float> mic-level;
+
+    callback open-settings();
+    callback talk();
+    callback interrupt();
+}
+
+component StateDot inherits Rectangle {
+    in property <AssistantState> state;
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    background: state == AssistantState.listening ? Theme.listening : state == AssistantState.thinking ? Theme.thinking : state == AssistantState.speaking ? Theme.speaking : state == AssistantState.error ? Theme.danger : Theme.text-faint;
+}
+
+component Battery inherits Rectangle {
+    in property <int> percent;
+    in property <bool> charging;
+    width: 26px;
+    height: 14px;
+    Rectangle {
+        x: 0;
+        width: 23px;
+        border-radius: 3px;
+        border-width: 1.5px;
+        border-color: Theme.text-dim;
+        Rectangle {
+            x: 3px;
+            y: 3px;
+            height: parent.height - 6px;
+            width: (parent.width - 6px) * clamp(root.percent, 0, 100) / 100;
+            border-radius: 1px;
+            background: root.charging ? Theme.good : root.percent <= 15 ? Theme.danger : Theme.text;
+        }
+    }
+
+    Rectangle {
+        x: 23px;
+        y: 4px;
+        width: 3px;
+        height: 6px;
+        border-radius: 1px;
+        background: Theme.text-dim;
+    }
+}
+
+export component TopBar inherits Rectangle {
+    height: Theme.bar-height;
+    background: Theme.bg;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 0px;
+        spacing: 12px;
+
+        Text {
+            text: Clock.time;
+            font-size: 18px;
+            font-weight: 700;
+            color: Theme.text;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+
+        Text {
+            text: Clock.date;
+            font-size: 14px;
+            color: Theme.text-dim;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+
+        if Status.assistant != AssistantState.idle: HorizontalLayout {
+            spacing: 6px;
+            padding-left: 8px;
+            horizontal-stretch: 0;
+            VerticalLayout {
+                alignment: center;
+                StateDot {
+                    state: Status.assistant;
+                }
+            }
+
+            Text {
+                text: Status.assistant == AssistantState.listening ? "Listening" : Status.assistant == AssistantState.thinking ? "Thinking" : Status.assistant == AssistantState.speaking ? "Speaking" : "Problem";
+                font-size: 14px;
+                color: Theme.text-dim;
+                vertical-alignment: center;
+            }
+        }
+
+        for timer in Status.timers: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: Theme.surface-high;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 10px;
+                    spacing: 4px;
+                    Image {
+                        source: Icons.timer-chip;
+                        colorize: Theme.accent;
+                        width: 18px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    property <int> left: max(0, timer.end-s - Clock.now-s);
+                    Text {
+                        text: "\{floor(left / 60)}:\{mod(left, 60) < 10 ? "0" : ""}\{mod(left, 60)}";
+                        font-size: 14px;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        if Status.battery >= 0: HorizontalLayout {
+            spacing: 6px;
+            horizontal-stretch: 0;
+            VerticalLayout {
+                alignment: center;
+                Battery {
+                    percent: Status.battery;
+                    charging: Status.charging;
+                }
+            }
+
+            Text {
+                text: "\{Status.battery}%";
+                font-size: 14px;
+                color: Theme.text-dim;
+                vertical-alignment: center;
+            }
+        }
+
+        Image {
+            source: Status.wifi-bars < 0 ? Icons.wifi-off : Status.wifi-bars >= 4 ? Icons.wifi-4 : Status.wifi-bars == 3 ? Icons.wifi-3 : Status.wifi-bars == 2 ? Icons.wifi-2 : Status.wifi-bars == 1 ? Icons.wifi-1 : Icons.wifi-0;
+            colorize: Status.wifi-bars < 0 ? Theme.text-faint : Theme.text-dim;
+            width: 24px;
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.settings;
+                tint: Theme.text-dim;
+                width: 56px;
+                height: 40px;
+                size: 36px;
+                clicked => {
+                    Status.open-settings();
+                }
+            }
+        }
+    }
+}
+
+// The single line of conversation at the bottom. Swipe up to open the transcript.
+export component ConversationLine inherits Rectangle {
+    callback swipe-up();
+
+    height: Theme.line-height;
+    background: Theme.bg;
+
+    property <bool> active: Status.assistant != AssistantState.idle && Status.assistant != AssistantState.error;
+
+    Rectangle {
+        y: 0;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    // A grab handle: the swipe-up hint.
+    Rectangle {
+        y: 6px;
+        width: 36px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.line;
+    }
+
+    swipe := TouchArea {
+        property <bool> swiped;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                self.swiped = false;
+            }
+        }
+        moved => {
+            if !self.swiped && self.pressed-y - self.mouse-y > 24px {
+                self.swiped = true;
+                root.swipe-up();
+            }
+        }
+        clicked => {
+            if !self.swiped && root.active {
+                Status.interrupt();
+            } else if !self.swiped {
+                root.swipe-up();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 4px;
+        spacing: 12px;
+
+        // Listening: a level meter; otherwise who is speaking.
+        if Status.assistant == AssistantState.listening: HorizontalLayout {
+            spacing: 3px;
+            horizontal-stretch: 0;
+            for i in [0.6, 1.0, 0.8, 0.5] : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 4px;
+                    height: max(4px, 28px * min(1, Status.mic-level * i * 1.4));
+                    border-radius: 2px;
+                    background: Theme.listening;
+                }
+            }
+        }
+        if Status.assistant != AssistantState.listening && Status.line-speaker != Speaker.notice: Text {
+            horizontal-stretch: 0;
+            text: Status.line-speaker == Speaker.user ? "You" : "Assistant";
+            font-size: 14px;
+            font-weight: 700;
+            color: Status.line-speaker == Speaker.user ? Theme.text-dim : Theme.speaking;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: Status.line;
+            font-size: 18px;
+            color: Status.line-speaker == Speaker.notice ? Theme.text-dim : Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: root.active ? Icons.stop : Icons.mic;
+                filled: !root.active;
+                tint: Theme.text;
+                size: 44px;
+                width: 52px;
+                height: 52px;
+                clicked => {
+                    if root.active {
+                        Status.interrupt();
+                    } else {
+                        Status.talk();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The whole conversation, slid up over the canvas. Swipe down on the header (or tap the
+// chevron) to close.
+export component TranscriptSheet inherits Rectangle {
+    in property <[TranscriptEntry]> entries;
+    callback close();
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        header := Rectangle {
+            height: 48px;
+            Rectangle {
+                y: 6px;
+                width: 36px;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.line;
+            }
+
+            TouchArea {
+                property <bool> swiped;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        self.swiped = false;
+                    }
+                }
+                moved => {
+                    if !self.swiped && self.mouse-y - self.pressed-y > 24px {
+                        self.swiped = true;
+                        root.close();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 16px;
+                Text {
+                    text: "Conversation";
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                IconButton {
+                    icon: Icons.down;
+                    tint: Theme.text-dim;
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+        }
+
+        if root.entries.length == 0: Text {
+            text: "Nothing said yet. Say \"Computer\" or tap the microphone.";
+            font-size: 18px;
+            color: Theme.text-dim;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            vertical-stretch: 1;
+        }
+        if root.entries.length > 0: ListView {
+            mouse-drag-pan-enabled: true;
+            vertical-stretch: 1;
+            for entry in root.entries: HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                alignment: entry.speaker == Speaker.user ? end : start;
+                if entry.speaker == Speaker.notice: Text {
+                    text: entry.text;
+                    font-size: 14px;
+                    color: Theme.text-faint;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                    horizontal-alignment: center;
+                }
+                // Sized by hand: a layout would measure the wrapped text's height at its
+                // unwrapped width.
+                if entry.speaker != Speaker.notice: Rectangle {
+                    width: min(bubble-text.preferred-width, 560px) + 24px;
+                    height: bubble-text.height + 20px;
+                    border-radius: 14px;
+                    background: entry.speaker == Speaker.user ? Theme.surface-high : Theme.surface;
+                    bubble-text := Text {
+                        x: 12px;
+                        y: 10px;
+                        width: parent.width - 24px;
+                        text: entry.text;
+                        font-size: 18px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

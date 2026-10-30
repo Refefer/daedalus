@@ -1,0 +1,24 @@
+[package]
+name = "w7c-ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The 7C's Slint UI and its controller, shared by the firmware and the desktop simulator"
+
+[features]
+# Slint without std, as on the device (its std feature pulls system-font discovery that doesn't
+# build for ESP-IDF). The simulator's headless screenshots use it too.
+mcu = ["slint/unsafe-single-threaded", "slint/libm"]
+# On the desktop: a winit window for the simulator.
+desktop = ["slint/std", "slint/backend-winit"]
+
+[dependencies]
+log = "0.4"
+qrcodegen = "1.8"
+serde_json = "1"
+slint = { version = "1.18", default-features = false, features = ["compat-1-2", "renderer-software"] }
+voice-core = { path = "../voice-core" }
+
+[build-dependencies]
+slint-build = "1.18"
+voice-core = { path = "../voice-core" }

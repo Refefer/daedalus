@@ -1,0 +1,579 @@
+//! The UI controller: owns the window, turns [`UiEvent`]s and settings into Slint state, and
+//! hands user actions to the [`Backend`].
+
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use voice_core::display_text::sanitize;
+use voice_core::scene::{Keep, Scene, Widget};
+use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
+
+use crate::events::{SetupStatus, UiEvent, WifiStatus};
+use crate::scene_view::{self, Shown};
+use crate::{
+    AppWindow, AssistantState, CanvasActions, Clock, ItemData, NetworkRow, Screen, SettingsModel, Setup, Speaker, Status,
+    Theme, TranscriptEntry,
+};
+
+/// Wall-clock time in the configured zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: i32,
+    /// 1–12.
+    pub month: u8,
+    pub day: u8,
+    /// 0 = Sunday.
+    pub weekday: u8,
+    pub hour: u8,
+    pub minute: u8,
+}
+
+/// A setting the user changed on the device. The new value is in the settings passed along.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    Brightness,
+    Volume,
+    Theme,
+    SleepAfter,
+    TimeZone,
+    HourFormat,
+    ForgetNetwork(Ssid),
+}
+
+/// What happened to a widget the agent put on screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WidgetInput {
+    Pressed,
+    Toggled(bool),
+    Slid(f32),
+    ItemToggled { item: usize, checked: bool },
+}
+
+/// The device side of the UI. Called on the UI thread; implementations hand slow work to their
+/// own threads.
+pub trait Backend {
+    /// Local time, or `None` until the clock has been set.
+    fn local_time(&self) -> Option<LocalTime>;
+    /// Brightness while a slider is being dragged (not saved).
+    fn preview_brightness(&self, brightness: Percent);
+    /// Applies a changed setting to the hardware and stores the settings.
+    fn settings_changed(&self, settings: &Settings, change: Change);
+    fn start_setup(&self);
+    fn cancel_setup(&self);
+    /// The microphone button: start listening.
+    fn talk(&self);
+    /// Stop speaking or listening.
+    fn interrupt(&self);
+    /// Turns the backlight on or off (screen sleep).
+    fn screen_power(&self, on: bool);
+    fn widget_input(&self, widget: &Widget, input: WidgetInput);
+}
+
+/// Most transcript entries kept for display (the agent keeps its own history).
+const TRANSCRIPT_MAX: usize = 50;
+
+/// The hint on the conversation line when nothing has been said.
+const IDLE_HINT: &str = "Say \"Computer\" or tap the microphone";
+
+pub struct App {
+    window: AppWindow,
+    backend: Rc<dyn Backend>,
+    settings: RefCell<Settings>,
+    home: RefCell<Scene>,
+    /// A scene shown over the home scene.
+    overlay: RefCell<Option<Scene>>,
+    shown: RefCell<Vec<Shown>>,
+    transcript: Rc<VecModel<TranscriptEntry>>,
+    wifi: RefCell<WifiStatus>,
+    time_synced: Cell<bool>,
+    started: Instant,
+    /// The minute last shown on the clock (with the hour format), to skip redundant updates.
+    shown_minute: Cell<Option<(LocalTime, bool)>>,
+    last_activity: Cell<Instant>,
+    asleep: Cell<bool>,
+    ticker: slint::Timer,
+}
+
+thread_local! {
+    static APP: RefCell<Weak<App>> = const { RefCell::new(Weak::new()) };
+}
+
+/// Runs `f` with the UI thread's app, if there is one.
+pub(crate) fn with_app(f: impl FnOnce(&App)) {
+    if let Some(app) = APP.with(|a| a.borrow().upgrade()) {
+        f(&app);
+    }
+}
+
+impl App {
+    /// Creates the window (not yet shown) on the current thread, which becomes the UI thread.
+    pub fn new(backend: Rc<dyn Backend>, settings: Settings, home: Scene) -> Result<Rc<App>, slint::PlatformError> {
+        let window = AppWindow::new()?;
+        let transcript = Rc::new(VecModel::default());
+        window.set_transcript(ModelRc::from(transcript.clone()));
+        let app = Rc::new(App {
+            window,
+            backend,
+            settings: RefCell::new(settings),
+            home: RefCell::new(home),
+            overlay: RefCell::new(None),
+            shown: RefCell::new(Vec::new()),
+            transcript,
+            wifi: RefCell::new(WifiStatus::Off),
+            time_synced: Cell::new(false),
+            started: Instant::now(),
+            shown_minute: Cell::new(None),
+            last_activity: Cell::new(Instant::now()),
+            asleep: Cell::new(false),
+            ticker: slint::Timer::default(),
+        });
+        APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
+        app.connect();
+        app.apply_settings();
+        app.render_scene();
+        app.set_line(Speaker::Notice, IDLE_HINT);
+        app.tick();
+        let weak = Rc::downgrade(&app);
+        app.ticker.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            if let Some(app) = weak.upgrade() {
+                app.tick();
+            }
+        });
+        Ok(app)
+    }
+
+    pub fn window(&self) -> &AppWindow {
+        &self.window
+    }
+
+    /// Call when a touch starts, before dispatching it. Returns `false` if the touch only woke
+    /// the screen and should not reach the UI.
+    pub fn touch(&self) -> bool {
+        self.last_activity.set(Instant::now());
+        if self.asleep.get() {
+            self.wake();
+            return false;
+        }
+        true
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        self.asleep.get()
+    }
+
+    pub fn handle(&self, event: UiEvent) {
+        let status = self.window.global::<Status>();
+        match event {
+            UiEvent::Assistant(state) => {
+                status.set_assistant(state);
+                if state != AssistantState::Idle {
+                    self.last_activity.set(Instant::now());
+                    self.wake();
+                }
+                if state == AssistantState::Listening {
+                    self.set_line(Speaker::Notice, "Listening…");
+                } else if state == AssistantState::Idle && status.get_line_speaker() == Speaker::Notice {
+                    self.set_line(Speaker::Notice, IDLE_HINT);
+                }
+            }
+            UiEvent::MicLevel(level) => status.set_mic_level(level.clamp(0.0, 1.0)),
+            UiEvent::Line { speaker, text } => self.set_line(speaker, &text),
+            UiEvent::Said { speaker, text } => {
+                let text: SharedString = sanitize(&text, false).as_ref().into();
+                self.set_line(speaker, &text);
+                if self.transcript.row_count() == TRANSCRIPT_MAX {
+                    self.transcript.remove(0);
+                }
+                self.transcript.push(TranscriptEntry { speaker, text });
+            }
+            UiEvent::Wifi(wifi) => {
+                status.set_wifi_bars(wifi.bars().map_or(-1, i32::from));
+                *self.wifi.borrow_mut() = wifi;
+                self.apply_wifi_settings();
+            }
+            UiEvent::Battery(level) => {
+                status.set_battery(level.map_or(-1, |l| i32::from(l.percent)));
+                status.set_charging(level.is_some_and(|l| l.charging));
+            }
+            UiEvent::TimeSynced => {
+                self.time_synced.set(true);
+                self.apply_time_status();
+                self.tick();
+            }
+            UiEvent::Settings(settings) => {
+                *self.settings.borrow_mut() = *settings;
+                self.apply_settings();
+            }
+            UiEvent::Setup(setup) => self.apply_setup(setup),
+            UiEvent::Scene(scene) => {
+                if scene.keep() == Keep::Home {
+                    *self.home.borrow_mut() = *scene;
+                    *self.overlay.borrow_mut() = None;
+                } else {
+                    *self.overlay.borrow_mut() = Some(*scene);
+                }
+                self.render_scene();
+            }
+            UiEvent::ClearScene => {
+                if self.overlay.borrow_mut().take().is_some() {
+                    self.render_scene();
+                }
+            }
+            UiEvent::About(rows) => {
+                let rows: Vec<ItemData> = rows
+                    .into_iter()
+                    .map(|(k, v)| ItemData { text: k.into(), detail: v.into(), checked: false })
+                    .collect();
+                self.window.global::<SettingsModel>().set_about(ModelRc::new(VecModel::from(rows)));
+            }
+        }
+    }
+
+    fn now_s(&self) -> i32 {
+        self.started.elapsed().as_secs() as i32
+    }
+
+    fn set_line(&self, speaker: Speaker, text: &str) {
+        let status = self.window.global::<Status>();
+        status.set_line_speaker(speaker);
+        status.set_line(sanitize(text, false).as_ref().into());
+    }
+
+    fn wake(&self) {
+        if self.asleep.replace(false) {
+            self.backend.screen_power(true);
+            self.shown_minute.set(None);
+            self.tick();
+        }
+    }
+
+    /// Once a second: the clocks, and screen sleep.
+    fn tick(&self) {
+        if self.asleep.get() {
+            return;
+        }
+        self.window.global::<Clock>().set_now_s(self.now_s());
+        let clock_24h = self.settings.borrow().time.clock_24h;
+        let now = self.backend.local_time();
+        let key = now.map(|t| (t, clock_24h));
+        if key != self.shown_minute.get() {
+            self.shown_minute.set(key);
+            let clock = self.window.global::<Clock>();
+            match now {
+                Some(t) => {
+                    clock.set_time(format_time(&t, clock_24h).into());
+                    clock.set_date(format_date(&t).into());
+                }
+                None => {
+                    clock.set_time("--:--".into());
+                    clock.set_date(SharedString::default());
+                }
+            }
+        }
+        let sleep_after = self.settings.borrow().display.sleep_after;
+        let idle = self.window.global::<Status>().get_assistant() == AssistantState::Idle;
+        if let Some(minutes) = sleep_after.minutes()
+            && idle
+            && self.window.get_screen() == Screen::Home
+            && self.last_activity.get().elapsed() >= Duration::from_secs(u64::from(minutes) * 60)
+        {
+            self.asleep.set(true);
+            self.window.set_transcript_open(false);
+            self.backend.screen_power(false);
+        }
+    }
+
+    fn render_scene(&self) {
+        let overlay = self.overlay.borrow();
+        let home = self.home.borrow();
+        let scene = overlay.as_ref().unwrap_or(&home);
+        let rows = scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut());
+        self.window.set_rows(rows);
+    }
+
+    fn current_widget(&self, index: i32, f: impl FnOnce(&Widget, &Shown)) {
+        let overlay = self.overlay.borrow();
+        let home = self.home.borrow();
+        let scene = overlay.as_ref().unwrap_or(&home);
+        let shown = self.shown.borrow();
+        if let Some(s) = usize::try_from(index).ok().and_then(|i| shown.get(i)) {
+            f(&scene.cards()[s.card].widgets[s.widget], s);
+        }
+    }
+
+    fn connect(self: &Rc<Self>) {
+        let status = self.window.global::<Status>();
+        let weak = Rc::downgrade(self);
+        let on = move |f: fn(&App)| {
+            let weak = weak.clone();
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    f(&app);
+                }
+            }
+        };
+        status.on_open_settings(on(|app| {
+            app.window.set_transcript_open(false);
+            app.window.set_screen(Screen::Settings);
+        }));
+        status.on_talk(on(|app| app.backend.talk()));
+        status.on_interrupt(on(|app| app.backend.interrupt()));
+
+        let actions = self.window.global::<CanvasActions>();
+        let weak = Rc::downgrade(self);
+        actions.on_activated(move |index| {
+            if let Some(app) = weak.upgrade() {
+                app.current_widget(index, |w, _| app.backend.widget_input(w, WidgetInput::Pressed));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        actions.on_toggled(move |index, on| {
+            if let Some(app) = weak.upgrade() {
+                app.current_widget(index, |w, _| app.backend.widget_input(w, WidgetInput::Toggled(on)));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        actions.on_slid(move |index, value| {
+            if let Some(app) = weak.upgrade() {
+                app.current_widget(index, |w, _| app.backend.widget_input(w, WidgetInput::Slid(value)));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        actions.on_item_toggled(move |index, item, checked| {
+            if let Some(app) = weak.upgrade() {
+                app.current_widget(index, |w, shown| {
+                    // Tick the box at once; the agent hears about it through the backend.
+                    if let Some(data) = shown.model.row_data(shown.widget)
+                        && let Some(mut entry) = data.items.row_data(item as usize)
+                    {
+                        entry.checked = checked;
+                        data.items.set_row_data(item as usize, entry);
+                    }
+                    app.backend.widget_input(w, WidgetInput::ItemToggled { item: item as usize, checked });
+                });
+            }
+        });
+
+        let model = self.window.global::<SettingsModel>();
+        model.on_close(on(|app| app.window.set_screen(Screen::Home)));
+        let weak = Rc::downgrade(self);
+        model.on_brightness_changed(move |v| {
+            if let Some(app) = weak.upgrade() {
+                app.backend.preview_brightness(Percent::saturating(v.round() as i32));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_brightness_done(move |v| {
+            if let Some(app) = weak.upgrade() {
+                app.change(Change::Brightness, |s| s.display.brightness = Percent::saturating(v.round() as i32));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_volume_done(move |v| {
+            if let Some(app) = weak.upgrade() {
+                app.change(Change::Volume, |s| s.audio.volume = Percent::saturating(v.round() as i32));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_theme_chosen(move |i| {
+            if let Some(app) = weak.upgrade() {
+                let theme = if i == 1 { ThemeChoice::Light } else { ThemeChoice::Dark };
+                app.change(Change::Theme, |s| s.display.theme = theme);
+                app.window.global::<Theme>().set_dark(theme == ThemeChoice::Dark);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_sleep_chosen(move |i| {
+            if let Some(app) = weak.upgrade() {
+                let minutes = SleepAfter::CHOICES.get(i as usize).copied().unwrap_or(0);
+                if let Ok(sleep) = SleepAfter::try_from(minutes) {
+                    app.change(Change::SleepAfter, |s| s.display.sleep_after = sleep);
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_zone_chosen(move |i| {
+            if let Some(app) = weak.upgrade()
+                && let Some((_, tz)) = TIME_ZONES.get(i as usize)
+                && let Ok(tz) = TzString::try_from(*tz)
+            {
+                app.change(Change::TimeZone, |s| s.time.tz = tz);
+                app.shown_minute.set(None);
+                app.tick();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_hour_format_chosen(move |i| {
+            if let Some(app) = weak.upgrade() {
+                app.change(Change::HourFormat, |s| s.time.clock_24h = i == 0);
+                app.tick();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_forget_network(move |ssid| {
+            if let Some(app) = weak.upgrade()
+                && let Ok(ssid) = Ssid::try_from(ssid.as_str())
+            {
+                let forgotten = ssid.clone();
+                app.change(Change::ForgetNetwork(ssid), |s| {
+                    s.wifi.remove(&forgotten);
+                });
+                app.apply_wifi_settings();
+            }
+        });
+        model.on_add_network(on(|app| app.backend.start_setup()));
+        self.window.global::<Setup>().on_cancel(on(|app| app.backend.cancel_setup()));
+    }
+
+    fn change(&self, change: Change, edit: impl FnOnce(&mut Settings)) {
+        let mut settings = self.settings.borrow_mut();
+        edit(&mut settings);
+        self.backend.settings_changed(&settings, change);
+    }
+
+    /// Fills the settings screen (and theme) from the current settings.
+    fn apply_settings(&self) {
+        let settings = self.settings.borrow();
+        self.window.global::<Theme>().set_dark(settings.display.theme == ThemeChoice::Dark);
+        let model = self.window.global::<SettingsModel>();
+        model.set_brightness(f32::from(settings.display.brightness.get()));
+        model.set_volume(f32::from(settings.audio.volume.get()));
+        model.set_theme(i32::from(settings.display.theme == ThemeChoice::Light));
+        let sleep_options: Vec<SharedString> = SleepAfter::CHOICES
+            .iter()
+            .map(|&m| match m {
+                0 => "Never".into(),
+                60 => "1 h".into(),
+                m => format!("{m} min").into(),
+            })
+            .collect();
+        model.set_sleep_options(ModelRc::new(VecModel::from(sleep_options)));
+        let current = u16::from(settings.display.sleep_after);
+        model.set_sleep_choice(SleepAfter::CHOICES.iter().position(|&m| m == current).map_or(-1, |i| i as i32));
+        let zones: Vec<SharedString> = TIME_ZONES.iter().map(|(name, _)| SharedString::from(*name)).collect();
+        model.set_zones(ModelRc::new(VecModel::from(zones)));
+        let zone = TIME_ZONES.iter().position(|(_, tz)| *tz == settings.time.tz.as_str());
+        model.set_zone(zone.map_or(-1, |i| i as i32));
+        model.set_zone_custom(settings.time.tz.as_str().into());
+        model.set_hour_format(i32::from(!settings.time.clock_24h));
+
+        let a = &settings.assistant;
+        let or_unset = |v: Option<&str>| SharedString::from(v.unwrap_or("Not set"));
+        let rows = vec![
+            ItemData { text: "Endpoint".into(), detail: or_unset(a.base_url.as_ref().map(|u| u.as_str())), checked: false },
+            ItemData { text: "Chat model".into(), detail: or_unset(a.chat_model.as_ref().map(|m| m.as_str())), checked: false },
+            ItemData { text: "Speech to text".into(), detail: or_unset(a.stt_model.as_ref().map(|m| m.as_str())), checked: false },
+            ItemData { text: "Text to speech".into(), detail: or_unset(a.tts_model.as_ref().map(|m| m.as_str())), checked: false },
+            ItemData { text: "Voice".into(), detail: or_unset(a.voice.as_ref().map(|m| m.as_str())), checked: false },
+            ItemData {
+                text: "API key".into(),
+                detail: if a.api_key.is_some() { "Set" } else { "Not set" }.into(),
+                checked: false,
+            },
+            ItemData { text: "MCP servers".into(), detail: settings.mcp.iter().count().to_string().into(), checked: false },
+        ];
+        model.set_assistant(ModelRc::new(VecModel::from(rows)));
+        drop(settings);
+        self.apply_wifi_settings();
+        self.apply_time_status();
+    }
+
+    fn apply_time_status(&self) {
+        let text = if self.time_synced.get() { "Time is set from the network." } else { "Waiting for network time…" };
+        self.window.global::<SettingsModel>().set_time_status(text.into());
+    }
+
+    fn apply_wifi_settings(&self) {
+        let wifi = self.wifi.borrow();
+        let connected_ssid = match &*wifi {
+            WifiStatus::Connected { ssid, .. } => Some(ssid.as_str()),
+            _ => None,
+        };
+        let status = match &*wifi {
+            WifiStatus::Off => "Not connected.".to_string(),
+            WifiStatus::Connecting { ssid } => format!("Connecting to {ssid}…"),
+            WifiStatus::Connected { ssid, rssi, ip } => format!("Connected to {ssid} ({rssi} dBm), address {ip}."),
+            WifiStatus::Offline { retry_in_s } => format!("No saved network is reachable. Trying again in {retry_in_s} s."),
+        };
+        let networks: Vec<NetworkRow> = self
+            .settings
+            .borrow()
+            .wifi
+            .iter()
+            .map(|n| NetworkRow { ssid: n.ssid.as_str().into(), connected: Some(n.ssid.as_str()) == connected_ssid })
+            .collect();
+        let model = self.window.global::<SettingsModel>();
+        model.set_wifi_status(sanitize(&status, false).as_ref().into());
+        model.set_networks(ModelRc::new(VecModel::from(networks)));
+    }
+
+    fn apply_setup(&self, setup: SetupStatus) {
+        let model = self.window.global::<Setup>();
+        match setup {
+            SetupStatus::Started { ssid, password, url, closes_in_s } => {
+                model.set_join_qr(crate::qr::image(&voice_core::portal::wifi_qr_payload(&ssid, &password), 200));
+                model.set_page_qr(crate::qr::image(&url, 200));
+                model.set_ssid(ssid.into());
+                model.set_password(password.into());
+                model.set_url(url.into());
+                model.set_ends_s(self.now_s().saturating_add(closes_in_s as i32));
+                model.set_status("Waiting for a phone or computer to join…".into());
+                model.set_failed(false);
+                self.window.set_transcript_open(false);
+                self.window.set_screen(Screen::Setup);
+                self.wake();
+            }
+            SetupStatus::Progress(text) => {
+                model.set_status(sanitize(&text, false).as_ref().into());
+                model.set_failed(false);
+            }
+            SetupStatus::Failed(text) => {
+                model.set_status(sanitize(&text, false).as_ref().into());
+                model.set_failed(true);
+            }
+            SetupStatus::Closed => {
+                if self.window.get_screen() == Screen::Setup {
+                    self.window.set_screen(Screen::Home);
+                }
+            }
+        }
+    }
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn format_time(t: &LocalTime, clock_24h: bool) -> String {
+    if clock_24h {
+        format!("{:02}:{:02}", t.hour, t.minute)
+    } else {
+        let hour = match t.hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{hour}:{:02} {}", t.minute, if t.hour < 12 { "AM" } else { "PM" })
+    }
+}
+
+fn format_date(t: &LocalTime) -> String {
+    let weekday = WEEKDAYS.get(usize::from(t.weekday)).copied().unwrap_or("");
+    let month = MONTHS.get(usize::from(t.month.saturating_sub(1))).copied().unwrap_or("");
+    format!("{weekday} {} {month}", t.day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: LocalTime = LocalTime { year: 2026, month: 10, day: 29, weekday: 4, hour: 0, minute: 5 };
+
+    #[test]
+    fn formats_clock() {
+        assert_eq!(format_time(&T, true), "00:05");
+        assert_eq!(format_time(&T, false), "12:05 AM");
+        assert_eq!(format_time(&LocalTime { hour: 14, ..T }, false), "2:05 PM");
+        assert_eq!(format_date(&T), "Thu 29 Oct");
+    }
+}

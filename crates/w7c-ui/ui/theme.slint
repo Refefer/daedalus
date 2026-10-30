@@ -1,0 +1,37 @@
+// Design tokens. Colours are flat (no gradients: the panel is RGB565 and gradients band).
+// Font sizes must stay in sync with FONT_SIZES in build.rs: the software renderer only has
+// glyphs pre-rendered at those pixel sizes.
+
+export global Theme {
+    in-out property <bool> dark: true;
+
+    out property <color> bg: dark ? #0d1015 : #eef0f2;
+    out property <color> surface: dark ? #171c24 : #ffffff;
+    out property <color> surface-high: dark ? #222935 : #e2e5e9;
+    out property <color> line: dark ? #2b3340 : #d3d7dc;
+    out property <color> text: dark ? #e9edf2 : #1a1e24;
+    out property <color> text-dim: dark ? #8e98a8 : #646b75;
+    out property <color> text-faint: dark ? #5a6474 : #9aa0a8;
+    out property <color> accent: dark ? #5fc9bf : #17847b;
+    out property <color> on-accent: dark ? #0d1015 : #ffffff;
+    out property <color> listening: accent;
+    out property <color> thinking: dark ? #a395ff : #6a55e0;
+    out property <color> speaking: dark ? #f2a65a : #c46a12;
+    out property <color> danger: dark ? #ff7a6e : #c8372b;
+    out property <color> good: dark ? #7fd18b : #2f8f3e;
+    out property <color> scrim: dark ? #000000a0 : #00000060;
+
+    // Type scale (px). 14 small/meta, 18 body, 24 large, 32 title, 48 numbers, 112 clock.
+    out property <length> small: 14px;
+    out property <length> body: 18px;
+    out property <length> large: 24px;
+    out property <length> title: 32px;
+    out property <length> number: 48px;
+    out property <length> clock: 112px;
+
+    out property <length> radius: 16px;
+    out property <length> gap: 12px;
+    out property <length> pad: 16px;
+    out property <length> bar-height: 40px;
+    out property <length> line-height: 56px;
+}

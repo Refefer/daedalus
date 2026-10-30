@@ -1,0 +1,145 @@
+//! A stand-in for the device: prints what the UI asks for, and plays a scripted conversation
+//! when the microphone button is pressed.
+
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+use voice_core::scene::{Scene, Widget};
+use voice_core::settings::{Percent, Settings};
+use w7c_ui::slint::{Timer, TimerMode};
+use w7c_ui::{App, AssistantState, Backend, Change, LocalTime, SetupStatus, Speaker, UiEvent, WidgetInput};
+
+pub struct FakeBackend {
+    /// Fixed time for reproducible screenshots; `None` reads the system clock.
+    fixed_time: Option<LocalTime>,
+    app: RefCell<Weak<App>>,
+    script: RefCell<Vec<Timer>>,
+}
+
+impl FakeBackend {
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn live() -> Self {
+        Self { fixed_time: None, app: RefCell::default(), script: RefCell::default() }
+    }
+
+    pub fn fixed(time: LocalTime) -> Self {
+        Self { fixed_time: Some(time), app: RefCell::default(), script: RefCell::default() }
+    }
+
+    pub fn attach(&self, app: &Rc<App>) {
+        *self.app.borrow_mut() = Rc::downgrade(app);
+    }
+
+    /// Sends `event` to the app after `delay`.
+    fn later(&self, delay: Duration, event: impl FnOnce() -> UiEvent + 'static) {
+        let app = self.app.borrow().clone();
+        let mut event = Some(event);
+        let timer = Timer::default();
+        timer.start(TimerMode::SingleShot, delay, move || {
+            if let (Some(app), Some(event)) = (app.upgrade(), event.take()) {
+                app.handle(event());
+            }
+        });
+        self.script.borrow_mut().push(timer);
+    }
+}
+
+impl Backend for FakeBackend {
+    fn local_time(&self) -> Option<LocalTime> {
+        self.fixed_time.or_else(system_local_time)
+    }
+
+    fn preview_brightness(&self, brightness: Percent) {
+        println!("brightness preview {}%", brightness.get());
+    }
+
+    fn settings_changed(&self, settings: &Settings, change: Change) {
+        println!("setting changed: {change:?}; stored: {}", settings.to_json());
+    }
+
+    fn start_setup(&self) {
+        println!("start Wi-Fi setup");
+        self.later(Duration::ZERO, || {
+            UiEvent::Setup(SetupStatus::Started {
+                ssid: "W7C-59EC".into(),
+                password: "k7m-p2x-9qr".into(),
+                url: "http://192.168.4.1/".into(),
+                closes_in_s: 600,
+            })
+        });
+    }
+
+    fn cancel_setup(&self) {
+        println!("cancel Wi-Fi setup");
+        self.later(Duration::ZERO, || UiEvent::Setup(SetupStatus::Closed));
+    }
+
+    fn talk(&self) {
+        println!("talk");
+        self.script.borrow_mut().clear();
+        let ms = Duration::from_millis;
+        self.later(ms(0), || UiEvent::Assistant(AssistantState::Listening));
+        for (i, level) in [0.2, 0.7, 0.9, 0.5, 0.8, 0.3, 0.1].into_iter().enumerate() {
+            self.later(ms(150 + 250 * i as u64), move || UiEvent::MicLevel(level));
+        }
+        self.later(ms(2000), || UiEvent::Assistant(AssistantState::Thinking));
+        self.later(ms(2000), || UiEvent::Said {
+            speaker: Speaker::User,
+            text: "Put a five minute tea timer on the screen.".into(),
+        });
+        self.later(ms(3000), || {
+            let scene = Scene::parse(
+                r#"{"title":"Tea","cards":[{"span":2,"widgets":[{"type":"countdown","label":"Tea","seconds":300}]},
+                    {"span":2,"widgets":[{"type":"icon","name":"timer","label":"Green tea, 80 °C"},
+                    {"type":"button","label":"Cancel timer","action":{"say":"cancel the tea timer"}}]}]}"#,
+            )
+            .expect("valid scene");
+            UiEvent::Scene(Box::new(scene))
+        });
+        self.later(ms(3000), || UiEvent::Assistant(AssistantState::Speaking));
+        self.later(ms(3000), || UiEvent::Said {
+            speaker: Speaker::Assistant,
+            text: "Done — a five-minute tea timer is running.".into(),
+        });
+        self.later(ms(5500), || UiEvent::Said {
+            speaker: Speaker::Assistant,
+            text: "I'll chime when it's ready.".into(),
+        });
+        self.later(ms(7500), || UiEvent::Assistant(AssistantState::Idle));
+    }
+
+    fn interrupt(&self) {
+        println!("interrupt");
+        self.script.borrow_mut().clear();
+        self.later(Duration::ZERO, || UiEvent::Assistant(AssistantState::Idle));
+    }
+
+    fn screen_power(&self, on: bool) {
+        println!("screen {}", if on { "on" } else { "off" });
+    }
+
+    fn widget_input(&self, widget: &Widget, input: WidgetInput) {
+        println!("widget {:?}: {input:?}", widget.id().map(|id| id.as_str()));
+    }
+}
+
+/// The system's local time, through libc (as on the device).
+fn system_local_time() -> Option<LocalTime> {
+    // SAFETY: `time` and `localtime_r` only write the provided out-parameters.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return None;
+        }
+        Some(LocalTime {
+            year: tm.tm_year + 1900,
+            month: (tm.tm_mon + 1) as u8,
+            day: tm.tm_mday as u8,
+            weekday: tm.tm_wday as u8,
+            hour: tm.tm_hour as u8,
+            minute: tm.tm_min as u8,
+        })
+    }
+}

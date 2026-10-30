@@ -1,0 +1,23 @@
+[package]
+name = "w7c-sim"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Desktop simulator for the 7C's UI: an interactive window, or screenshots of named states"
+publish = false
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+png = "0.18"
+serde_json = "1"
+voice-core = { path = "../crates/voice-core" }
+w7c-ui = { path = "../crates/w7c-ui" }
+
+[features]
+default = ["mcu"]
+# Headless screenshots with the device's Slint configuration.
+mcu = ["w7c-ui/mcu"]
+# The interactive window (winit). Needs fontconfig development files to build
+# (Debian/Ubuntu: libfontconfig-dev).
+window = ["w7c-ui/desktop"]

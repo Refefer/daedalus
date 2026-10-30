@@ -1,0 +1,74 @@
+// The device UI: a top bar, the agent canvas and the conversation line, with the transcript,
+// settings and Wi-Fi setup screens over them. State lives in the exported globals, which the
+// Rust controller (w7c_ui::App) fills.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Canvas, CanvasActions, CardData, Clock, ItemData, RowData, WidgetData, WidgetKind } from "canvas.slint";
+import { AssistantState, ConversationLine, Speaker, Status, TimerChip, TopBar, TranscriptEntry, TranscriptSheet } from "chrome.slint";
+import { NetworkRow, SettingsModel, SettingsScreen, Setup, SetupScreen } from "settings.slint";
+import { GlyphCoverage } from "glyphs.slint";
+
+export { Theme, Icons, CanvasActions, CardData, Clock, ItemData, RowData, WidgetData, WidgetKind }
+export { AssistantState, Speaker, Status, TimerChip, TranscriptEntry }
+export { NetworkRow, SettingsModel, Setup }
+
+export enum Screen { home, settings, setup }
+
+export component AppWindow inherits Window {
+    width: 800px;
+    height: 480px;
+    default-font-family: "Noto Sans";
+    default-font-size: 18px;
+    background: Theme.bg;
+
+    in property <Screen> screen;
+    in property <[RowData]> rows;
+    in property <[TranscriptEntry]> transcript;
+    in-out property <bool> transcript-open;
+
+    GlyphCoverage { }
+
+    TopBar {
+        y: 0;
+        width: root.width;
+    }
+
+    Canvas {
+        y: Theme.bar-height;
+        width: root.width;
+        height: root.height - Theme.bar-height - Theme.line-height;
+        rows: root.rows;
+    }
+
+    ConversationLine {
+        y: root.height - self.height;
+        width: root.width;
+        swipe-up => {
+            root.transcript-open = true;
+        }
+    }
+
+    TranscriptSheet {
+        x: 0;
+        y: root.transcript-open ? Theme.bar-height : root.height;
+        width: root.width;
+        height: root.height - Theme.bar-height;
+        visible: self.y < root.height;
+        entries: root.transcript;
+        close => {
+            root.transcript-open = false;
+        }
+        animate y { duration: 220ms; easing: ease-out; }
+    }
+
+    if root.screen == Screen.settings: SettingsScreen {
+        width: root.width;
+        height: root.height;
+    }
+
+    if root.screen == Screen.setup: SetupScreen {
+        width: root.width;
+        height: root.height;
+    }
+}
