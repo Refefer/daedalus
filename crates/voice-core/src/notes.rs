@@ -356,6 +356,93 @@ pub fn action_text(a: &ActionItem) -> String {
     }
 }
 
+/// Words too common to search for.
+const STOP_WORDS: &[&str] = &[
+    "about", "and", "are", "did", "does", "for", "from", "had", "has", "have", "how", "the", "that", "this", "was",
+    "were", "what", "when", "where", "which", "who", "why", "with", "you", "our", "can", "not", "any", "all",
+];
+
+/// A keyword search over saved notes and transcripts. Text matches by how many of the query's
+/// words it contains, where a word also matches longer ones it starts ("launch" finds
+/// "launching"); case and punctuation don't matter, and small or common words are dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    terms: Vec<String>,
+}
+
+impl Query {
+    /// `None` when nothing in `query` is worth searching for.
+    pub fn parse(query: &str) -> Option<Query> {
+        let mut terms: Vec<String> = Vec::new();
+        for word in words(query) {
+            let digits = word.chars().all(|c| c.is_ascii_digit());
+            if (word.chars().count() >= 3 || digits) && !STOP_WORDS.contains(&word.as_str()) && !terms.contains(&word) {
+                terms.push(word);
+            }
+        }
+        terms.truncate(8);
+        (!terms.is_empty()).then_some(Query { terms })
+    }
+
+    /// How many of the query's words `text` contains.
+    pub fn score(&self, text: &str) -> usize {
+        let found: Vec<String> = words(text).collect();
+        self.terms.iter().filter(|t| found.iter().any(|w| w.starts_with(t.as_str()))).count()
+    }
+
+    /// The fewest words a match needs: all of one or two, half of more.
+    pub fn needed(&self) -> usize {
+        if self.terms.len() <= 2 { self.terms.len() } else { self.terms.len().div_ceil(2) }
+    }
+
+    /// `score(text)` when it's enough to count as a match.
+    pub fn matches(&self, text: &str) -> Option<usize> {
+        Some(self.score(text)).filter(|&s| s >= self.needed())
+    }
+}
+
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+}
+
+/// A piece of the notes that matched a [`Query`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteHit {
+    /// `None` for the summary.
+    pub topic: Option<String>,
+    /// "summary", "point", "decision", "action", "question" or "answered question".
+    pub kind: &'static str,
+    pub text: String,
+    pub score: usize,
+}
+
+impl Notes {
+    /// The summary sentences and topic items that match, best first. A topic's name counts
+    /// toward its items' matches (so "launch date" finds the points under "Launch").
+    pub fn search(&self, query: &Query) -> Vec<NoteHit> {
+        let mut hits = Vec::new();
+        for sentence in self.summary.split_inclusive(['.', '!', '?']).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(score) = query.matches(sentence) {
+                hits.push(NoteHit { topic: None, kind: "summary", text: sentence.to_owned(), score });
+            }
+        }
+        for t in &self.topics {
+            let items = t.points.iter().map(|p| ("point", p.clone()))
+                .chain(t.decisions.iter().map(|d| ("decision", d.clone())))
+                .chain(t.actions.iter().map(|a| ("action", action_text(a))))
+                .chain(t.questions.iter().map(|q| (if q.answered { "answered question" } else { "question" }, q.text.clone())));
+            for (kind, text) in items {
+                if let Some(score) = query.matches(&format!("{} {text}", t.title)) {
+                    hits.push(NoteHit { topic: Some(t.title.clone()), kind, text, score });
+                }
+            }
+        }
+        // Stable: equal scores keep the notes' order.
+        hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+        hits
+    }
+}
+
 /// `hh:mm:ss`.
 pub fn timestamp(ms: u64) -> String {
     let s = ms / 1000;
@@ -463,5 +550,33 @@ mod tests {
         let request = crate::chat::build_request("m", &messages, &[], &Default::default());
         assert!(request.contains("hello") && request.contains("final summary") && request.contains("Launch date"));
         assert_eq!(transcript_line(3_725_000, " hi "), "[01:02:05] hi");
+    }
+
+    #[test]
+    fn queries_drop_small_words_and_match_word_starts() {
+        assert_eq!(Query::parse("What did we decide about the"), Some(Query { terms: vec!["decide".into()] }));
+        assert_eq!(Query::parse("a to of"), None);
+        let q = Query::parse("Launch on March 3?").unwrap();
+        assert_eq!(q.terms, vec!["launch", "march", "3"]);
+        assert_eq!(q.needed(), 2);
+        assert_eq!(q.score("We're LAUNCHING in march."), 2);
+        assert_eq!(q.matches("March 3rd"), Some(2));
+        assert_eq!(q.matches("in March"), None, "one of three words isn't enough");
+    }
+
+    #[test]
+    fn searching_notes_finds_items_by_topic_and_summary_sentences() {
+        let mut notes = Notes::default();
+        notes.merge(update(json!({ "summary": "The launch moved. Hiring is on hold.", "topics": [
+            { "topic": "Launch", "points": ["Release on March 3rd", "Screenshots need redoing"],
+              "decisions": ["Dry run on Feb 24"], "questions": ["Press release date?"] },
+            { "topic": "Payments", "points": ["Two percent of charges fail"] },
+        ]})));
+        let hits = notes.search(&Query::parse("launch").unwrap());
+        assert_eq!(hits[0], NoteHit { topic: None, kind: "summary", text: "The launch moved.".into(), score: 1 });
+        assert_eq!(hits.len(), 5, "the summary sentence and every item under Launch");
+        let hits = notes.search(&Query::parse("launch dry run").unwrap());
+        assert_eq!((hits[0].kind, hits[0].text.as_str(), hits[0].score), ("decision", "Dry run on Feb 24", 3));
+        assert!(notes.search(&Query::parse("budget").unwrap()).is_empty());
     }
 }

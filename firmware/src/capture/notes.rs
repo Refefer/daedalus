@@ -10,14 +10,14 @@
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use voice_core::capture::{RecordingMeta, Segment};
 use voice_core::chat::build_request_once;
-use voice_core::notes::{Notes, Update, transcript_line};
+use voice_core::notes::{Notes, Query, Update, transcript_line};
 use voice_core::text::{is_noise, normalize_transcript};
 use voice_core::web::RecordingId;
 use w7c_ui::{NoteSessionRow, NotesShown, Speaker, UiEvent, UiHandle};
@@ -99,41 +99,186 @@ pub fn describe(lines: usize) -> Option<String> {
     with_live(|live| {
         let tail: Vec<&str> = live.tail.iter().rev().take(lines).rev().map(String::as_str).collect();
         let mut notes = live.notes.to_markdown(&live.title, None);
-        if notes.len() > DESCRIBE_MAX {
-            let mut cut = DESCRIBE_MAX;
-            while !notes.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            notes.truncate(cut);
-            notes.push_str("…");
-        }
+        clip(&mut notes, DESCRIBE_MAX);
         format!("The notes so far:\n{notes}\n\nLatest transcript ({} of {} lines):\n{}", tail.len(), live.lines, tail.join("\n"))
     })
 }
 
+/// The sessions on the card with notes or a transcript, newest first.
+fn saved() -> Vec<(RecordingId, Option<RecordingMeta>)> {
+    let mut found: Vec<(RecordingId, Option<RecordingMeta>)> = std::fs::read_dir(super::ROOT)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().and_then(RecordingId::parse))
+        .filter(|id| {
+            [RecordingFile::NotesData, RecordingFile::Notes, RecordingFile::Transcript].iter().any(|f| path(id, *f).exists())
+        })
+        .map(|id| {
+            let meta = super::read_meta(&id);
+            (id, meta)
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        let key = |m: &Option<RecordingMeta>| m.as_ref().and_then(|m| m.started_unix).unwrap_or(0);
+        key(&b.1).cmp(&key(&a.1)).then_with(|| b.0.as_str().cmp(a.0.as_str()))
+    });
+    found
+}
+
+fn title_of(meta: &Option<RecordingMeta>) -> String {
+    meta.as_ref().and_then(|m| m.title.clone()).unwrap_or_else(|| "Notes".into())
+}
+
+/// "2026-10-30 15:41 · 12 minutes" (or the id when the clock wasn't set).
+fn when_of(id: &RecordingId, meta: &Option<RecordingMeta>) -> String {
+    let mut parts = vec![meta.as_ref().and_then(|m| m.started.clone()).unwrap_or_else(|| id.as_str().to_owned())];
+    if let Some(m) = meta {
+        parts.push(super::duration_words(m.duration_ms / 1000));
+    }
+    parts.join(" · ")
+}
+
+/// A saved session's notes: `notes.json`, or (from before notes were kept by topic) `notes.md`
+/// as the summary.
+fn read_notes(id: &RecordingId) -> Option<Notes> {
+    match std::fs::read(path(id, RecordingFile::NotesData)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(_) => {
+            let text = std::fs::read_to_string(path(id, RecordingFile::Notes)).ok()?;
+            Some(Notes { summary: text.chars().take(2000).collect(), ..Notes::default() })
+        }
+    }
+}
+
 /// The sessions with notes on the card, newest first, for "All notes".
 pub fn sessions() -> Vec<NoteSessionRow> {
-    let mut rows: Vec<(i64, NoteSessionRow)> = Vec::new();
-    for entry in std::fs::read_dir(super::ROOT).into_iter().flatten().flatten() {
-        let Some(id) = entry.file_name().to_str().and_then(RecordingId::parse) else { continue };
-        let has_notes = [RecordingFile::NotesData, RecordingFile::Notes].iter().any(|f| path(&id, *f).exists());
-        if !has_notes {
+    saved()
+        .into_iter()
+        .filter(|(id, _)| [RecordingFile::NotesData, RecordingFile::Notes].iter().any(|f| path(id, *f).exists()))
+        .map(|(id, meta)| {
+            let mut detail = when_of(&id, &meta);
+            if with_live(|l| l.id == id.as_str()).unwrap_or(false) {
+                detail.push_str(" · taking notes now");
+            }
+            NoteSessionRow { id: id.as_str().to_owned(), title: title_of(&meta), detail }
+        })
+        .collect()
+}
+
+/// Sessions listed for the agent.
+const LIST_MAX: usize = 30;
+/// Sessions a search looks through, newest first.
+const SEARCH_SESSIONS: usize = 100;
+const SEARCH_NOTE_HITS: usize = 8;
+const SEARCH_LINE_HITS: usize = 6;
+const SEARCH_MAX: usize = 6 * 1024;
+
+/// The saved notes on the card, for the agent: id, title, date, length and topics.
+pub fn list_saved() -> String {
+    let all = saved();
+    if all.is_empty() {
+        return "There are no saved notes on the memory card.".into();
+    }
+    let mut out = format!("{} saved sessions, newest first:\n", all.len());
+    for (id, meta) in all.iter().take(LIST_MAX) {
+        out.push_str(&format!("- id {}: \"{}\", {}", id.as_str(), title_of(meta), when_of(id, meta)));
+        let topics: Vec<String> = read_notes(id).map(|n| n.topics.into_iter().map(|t| t.title).collect()).unwrap_or_default();
+        if !topics.is_empty() {
+            out.push_str(&format!("; topics: {}", topics.join(", ")));
+        }
+        out.push('\n');
+    }
+    if all.len() > LIST_MAX {
+        out.push_str(&format!("(and {} older ones; search finds those too)\n", all.len() - LIST_MAX));
+    }
+    out
+}
+
+/// A saved session's notes in full (capped), for the agent; with no id, the most recent.
+pub fn read_saved(id: Option<&str>) -> Result<String, String> {
+    let all = saved();
+    let (id, meta) = match id {
+        Some(id) => all.into_iter().find(|(i, _)| i.as_str() == id).ok_or_else(|| format!("no saved notes with id {id}"))?,
+        None => all.into_iter().next().ok_or("there are no saved notes on the memory card")?,
+    };
+    let lines = std::fs::read_to_string(path(&id, RecordingFile::Transcript)).map(|t| t.lines().count()).unwrap_or(0);
+    let mut out = match read_notes(&id) {
+        Some(notes) => notes.to_markdown(&title_of(&meta), Some(&when_of(&id, &meta))),
+        None => format!("# {}\n\n_{}_\n\n(No notes were written.)\n", title_of(&meta), when_of(&id, &meta)),
+    };
+    clip(&mut out, DESCRIBE_MAX);
+    out.push_str(&format!("\n(id {}; the transcript has {lines} lines: notes_search finds what was said)", id.as_str()));
+    Ok(out)
+}
+
+/// The notes and transcript lines that match `query`, across the saved sessions (or one).
+pub fn search_saved(query: &str, id: Option<&str>) -> Result<String, String> {
+    let query = Query::parse(query).ok_or("search for a few keywords, e.g. \"launch date\"")?;
+    let all: Vec<_> = saved().into_iter().filter(|(i, _)| id.is_none_or(|id| i.as_str() == id)).take(SEARCH_SESSIONS).collect();
+    if all.is_empty() {
+        return Err(match id {
+            Some(id) => format!("no saved notes with id {id}"),
+            None => "there are no saved notes on the memory card".into(),
+        });
+    }
+    let mut out = String::new();
+    let mut found = 0;
+    for (id, meta) in &all {
+        let mut section = Vec::new();
+        if let Some(notes) = read_notes(id) {
+            for hit in notes.search(&query).into_iter().take(SEARCH_NOTE_HITS) {
+                section.push(match &hit.topic {
+                    Some(topic) => format!("- {} under \"{topic}\": {}", hit.kind, hit.text),
+                    None => format!("- summary: {}", hit.text),
+                });
+            }
+        }
+        // The transcript can be long: read it a line at a time, keeping the best few.
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        if let Ok(file) = std::fs::File::open(path(id, RecordingFile::Transcript)) {
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                if let Some(score) = query.matches(&line) {
+                    lines.push((score, line));
+                }
+            }
+        }
+        lines.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let more = lines.len().saturating_sub(SEARCH_LINE_HITS);
+        lines.truncate(SEARCH_LINE_HITS);
+        // Back in the order they were said.
+        lines.sort_by(|a, b| a.1.cmp(&b.1));
+        section.extend(lines.into_iter().map(|(_, line)| format!("- said {line}")));
+        if more > 0 {
+            section.push(format!("- ({more} more matching transcript lines)"));
+        }
+        if section.is_empty() {
             continue;
         }
-        let meta = super::read_meta(&id);
-        let title = meta.as_ref().and_then(|m| m.title.clone()).unwrap_or_else(|| "Notes".into());
-        let mut detail = vec![meta.as_ref().and_then(|m| m.started.clone()).unwrap_or_else(|| id.as_str().to_owned())];
-        if let Some(m) = &meta {
-            detail.push(super::duration_words(m.duration_ms / 1000));
+        found += 1;
+        out.push_str(&format!("\n## \"{}\" (id {}, {})\n{}\n", title_of(meta), id.as_str(), when_of(id, meta), section.join("\n")));
+        if out.len() > SEARCH_MAX {
+            clip(&mut out, SEARCH_MAX);
+            out.push_str("\n(more matches left out: search one session by id, or with more keywords)");
+            break;
         }
-        if with_live(|l| l.id == id.as_str()).unwrap_or(false) {
-            detail.push("taking notes now".into());
-        }
-        let key = meta.as_ref().and_then(|m| m.started_unix).unwrap_or(0);
-        rows.push((key, NoteSessionRow { id: id.as_str().to_owned(), title, detail: detail.join(" · ") }));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
-    rows.into_iter().map(|(_, row)| row).collect()
+    Ok(if found == 0 {
+        format!("nothing in the {} saved sessions matches", all.len())
+    } else {
+        format!("Matches in {found} of {} saved sessions, newest first:\n{out}", all.len())
+    })
+}
+
+fn clip(text: &mut String, max: usize) {
+    if text.len() > max {
+        let mut cut = max;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push('…');
+    }
 }
 
 /// A session's notes: the live ones, `notes.json`, or (from before notes were kept by topic)
@@ -144,24 +289,8 @@ pub fn load(id: &str) -> Option<NotesShown> {
     }
     let id = RecordingId::parse(id)?;
     let meta = super::read_meta(&id);
-    let notes = match std::fs::read(path(&id, RecordingFile::NotesData)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
-        Err(_) => {
-            let text = std::fs::read_to_string(path(&id, RecordingFile::Notes)).ok()?;
-            Notes { summary: text.chars().take(2000).collect(), ..Notes::default() }
-        }
-    };
-    let mut status = vec![meta.as_ref().and_then(|m| m.started.clone()).unwrap_or_else(|| id.as_str().to_owned())];
-    if let Some(m) = &meta {
-        status.push(super::duration_words(m.duration_ms / 1000));
-    }
-    Some(NotesShown {
-        id: id.as_str().to_owned(),
-        title: meta.and_then(|m| m.title).unwrap_or_else(|| "Notes".into()),
-        status: status.join(" · "),
-        live: false,
-        notes,
-    })
+    let notes = read_notes(&id)?;
+    Some(NotesShown { id: id.as_str().to_owned(), title: title_of(&meta), status: when_of(&id, &meta), live: false, notes })
 }
 
 fn live_shown(live: &Live) -> NotesShown {

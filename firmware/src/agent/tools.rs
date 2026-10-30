@@ -134,8 +134,33 @@ pub fn definitions() -> Vec<Value> {
         ),
         function_tool(
             "notes_get",
-            "The notes being taken and the latest transcript lines, to answer questions about the conversation.",
+            "Notes from a conversation or meeting. With no id: the notes being taken now with the latest \
+             transcript lines, or if none are being taken, the most recent saved notes. With an id (from \
+             notes_list or notes_search): those saved notes.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string", "description": "A saved session's id." } },
+            }),
+        ),
+        function_tool(
+            "notes_list",
+            "List the notes saved on the memory card from past note taking, newest first, with each one's id, \
+             title, date, length and topics.",
             no_parameters(),
+        ),
+        function_tool(
+            "notes_search",
+            "Search the saved notes and transcripts of past conversations and meetings for keywords, to answer \
+             questions like \"what did we decide about the launch?\". Returns the matching notes and transcript \
+             lines with the session each is from.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "A few keywords, e.g. \"launch date\"." },
+                    "id": { "type": "string", "description": "Only search this saved session." }
+                },
+                "required": ["query"],
+            }),
         ),
         function_tool("recording_stop", "Stop the recording or note taking that is running.", no_parameters()),
         function_tool(
@@ -163,7 +188,7 @@ impl Agent {
             _ => return ToolResult::error("the arguments must be a JSON object"),
         };
         let result = self.run_tool(name, &args);
-        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "ui_update" | "notes_get") {
+        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "ui_update" | "notes_get" | "notes_list" | "notes_search") {
             self.ui.send(UiEvent::Transcript { speaker: Speaker::Notice, text: activity(name, &args) });
         }
         result
@@ -294,9 +319,27 @@ impl Agent {
                     Err(e) => ToolResult::error(e),
                 }
             }
-            "notes_get" => match crate::capture::notes::describe(40) {
-                Some(text) => ToolResult::ok(text),
-                None => ToolResult::error("no notes are being taken"),
+            "notes_get" => {
+                let live = match text("id") {
+                    None => crate::capture::notes::describe(40),
+                    Some(id) if crate::capture::active_id().as_deref() == Some(id) => crate::capture::notes::describe(40),
+                    Some(_) => None,
+                };
+                match live {
+                    Some(text) => ToolResult::ok(text),
+                    None => match crate::capture::notes::read_saved(text("id")) {
+                        Ok(notes) if text("id").is_none() => {
+                            ToolResult::ok(format!("No notes are being taken now. The most recent saved notes:\n\n{notes}"))
+                        }
+                        Ok(notes) => ToolResult::ok(notes),
+                        Err(e) => ToolResult::error(e),
+                    },
+                }
+            }
+            "notes_list" => ToolResult::ok(crate::capture::notes::list_saved()),
+            "notes_search" => match crate::capture::notes::search_saved(text("query").unwrap_or(""), text("id")) {
+                Ok(found) => ToolResult::ok(found),
+                Err(e) => ToolResult::error(e),
             },
             "recording_stop" => match crate::capture::stop() {
                 Ok(meta) => ToolResult::ok(format!(
