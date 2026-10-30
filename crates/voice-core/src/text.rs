@@ -221,7 +221,7 @@ pub fn normalize_transcript(s: &str) -> String {
 /// Transcripts that are not worth a turn: fewer than two letters, or a filler sound.
 pub fn is_noise(transcript: &str) -> bool {
     let norm = normalize_transcript(transcript);
-    norm.chars().filter(|c| !c.is_whitespace()).count() < 2 || matches!(norm.as_str(), "uh" | "um" | "hmm" | "mm")
+    norm.chars().filter(|c| !c.is_whitespace()).count() < 2 || matches!(norm.as_str(), "uh" | "um" | "hmm" | "hm" | "mm" | "mhm" | "mmhmm" | "uh huh" | "uhhuh")
 }
 
 #[cfg(test)]
@@ -328,6 +328,7 @@ mod tests {
         assert!(is_noise(""));
         assert!(is_noise(" Um. "));
         assert!(is_noise("a"));
+        assert!(is_noise("Mm-hmm."));
         assert!(!is_noise("Hi"));
         assert!(!is_noise("What time is it?"));
     }

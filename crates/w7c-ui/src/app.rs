@@ -91,6 +91,9 @@ pub struct App {
     home: RefCell<Scene>,
     /// A scene shown over the home scene.
     overlay: RefCell<Option<Scene>>,
+    /// Shown instead of the home scene while it lasts (the note taker's live notes); the agent's
+    /// scenes still go over it.
+    standing: RefCell<Option<Scene>>,
     shown: RefCell<Vec<Shown>>,
     transcript: Rc<VecModel<TranscriptEntry>>,
     wifi: RefCell<WifiStatus>,
@@ -126,6 +129,7 @@ impl App {
             settings: RefCell::new(settings),
             home: RefCell::new(home),
             overlay: RefCell::new(None),
+            standing: RefCell::new(None),
             shown: RefCell::new(Vec::new()),
             transcript,
             wifi: RefCell::new(WifiStatus::Off),
@@ -245,6 +249,10 @@ impl App {
                     self.render_scene();
                 }
             }
+            UiEvent::Standing(scene) => {
+                *self.standing.borrow_mut() = scene.map(|s| *s);
+                self.render_scene();
+            }
             UiEvent::Web(status) => self.apply_web(status),
             UiEvent::Capture(capture) => {
                 match capture {
@@ -332,22 +340,24 @@ impl App {
         }
     }
 
+    /// Calls `f` with the scene on the canvas: the agent's, else the standing one, else home.
+    fn with_scene<R>(&self, f: impl FnOnce(&Scene) -> R) -> R {
+        let (overlay, standing, home) = (self.overlay.borrow(), self.standing.borrow(), self.home.borrow());
+        f(overlay.as_ref().or(standing.as_ref()).unwrap_or(&home))
+    }
+
     fn render_scene(&self) {
-        let overlay = self.overlay.borrow();
-        let home = self.home.borrow();
-        let scene = overlay.as_ref().unwrap_or(&home);
-        let rows = scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut());
+        let rows = self.with_scene(|scene| scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut()));
         self.window.set_rows(rows);
     }
 
     fn current_widget(&self, index: i32, f: impl FnOnce(&Widget, &Shown)) {
-        let overlay = self.overlay.borrow();
-        let home = self.home.borrow();
-        let scene = overlay.as_ref().unwrap_or(&home);
-        let shown = self.shown.borrow();
-        if let Some(s) = usize::try_from(index).ok().and_then(|i| shown.get(i)) {
-            f(&scene.cards()[s.card].widgets[s.widget], s);
-        }
+        self.with_scene(|scene| {
+            let shown = self.shown.borrow();
+            if let Some(s) = usize::try_from(index).ok().and_then(|i| shown.get(i)) {
+                f(&scene.cards()[s.card].widgets[s.widget], s);
+            }
+        });
     }
 
     fn connect(self: &Rc<Self>) {

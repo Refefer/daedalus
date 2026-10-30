@@ -110,8 +110,10 @@ pub enum UiEvent {
     Setup(SetupStatus),
     /// A scene from the agent; `Keep::Home` replaces the idle screen.
     Scene(Box<Scene>),
-    /// Back to the home scene.
+    /// Back to the home scene (or the standing one).
     ClearScene,
+    /// Shown instead of the home scene until replaced or removed (`None`): the live notes.
+    Standing(Option<Box<Scene>>),
     /// Rows for Settings → About.
     About(Vec<(String, String)>),
     Web(WebStatus),

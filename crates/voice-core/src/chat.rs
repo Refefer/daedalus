@@ -141,6 +141,30 @@ pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options
     body.to_string()
 }
 
+/// A non-streamed request without tools, for background work (the note taker): the whole answer
+/// comes back as one JSON response.
+pub fn build_request_once(model: &str, messages: &[Message], options: &ChatOptions) -> String {
+    let mut body: Value = serde_json::from_str(&build_request(model, messages, &[], options)).expect("our own JSON");
+    body["stream"] = false.into();
+    body.to_string()
+}
+
+/// The answer in a non-streamed chat completion, without any `<think>` block.
+pub fn completion_text(body: &str) -> Result<String, String> {
+    let value: Value = serde_json::from_str(body).map_err(|e| format!("the answer isn't JSON: {e}"))?;
+    if let Some(error) = value.get("error") {
+        return Err(format!("the server answered with an error: {error}"));
+    }
+    let content = value
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the answer has no message".to_string())?;
+    let mut think = crate::text::ThinkFilter::default();
+    let mut text = think.push(content);
+    text.push_str(&think.finish());
+    Ok(text.trim().to_owned())
+}
+
 /// One OpenAI function tool definition.
 pub fn function_tool(name: &str, description: &str, parameters: Value) -> Value {
     json!({
@@ -296,6 +320,18 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_streamed_requests_and_answers() {
+        let messages = vec![Message::new(Role::User, "hi")];
+        let body: Value = serde_json::from_str(&build_request_once("m", &messages, &ChatOptions::default())).unwrap();
+        assert_eq!(body["stream"], false);
+        assert!(body.get("tools").is_none());
+        let answer = r#"{"choices":[{"message":{"role":"assistant","content":"<think>hmm</think> {\"a\":1} "}}]}"#;
+        assert_eq!(completion_text(answer).unwrap(), "{\"a\":1}");
+        assert!(completion_text(r#"{"error":{"message":"overloaded"}}"#).unwrap_err().contains("overloaded"));
+        assert!(completion_text("<html>").is_err());
+    }
 
     #[test]
     fn assembles_content_and_fragmented_tool_calls() {

@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use anyhow::{Result, bail};
-use voice_core::scene::Scene;
+use voice_core::notes::{ActionItem, Notes};
+use voice_core::scene::{Keep, Scene};
 use voice_core::settings::{Settings, Theme, WifiNetwork};
 use w7c_ui::slint::{ComponentHandle, ModelRc, VecModel};
 use w7c_ui::{
@@ -30,6 +31,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("settings-assistant", "settings: assistant"),
     ("settings-web", "settings: web page, access code shown"),
     ("recording", "a recording running, a timer, and the stop dialog"),
+    ("notes", "the note taker's live notes"),
     ("setup", "Wi-Fi setup hotspot"),
     ("setup-failed", "Wi-Fi setup after a wrong password"),
 ];
@@ -167,6 +169,23 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.handle(UiEvent::Timers(vec![("Tea".into(), 185)]));
             app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
             app.window().global::<Status>().set_capture_confirm(true);
+        }
+        "notes" => {
+            let notes = Notes {
+                summary: "Planning the app launch. The payment bug is fixed, but older phones need another week of \
+                          testing, so the launch moves to November 19th."
+                    .into(),
+                topics: vec!["Launch date".into(), "Marketing screenshots".into(), "Testing on older phones".into()],
+                decisions: vec!["Launch on November 19th instead of the 12th".into()],
+                actions: vec![
+                    ActionItem { text: "Send final screenshots by next Friday".into(), owner: Some("Design team".into()) },
+                    ActionItem { text: "Own the testing plan".into(), owner: Some("Sam".into()) },
+                    ActionItem { text: "Ask the agency about a press release".into(), owner: Some("Ana".into()) },
+                ],
+                questions: vec!["Do we need a press release?".into()],
+            };
+            app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
+            app.handle(UiEvent::Standing(Some(Box::new(notes.to_scene("Launch planning", "Taking notes · 12 min 34 s", Keep::Session)))));
         }
         "settings-web" => {
             app.handle(UiEvent::Web(WebStatus::Serving {
