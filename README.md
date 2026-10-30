@@ -1,23 +1,25 @@
 # Waveshare 7C: a fully local voice assistant
 
-A Waveshare ESP32-S3-Touch-LCD-7C running xiaozhi firmware, made to work entirely on the local network against your own models.
+A Waveshare ESP32-S3-Touch-LCD-7C made into a voice assistant that works entirely on the local network against your own models.
 
 | Path | What it is |
 |---|---|
-| [`server/`](server/README.md) | `xzl`, a Rust server. It serves an OpenAI-compatible gateway on `/v1`: speech-to-text and text-to-speech (sherpa-onnx, swappable), with everything else proxied to your LLM endpoint. It also serves the device's OTA endpoint and the legacy WebSocket voice protocol. Runs in Docker. |
-| `xiaozhi-esp32/` | The firmware, as a submodule: upstream xiaozhi v2.5.2 plus the `waveshare-7c` branch. |
+| [`firmware/`](firmware/README.md) | The device firmware: Rust on ESP-IDF with a Slint UI. Milestone 1 (platform and UI shell) is in place; the voice agent comes next. |
+| [`crates/voice-core`](crates/voice-core/README.md) | Pure, host-tested logic shared by the firmware, its simulator and the server: settings, agent scenes, display text, captive-portal parsing. |
+| [`crates/w7c-ui`](crates/w7c-ui/README.md) and `sim/` | The UI and its controller, and a desktop simulator that renders it pixel-identically. |
+| [`server/`](server/README.md) | `xzl`, a Rust server. It serves an OpenAI-compatible gateway on `/v1`: speech-to-text and text-to-speech (sherpa-onnx, swappable), with everything else proxied to your LLM endpoint. It also serves the legacy xiaozhi protocols. Runs in Docker. |
+| `xiaozhi-esp32/` | The previous firmware, as a submodule (upstream xiaozhi v2.5.2 plus the `waveshare-7c` branch): a working fallback and a hardware reference. |
+| [`docs/security.md`](docs/security.md) | What the new firmware exposes and trusts. |
 
-The firmware branch adds:
-- an on-device agent (`main/agent`): the conversation loop and tool calls run on the 7C against the `/v1` gateway;
-- native tools: volume, brightness, theme, screen sleep/wake, screen cards, timers;
-- security hardening of the setup hotspot, OTA and MCP paths;
-- board fixes for the 7C (touch, microphone gain, battery gauge).
+The xiaozhi branch adds an on-device agent (`main/agent`) with native tools, security hardening of the setup hotspot, OTA and MCP paths, and board fixes for the 7C (touch, microphone gain, battery gauge).
 
 ## Build and run
 
 Server: see [`server/README.md`](server/README.md) (`cp .env.example .env`, then `docker compose up -d`).
 
-Firmware: from `xiaozhi-esp32/`, in Docker:
+Firmware: see [`firmware/README.md`](firmware/README.md) (`firmware/scripts/build.sh`, then `firmware/scripts/flash.sh`). Host crates and the simulator: `cargo test` and `cargo run -p w7c-sim -- --screenshots DIR` from the repository root.
+
+Fallback xiaozhi firmware: from `xiaozhi-esp32/`, in Docker:
 
 ```sh
 docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v $PWD:/project -w /project espressif/idf:v6.1 \
