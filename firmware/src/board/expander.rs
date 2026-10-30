@@ -40,6 +40,11 @@ impl Expander {
         Ok(())
     }
 
+    /// Switches the backlight on or off (PWM 0 alone leaves this panel faintly lit).
+    pub fn set_backlight_enabled(&mut self, on: bool) -> Result<()> {
+        self.set_outputs(PIN_BACKLIGHT, on)
+    }
+
     /// Backlight brightness, 0..=100 %.
     pub fn set_backlight(&self, percent: u8) -> Result<()> {
         let value = (u16::from(percent.min(100)) * 255 / 100) as u8;

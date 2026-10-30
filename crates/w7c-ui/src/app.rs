@@ -331,12 +331,13 @@ impl App {
         }
     }
 
-    /// Once a second: the clocks, and screen sleep.
+    /// Once a second: the clocks, and screen sleep. The clocks keep going while the screen
+    /// sleeps (at most a redraw a minute), so waking never shows a stale time.
     fn tick(&self) {
-        if self.asleep.get() {
-            return;
+        let asleep = self.asleep.get();
+        if !asleep {
+            self.window.global::<Clock>().set_now_s(self.now_s());
         }
-        self.window.global::<Clock>().set_now_s(self.now_s());
         let clock_24h = self.settings.borrow().time.clock_24h;
         let now = self.backend.local_time();
         let key = now.map(|t| (t, clock_24h));
@@ -353,6 +354,9 @@ impl App {
                     clock.set_date(SharedString::default());
                 }
             }
+        }
+        if asleep {
+            return;
         }
         let sleep_after = self.settings.borrow().display.sleep_after;
         let idle = self.window.global::<Status>().get_assistant() == AssistantState::Idle;

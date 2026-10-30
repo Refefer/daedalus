@@ -138,7 +138,14 @@ impl Backend for FirmwareBackend {
 
     fn screen_power(&self, on: bool) {
         log::info!("screen {}", if on { "on" } else { "off" });
+        // PWM 0 alone leaves the panel faintly lit: switch the backlight itself too.
+        if on && let Err(e) = self.expander.borrow_mut().set_backlight_enabled(true) {
+            log::warn!("switching the backlight on: {e:#}");
+        }
         self.set_backlight(if on { self.brightness.get() } else { Percent::saturating(0) });
+        if !on && let Err(e) = self.expander.borrow_mut().set_backlight_enabled(false) {
+            log::warn!("switching the backlight off: {e:#}");
+        }
     }
 
     /// Applies settings changed elsewhere (agent tools, the web page).
