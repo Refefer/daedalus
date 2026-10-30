@@ -10,11 +10,12 @@ use voice_core::display_text::sanitize;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
-use crate::events::{CaptureKind, SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::events::{CaptureKind, NotesShown, SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::notes_view;
 use crate::scene_view::{self, Shown};
 use crate::{
-    AppWindow, AssistantState, CanvasActions, Clock, ItemData, NetworkRow, Screen, SettingsModel, Setup, Speaker, Status,
-    Theme, TimerChip, TranscriptEntry,
+    AppWindow, AssistantState, CanvasActions, Clock, ItemData, NetworkRow, NotesModel, Screen, SettingsModel, Setup, Speaker,
+    Status, Theme, TimerChip, TranscriptEntry,
 };
 
 /// Wall-clock time in the configured zone.
@@ -67,6 +68,10 @@ pub trait Backend {
     fn new_web_token(&self);
     /// Starts a recording or note taking (the top bar's notes button).
     fn start_capture(&self, kind: CaptureKind);
+    /// Lists the sessions with notes on the card (answered with `UiEvent::NoteSessions`).
+    fn list_notes(&self);
+    /// Opens a session's notes from the card (answered with `UiEvent::Notes`).
+    fn open_notes(&self, id: &str);
     /// Stops the recording or note taking (the top bar's chip).
     fn stop_capture(&self);
     /// The microphone button: start listening.
@@ -93,9 +98,11 @@ pub struct App {
     home: RefCell<Scene>,
     /// A scene shown over the home scene.
     overlay: RefCell<Option<Scene>>,
-    /// Shown instead of the home scene while it lasts (the note taker's live notes); the agent's
-    /// scenes still go over it.
-    standing: RefCell<Option<Scene>>,
+    /// The notes on the notes screen, and whether the screen is open.
+    notes: RefCell<Option<NotesShown>>,
+    notes_open: Cell<bool>,
+    /// The section shown: `None` for the overview, else a topic's title (kept as notes grow).
+    notes_section: RefCell<Option<String>>,
     shown: RefCell<Vec<Shown>>,
     transcript: Rc<VecModel<TranscriptEntry>>,
     wifi: RefCell<WifiStatus>,
@@ -131,7 +138,9 @@ impl App {
             settings: RefCell::new(settings),
             home: RefCell::new(home),
             overlay: RefCell::new(None),
-            standing: RefCell::new(None),
+            notes: RefCell::new(None),
+            notes_open: Cell::new(false),
+            notes_section: RefCell::new(None),
             shown: RefCell::new(Vec::new()),
             transcript,
             wifi: RefCell::new(WifiStatus::Off),
@@ -251,9 +260,25 @@ impl App {
                     self.render_scene();
                 }
             }
-            UiEvent::Standing(scene) => {
-                *self.standing.borrow_mut() = scene.map(|s| *s);
-                self.render_scene();
+            UiEvent::Notes(shown) => {
+                let opens = shown.live && self.notes.borrow().as_ref().is_none_or(|n| n.id != shown.id);
+                let replaced = self.notes.borrow().as_ref().is_none_or(|n| n.id != shown.id);
+                if replaced {
+                    *self.notes_section.borrow_mut() = None;
+                }
+                *self.notes.borrow_mut() = Some(*shown);
+                if opens {
+                    self.notes_open.set(true);
+                    self.window.global::<NotesModel>().set_browsing(false);
+                }
+                self.render_notes();
+            }
+            UiEvent::NoteSessions(rows) => {
+                let model = self.window.global::<NotesModel>();
+                model.set_sessions(ModelRc::new(VecModel::from(notes_view::session_rows(rows))));
+                model.set_browsing(true);
+                self.notes_open.set(true);
+                self.render_notes();
             }
             UiEvent::Web(status) => self.apply_web(status),
             UiEvent::Capture(capture) => {
@@ -342,15 +367,36 @@ impl App {
         }
     }
 
-    /// Calls `f` with the scene on the canvas: the agent's, else the standing one, else home.
+    /// Calls `f` with the scene on the canvas: the agent's, else home.
     fn with_scene<R>(&self, f: impl FnOnce(&Scene) -> R) -> R {
-        let (overlay, standing, home) = (self.overlay.borrow(), self.standing.borrow(), self.home.borrow());
-        f(overlay.as_ref().or(standing.as_ref()).unwrap_or(&home))
+        let (overlay, home) = (self.overlay.borrow(), self.home.borrow());
+        f(overlay.as_ref().unwrap_or(&home))
     }
 
     fn render_scene(&self) {
         let rows = self.with_scene(|scene| scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut()));
         self.window.set_rows(rows);
+        // The agent's scenes go over the notes screen.
+        self.window.set_notes_visible(self.notes_open.get() && self.overlay.borrow().is_none());
+    }
+
+    /// Fills the notes screen from the current notes and section.
+    fn render_notes(&self) {
+        let model = self.window.global::<NotesModel>();
+        let status = self.window.global::<Status>();
+        let notes = self.notes.borrow();
+        status.set_notes_available(notes.is_some());
+        if let Some(shown) = notes.as_ref() {
+            let mut section = self.notes_section.borrow_mut();
+            let (sections, selected, lines) = notes_view::render(&shown.notes, &mut section);
+            model.set_title(sanitize(&shown.title, false).as_ref().into());
+            model.set_status(sanitize(&shown.status, false).as_ref().into());
+            model.set_live(shown.live);
+            model.set_sections(ModelRc::new(VecModel::from(sections)));
+            model.set_selected(selected);
+            model.set_lines(ModelRc::new(VecModel::from(lines)));
+        }
+        self.window.set_notes_visible(self.notes_open.get() && self.overlay.borrow().is_none());
     }
 
     fn current_widget(&self, index: i32, f: impl FnOnce(&Widget, &Shown)) {
@@ -374,6 +420,33 @@ impl App {
             }
         };
         status.on_stop_capture(on(|app| app.backend.stop_capture()));
+        status.on_show_notes(on(|app| {
+            app.notes_open.set(true);
+            app.window.global::<NotesModel>().set_browsing(false);
+            app.render_notes();
+        }));
+        let notes_model = self.window.global::<NotesModel>();
+        notes_model.on_browse(on(|app| app.backend.list_notes()));
+        notes_model.on_close(on(|app| {
+            app.notes_open.set(false);
+            app.window.global::<NotesModel>().set_browsing(false);
+            app.render_notes();
+        }));
+        let weak = Rc::downgrade(self);
+        notes_model.on_select(move |i| {
+            if let Some(app) = weak.upgrade() {
+                let title = app.notes.borrow().as_ref().and_then(|n| notes_view::section_title(&n.notes, i));
+                *app.notes_section.borrow_mut() = title;
+                app.render_notes();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        notes_model.on_open_session(move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.window.global::<NotesModel>().set_browsing(false);
+                app.backend.open_notes(id.as_str());
+            }
+        });
         let weak = Rc::downgrade(self);
         status.on_start_capture(move |kind| {
             if let Some(app) = weak.upgrade() {

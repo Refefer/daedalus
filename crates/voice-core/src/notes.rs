@@ -1,43 +1,78 @@
-//! The note taker's notes: what the model is asked for, how its answer is read (leniently: it is
-//! a model, not a parser), and how the notes are shown and saved.
+//! The note taker's notes, grouped by topic and built up over the whole conversation.
+//!
+//! The model is never asked to rewrite the notes: each update it reports only what the newest
+//! transcript lines add (new points, decisions, actions and questions per topic, and questions now
+//! answered), and [`Notes::merge`] adds that to what's there. So nothing noted earlier can be lost
+//! to a model that only remembers the latest part of the meeting. Only the overall summary is
+//! rewritten each time.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::{Message, Role};
-use crate::scene::{Keep, Scene};
 
 const MAX_SUMMARY: usize = 2000;
-const MAX_ITEMS: usize = 20;
+const MAX_TOPICS: usize = 60;
+const MAX_PER_LIST: usize = 100;
 const MAX_ITEM: usize = 300;
-/// On screen: the canvas holds 4 KB of text in all.
-const SCREEN_SUMMARY: usize = 500;
-const SCREEN_ITEMS: usize = 6;
-const SCREEN_ITEM: usize = 100;
+const MAX_TOPIC_NAME: usize = 80;
+/// Topics whose latest points are shown to the model each update (the rest by name only).
+const CONTEXT_TOPICS: usize = 10;
+const CONTEXT_POINTS: usize = 4;
+/// Where topics go once there are too many to start another.
+const OVERFLOW_TOPIC: &str = "Other";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionItem {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
 }
 
-/// Notes on a conversation, kept up to date as it goes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Notes {
-    pub summary: String,
-    pub topics: Vec<String>,
-    pub decisions: Vec<String>,
-    pub actions: Vec<ActionItem>,
-    pub questions: Vec<String>,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub text: String,
+    #[serde(default)]
+    pub answered: bool,
 }
 
-const SYSTEM: &str = "You keep notes on a conversation (often a meeting) that a microphone is \
-transcribing. You get the notes so far as JSON and the newest transcript lines. Reply with only \
-the complete, updated notes as one JSON object with these keys: \"summary\" (a few sentences on \
-what the conversation is about and where it stands), \"topics\" (short phrases), \"decisions\", \
-\"actions\" (objects with \"text\" and, if someone took it on, \"owner\") and \"questions\" (open \
-questions). Keep everything short. Keep what is still true, revise what changed, and add only what \
-the transcript supports: don't invent names, numbers or decisions. Speech-to-text makes mistakes; \
-read through them. Speakers aren't labelled.";
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Topic {
+    pub title: String,
+    /// Where in the conversation it came up first (ms from the start), when the model said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    #[serde(default)]
+    pub points: Vec<String>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub actions: Vec<ActionItem>,
+    #[serde(default)]
+    pub questions: Vec<Question>,
+    /// The update that last added to it (recent topics are shown to the model in full).
+    #[serde(default)]
+    pub touched: u32,
+}
+
+/// Notes on a conversation (`notes.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notes {
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub topics: Vec<Topic>,
+    /// Updates merged so far.
+    #[serde(default)]
+    pub updates: u32,
+}
+
+const SYSTEM: &str = r#"You keep notes on a conversation (often a meeting) that a microphone is transcribing. The notes are grouped by topic. You get the summary so far, the topics so far (recent ones with their latest points) and the newest transcript lines. Reply with only a JSON object:
+{"summary": "...", "topics": [{"topic": "...", "at": "hh:mm:ss", "points": ["..."], "decisions": ["..."], "actions": [{"text": "...", "owner": "..."}], "questions": ["..."], "answered": ["..."]}]}
+- summary: a few sentences on the whole conversation so far, not just the newest lines; keep what the summary so far says unless it changed.
+- topics: only what the newest lines add. To add to a topic that exists, use its exact name; a new name starts a new topic, with "at" set to the time of the line where it starts. Leave out topics the newest lines don't touch, and empty lists.
+- points are short facts, proposals or arguments; decisions; actions (with an owner if someone took it on); questions raised and still open; answered lists open questions (their exact text) that the newest lines answer.
+- Don't repeat what the notes already say. Don't invent names, numbers or decisions. Speech-to-text makes mistakes; read through them. Speakers aren't labelled."#;
 
 fn clip(text: &str, max: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -49,13 +84,23 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
+/// What two phrasings have in common for matching: lower-case words.
+fn key(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn strings(value: Option<&Value>) -> Vec<String> {
     let Some(Value::Array(items)) = value else { return Vec::new() };
     items
         .iter()
         .filter_map(|v| match v {
             Value::String(s) => Some(s.clone()),
-            Value::Object(o) => ["text", "title", "topic", "decision", "question"]
+            Value::Object(o) => ["text", "point", "decision", "question"]
                 .iter()
                 .find_map(|k| o.get(*k).and_then(Value::as_str))
                 .map(str::to_owned),
@@ -63,14 +108,54 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         })
         .map(|s| clip(&s, MAX_ITEM))
         .filter(|s| !s.is_empty())
-        .take(MAX_ITEMS)
         .collect()
 }
 
-impl Notes {
-    /// Reads the model's answer: the first `{` to the last `}` (so code fences and chatter around
-    /// the object don't matter), missing keys empty, list items as strings or objects.
-    pub fn parse_lenient(answer: &str) -> Result<Notes, String> {
+fn actions(value: Option<&Value>) -> Vec<ActionItem> {
+    let Some(Value::Array(items)) = value else { return Vec::new() };
+    items
+        .iter()
+        .filter_map(|v| match v {
+            Value::String(s) => Some(ActionItem { text: clip(s, MAX_ITEM), owner: None }),
+            Value::Object(o) => {
+                let text = ["text", "task", "action"].iter().find_map(|k| o.get(*k).and_then(Value::as_str))?;
+                let owner = ["owner", "who", "assignee"]
+                    .iter()
+                    .find_map(|k| o.get(*k).and_then(Value::as_str))
+                    .map(|s| clip(s, 60))
+                    .filter(|s| !s.is_empty());
+                Some(ActionItem { text: clip(text, MAX_ITEM), owner })
+            }
+            _ => None,
+        })
+        .filter(|a| !a.text.is_empty())
+        .collect()
+}
+
+/// `hh:mm:ss` or `mm:ss` to milliseconds.
+fn parse_at(at: &str) -> Option<u64> {
+    let parts: Vec<u64> = at.trim().trim_matches(['[', ']']).split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let seconds = match parts.as_slice() {
+        [h, m, s] => h * 3600 + m * 60 + s,
+        [m, s] => m * 60 + s,
+        _ => return None,
+    };
+    Some(seconds * 1000)
+}
+
+/// What one update adds, as read from the model's answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Update {
+    pub summary: Option<String>,
+    pub topics: Vec<Topic>,
+    /// Open questions the new lines answer (as the model quoted them).
+    pub answered: Vec<String>,
+}
+
+impl Update {
+    /// Reads the model's answer leniently: the first `{` to the last `}` (code fences and chatter
+    /// around it don't matter), missing keys empty, items as strings or objects.
+    pub fn parse(answer: &str) -> Result<Update, String> {
         let (Some(start), Some(end)) = (answer.find('{'), answer.rfind('}')) else {
             return Err("the answer has no JSON object".into());
         };
@@ -78,65 +163,145 @@ impl Notes {
             return Err("the answer has no JSON object".into());
         }
         let value: Value = serde_json::from_str(&answer[start..=end]).map_err(|e| format!("not JSON: {e}"))?;
-        let get = |k: &str| value.get(k);
-        let actions = match get("actions").or_else(|| get("action_items")) {
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(|v| match v {
-                    Value::String(s) => Some(ActionItem { text: clip(s, MAX_ITEM), owner: None }),
-                    Value::Object(o) => {
-                        let text = ["text", "task", "action"].iter().find_map(|k| o.get(*k).and_then(Value::as_str))?;
-                        let owner = ["owner", "who", "assignee"]
-                            .iter()
-                            .find_map(|k| o.get(*k).and_then(Value::as_str))
-                            .map(|s| clip(s, 60))
-                            .filter(|s| !s.is_empty());
-                        Some(ActionItem { text: clip(text, MAX_ITEM), owner })
-                    }
-                    _ => None,
-                })
-                .filter(|a| !a.text.is_empty())
-                .take(MAX_ITEMS)
-                .collect(),
-            _ => Vec::new(),
+        let mut update = Update {
+            summary: value.get("summary").and_then(Value::as_str).map(|s| clip(s, MAX_SUMMARY)).filter(|s| !s.is_empty()),
+            ..Update::default()
         };
-        Ok(Notes {
-            summary: clip(get("summary").and_then(Value::as_str).unwrap_or(""), MAX_SUMMARY),
-            topics: strings(get("topics")),
-            decisions: strings(get("decisions")),
-            actions,
-            questions: strings(get("questions").or_else(|| get("open_questions"))),
-        })
+        if let Some(Value::Array(topics)) = value.get("topics") {
+            for t in topics {
+                let title = ["topic", "title", "name"].iter().find_map(|k| t.get(*k).and_then(Value::as_str)).unwrap_or("");
+                let title = clip(title, MAX_TOPIC_NAME);
+                if title.is_empty() {
+                    continue;
+                }
+                update.answered.extend(strings(t.get("answered")));
+                update.topics.push(Topic {
+                    title,
+                    at_ms: t.get("at").and_then(Value::as_str).and_then(parse_at),
+                    points: strings(t.get("points")),
+                    decisions: strings(t.get("decisions")),
+                    actions: actions(t.get("actions").or_else(|| t.get("action_items"))),
+                    questions: strings(t.get("questions")).into_iter().map(|text| Question { text, answered: false }).collect(),
+                    touched: 0,
+                });
+            }
+        }
+        update.answered.extend(strings(value.get("answered")));
+        Ok(update)
     }
+}
 
+fn add<T>(list: &mut Vec<T>, items: Vec<T>, text: impl Fn(&T) -> &str) {
+    for item in items {
+        if list.len() >= MAX_PER_LIST {
+            break;
+        }
+        let k = key(text(&item));
+        if !k.is_empty() && !list.iter().any(|existing| key(text(existing)) == k) {
+            list.push(item);
+        }
+    }
+}
+
+impl Notes {
     pub fn is_empty(&self) -> bool {
-        self == &Notes::default()
+        self.summary.is_empty() && self.topics.is_empty()
     }
 
-    pub fn to_json(&self) -> Value {
+    /// Adds an update: new topics after the others, new items after a topic's items, nothing
+    /// repeated, nothing removed (answered questions are marked, not dropped).
+    pub fn merge(&mut self, update: Update) {
+        self.updates += 1;
+        if let Some(summary) = update.summary {
+            self.summary = summary;
+        }
+        for incoming in update.topics {
+            let k = key(&incoming.title);
+            let index = match self.topics.iter().position(|t| key(&t.title) == k) {
+                Some(i) => i,
+                None if self.topics.len() < MAX_TOPICS => {
+                    self.topics.push(Topic { title: incoming.title.clone(), at_ms: incoming.at_ms, ..Topic::default() });
+                    self.topics.len() - 1
+                }
+                None => match self.topics.iter().position(|t| t.title == OVERFLOW_TOPIC) {
+                    Some(i) => i,
+                    None => {
+                        let other = Topic { title: OVERFLOW_TOPIC.into(), ..Topic::default() };
+                        // The last slot becomes "Other"; what was there moves into it.
+                        let last = self.topics.pop().expect("at the limit, so not empty");
+                        self.topics.push(other);
+                        let index = self.topics.len() - 1;
+                        let topic = &mut self.topics[index];
+                        add(&mut topic.points, last.points, |s| s.as_str());
+                        add(&mut topic.decisions, last.decisions, |s| s.as_str());
+                        add(&mut topic.actions, last.actions, |a| a.text.as_str());
+                        add(&mut topic.questions, last.questions, |q| q.text.as_str());
+                        index
+                    }
+                },
+            };
+            let topic = &mut self.topics[index];
+            let before = topic.points.len() + topic.decisions.len() + topic.actions.len() + topic.questions.len();
+            add(&mut topic.points, incoming.points, |s| s.as_str());
+            add(&mut topic.decisions, incoming.decisions, |s| s.as_str());
+            add(&mut topic.actions, incoming.actions, |a| a.text.as_str());
+            add(&mut topic.questions, incoming.questions, |q| q.text.as_str());
+            if topic.points.len() + topic.decisions.len() + topic.actions.len() + topic.questions.len() > before {
+                topic.touched = self.updates;
+            }
+        }
+        for answered in update.answered {
+            let k = key(&answered);
+            for q in self.topics.iter_mut().flat_map(|t| t.questions.iter_mut()) {
+                if key(&q.text) == k {
+                    q.answered = true;
+                }
+            }
+        }
+    }
+
+    /// Every decision, with its topic.
+    pub fn decisions(&self) -> impl Iterator<Item = (&Topic, &String)> {
+        self.topics.iter().flat_map(|t| t.decisions.iter().map(move |d| (t, d)))
+    }
+
+    pub fn actions(&self) -> impl Iterator<Item = (&Topic, &ActionItem)> {
+        self.topics.iter().flat_map(|t| t.actions.iter().map(move |a| (t, a)))
+    }
+
+    pub fn open_questions(&self) -> impl Iterator<Item = (&Topic, &Question)> {
+        self.topics.iter().flat_map(|t| t.questions.iter().filter(|q| !q.answered).map(move |q| (t, q)))
+    }
+
+    /// The notes as the model sees them: the summary, the recent topics with their latest
+    /// points and open questions, and the others by name.
+    fn context(&self) -> Value {
+        let mut recent: Vec<&Topic> = self.topics.iter().collect();
+        recent.sort_by_key(|t| std::cmp::Reverse(t.touched));
+        let (shown, named) = recent.split_at(recent.len().min(CONTEXT_TOPICS));
         json!({
             "summary": self.summary,
-            "topics": self.topics,
-            "decisions": self.decisions,
-            "actions": self.actions.iter().map(|a| match &a.owner {
-                Some(owner) => json!({ "text": a.text, "owner": owner }),
-                None => json!({ "text": a.text }),
-            }).collect::<Vec<_>>(),
-            "questions": self.questions,
+            "topics": shown.iter().map(|t| json!({
+                "topic": t.title,
+                "latest_points": t.points.iter().rev().take(CONTEXT_POINTS).rev().collect::<Vec<_>>(),
+                "decisions": t.decisions,
+                "open_questions": t.questions.iter().filter(|q| !q.answered).map(|q| &q.text).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "other_topics": named.iter().map(|t| &t.title).collect::<Vec<_>>(),
         })
     }
 
-    /// The request for an update: the notes so far and the new lines. Only these are sent, so the
-    /// prompt stays the same size however long the conversation runs.
+    /// The request for an update: the notes so far (bounded) and the new lines.
     pub fn update_messages(&self, new_lines: &[String], finished: bool) -> Vec<Message> {
-        let mut user = format!("Notes so far:\n{}\n\nNew transcript:\n{}", self.to_json(), new_lines.join("\n"));
+        let mut user = format!("Notes so far:\n{}\n\nNewest transcript lines:\n{}", self.context(), new_lines.join("\n"));
         if finished {
-            user.push_str("\n\nThe conversation has ended: make these the final notes.");
+            user.push_str("\n\nThe conversation has ended: also write the final summary of the whole conversation.");
         }
         vec![Message::new(Role::System, SYSTEM), Message::new(Role::User, user)]
     }
 
-    /// The notes as Markdown (saved as `notes.md`).
+    /// The notes as Markdown (`notes.md`): summary, every decision, action and open question,
+    /// then each topic in full.
     pub fn to_markdown(&self, title: &str, started: Option<&str>) -> String {
         let mut out = format!("# {title}\n\n");
         if let Some(started) = started {
@@ -145,7 +310,7 @@ impl Notes {
         if !self.summary.is_empty() {
             out.push_str(&format!("## Summary\n\n{}\n\n", self.summary));
         }
-        let mut section = |name: &str, items: Vec<String>| {
+        let section = |out: &mut String, name: &str, items: Vec<String>| {
             if !items.is_empty() {
                 out.push_str(&format!("## {name}\n\n"));
                 for item in items {
@@ -154,130 +319,149 @@ impl Notes {
                 out.push('\n');
             }
         };
-        section("Topics", self.topics.clone());
-        section("Decisions", self.decisions.clone());
-        section(
-            "Action items",
-            self.actions
-                .iter()
-                .map(|a| match &a.owner {
-                    Some(owner) => format!("[ ] {} ({owner})", a.text),
-                    None => format!("[ ] {}", a.text),
-                })
-                .collect(),
-        );
-        section("Open questions", self.questions.clone());
+        section(&mut out, "Decisions", self.decisions().map(|(t, d)| format!("{d} _({})_", t.title)).collect());
+        section(&mut out, "Action items", self.actions().map(|(_, a)| format!("[ ] {}", action_text(a))).collect());
+        section(&mut out, "Open questions", self.open_questions().map(|(_, q)| q.text.clone()).collect());
+        if !self.topics.is_empty() {
+            out.push_str("## Topics\n\n");
+        }
+        for t in &self.topics {
+            match t.at_ms {
+                Some(ms) => out.push_str(&format!("### {} ({})\n\n", t.title, timestamp(ms))),
+                None => out.push_str(&format!("### {}\n\n", t.title)),
+            }
+            for p in &t.points {
+                out.push_str(&format!("- {p}\n"));
+            }
+            for d in &t.decisions {
+                out.push_str(&format!("- **Decision:** {d}\n"));
+            }
+            for a in &t.actions {
+                out.push_str(&format!("- **Action:** {}\n", action_text(a)));
+            }
+            for q in &t.questions {
+                out.push_str(&format!("- **Question{}:** {}\n", if q.answered { " (answered)" } else { "" }, q.text));
+            }
+            out.push('\n');
+        }
         out
     }
+}
 
-    /// The notes on the canvas: the summary across the top, then the lists in pairs.
-    pub fn to_scene(&self, title: &str, status: &str, keep: Keep) -> Scene {
-        let list = |items: Vec<String>| -> Vec<String> {
-            let mut shown: Vec<String> = items.iter().take(SCREEN_ITEMS).map(|i| clip(i, SCREEN_ITEM)).collect();
-            if items.len() > SCREEN_ITEMS {
-                shown.push(format!("… {} more", items.len() - SCREEN_ITEMS));
-            }
-            shown
-        };
-        let summary = if self.summary.is_empty() { "Listening; notes appear as the conversation goes on." } else { &self.summary };
-        let mut cards = vec![json!({
-            "span": 4,
-            "title": clip(title, 60),
-            "widgets": [
-                { "type": "text", "text": clip(summary, SCREEN_SUMMARY) },
-                { "type": "text", "size": "small", "text": status },
-            ],
-        })];
-        let actions: Vec<String> = self
-            .actions
-            .iter()
-            .map(|a| match &a.owner {
-                Some(owner) => format!("{} ({owner})", a.text),
-                None => a.text.clone(),
-            })
-            .collect();
-        for (name, items, checkable) in [
-            ("Action items", actions, true),
-            ("Decisions", self.decisions.clone(), false),
-            ("Topics", self.topics.clone(), false),
-            ("Open questions", self.questions.clone(), false),
-        ] {
-            if !items.is_empty() {
-                cards.push(json!({
-                    "span": 2,
-                    "title": name,
-                    "widgets": [{ "type": "list", "items": list(items), "checkable": checkable }],
-                }));
-            }
-        }
-        let keep = serde_json::to_value(keep).unwrap_or_default();
-        let scene = json!({ "title": "Notes", "keep": keep, "cards": cards });
-        Scene::parse(&scene.to_string()).unwrap_or_else(|e| {
-            // Can't happen with the clipping above; show something rather than nothing.
-            Scene::parse(&json!({ "cards": [{ "widgets": [{ "type": "text", "text": e }] }] }).to_string())
-                .expect("a one-line scene")
-        })
+/// An action item with its owner: `Send the deck (Sam)`.
+pub fn action_text(a: &ActionItem) -> String {
+    match &a.owner {
+        Some(owner) => format!("{} ({owner})", a.text),
+        None => a.text.clone(),
     }
+}
+
+/// `hh:mm:ss`.
+pub fn timestamp(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
 /// `[hh:mm:ss] text` for a transcript line at `ms` into the capture.
 pub fn transcript_line(ms: u64, text: &str) -> String {
-    let s = ms / 1000;
-    format!("[{:02}:{:02}:{:02}] {}", s / 3600, s / 60 % 60, s % 60, text.trim())
+    format!("[{}] {}", timestamp(ms), text.trim())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn update(answer: Value) -> Update {
+        Update::parse(&answer.to_string()).unwrap()
+    }
+
     #[test]
     fn reads_answers_leniently() {
-        let answer = "Here you go:\n```json\n{\"summary\":\"Planning the launch.\",\"topics\":[\"dates\",{\"topic\":\"budget\"}],\
-                      \"action_items\":[\"book room\",{\"task\":\"send deck\",\"who\":\"Sam\"},{\"owner\":\"x\"}],\"extra\":1}\n```";
-        let notes = Notes::parse_lenient(answer).unwrap();
-        assert_eq!(notes.summary, "Planning the launch.");
-        assert_eq!(notes.topics, vec!["dates", "budget"]);
-        assert_eq!(notes.actions, vec![
-            ActionItem { text: "book room".into(), owner: None },
-            ActionItem { text: "send deck".into(), owner: Some("Sam".into()) },
-        ]);
-        assert!(notes.decisions.is_empty());
-        assert!(Notes::parse_lenient("no notes").is_err());
-        assert!(Notes::parse_lenient("} {").is_err());
+        let answer = "Here:\n```json\n{\"summary\":\"Planning the launch.\",\"topics\":[{\"topic\":\"Dates\",\"at\":\"00:01:05\",\
+                      \"points\":[\"12th proposed\",{\"text\":\"QA needs a week\"}],\"action_items\":[\"book room\",\
+                      {\"task\":\"send deck\",\"who\":\"Sam\"},{\"owner\":\"x\"}]},{\"points\":[\"no name\"]}]}\n```";
+        let u = Update::parse(answer).unwrap();
+        assert_eq!(u.summary.as_deref(), Some("Planning the launch."));
+        assert_eq!(u.topics.len(), 1, "a topic without a name is skipped");
+        let t = &u.topics[0];
+        assert_eq!((t.title.as_str(), t.at_ms), ("Dates", Some(65_000)));
+        assert_eq!(t.points, vec!["12th proposed", "QA needs a week"]);
+        assert_eq!(t.actions[1], ActionItem { text: "send deck".into(), owner: Some("Sam".into()) });
+        assert_eq!(t.actions.len(), 2);
+        assert!(Update::parse("no notes").is_err());
+        assert!(Update::parse("} {").is_err());
     }
 
     #[test]
-    fn caps_long_answers() {
-        let many: Vec<String> = (0..50).map(|i| format!("item {i} {}", "x".repeat(400))).collect();
-        let answer = json!({ "summary": "s".repeat(5000), "topics": many }).to_string();
-        let notes = Notes::parse_lenient(&answer).unwrap();
-        assert_eq!(notes.summary.chars().count(), MAX_SUMMARY);
-        assert_eq!(notes.topics.len(), MAX_ITEMS);
-        assert!(notes.topics.iter().all(|t| t.chars().count() <= MAX_ITEM));
-        // Even capped notes fit the canvas.
-        let full = Notes { decisions: notes.topics.clone(), questions: notes.topics.clone(),
-            actions: notes.topics.iter().map(|t| ActionItem { text: t.clone(), owner: Some("o".repeat(80)) }).collect(), ..notes };
-        let scene = full.to_scene("A very long title for a meeting that goes on and on and on", "Recording 1:02:03", Keep::Session);
-        assert_eq!(scene.cards().len(), 5);
+    fn merging_keeps_everything_and_repeats_nothing() {
+        let mut notes = Notes::default();
+        notes.merge(update(json!({ "summary": "Launch planning.", "topics": [
+            { "topic": "Launch date", "at": "00:00:10", "points": ["12th proposed"], "questions": ["Is QA done?"] },
+            { "topic": "Marketing", "points": ["Screenshots needed"], "actions": [{ "text": "Send screenshots", "owner": "Design" }] },
+        ]})));
+        // The next update only talks about the launch date; Marketing must stay.
+        notes.merge(update(json!({ "summary": "Launch moved.", "topics": [
+            { "topic": "launch DATE", "points": ["12th proposed.", "QA needs another week"], "decisions": ["Ship on the 19th"],
+              "answered": ["Is QA done?"] },
+        ]})));
+        assert_eq!(notes.summary, "Launch moved.");
+        assert_eq!(notes.topics.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["Launch date", "Marketing"]);
+        let date = &notes.topics[0];
+        assert_eq!(date.points, vec!["12th proposed", "QA needs another week"], "no repeats, nothing lost");
+        assert_eq!(date.at_ms, Some(10_000));
+        assert!(date.questions[0].answered);
+        assert_eq!((date.touched, notes.topics[1].touched), (2, 1));
+        assert_eq!(notes.decisions().count(), 1);
+        assert_eq!(notes.open_questions().count(), 0);
+        // An update without a summary keeps the old one.
+        notes.merge(update(json!({ "topics": [] })));
+        assert_eq!(notes.summary, "Launch moved.");
     }
 
     #[test]
-    fn renders_markdown_and_prompts() {
-        let notes = Notes {
-            summary: "Launch moved.".into(),
-            decisions: vec!["Ship on the 12th".into()],
-            actions: vec![ActionItem { text: "Tell sales".into(), owner: Some("Ana".into()) }],
-            ..Notes::default()
-        };
+    fn many_topics_overflow_into_other_without_losing_points() {
+        let mut notes = Notes::default();
+        for i in 0..MAX_TOPICS + 5 {
+            notes.merge(update(json!({ "topics": [{ "topic": format!("Topic {i}"), "points": [format!("point {i}")] }] })));
+        }
+        assert_eq!(notes.topics.len(), MAX_TOPICS);
+        let other = notes.topics.last().unwrap();
+        assert_eq!(other.title, OVERFLOW_TOPIC);
+        let total: usize = notes.topics.iter().map(|t| t.points.len()).sum();
+        assert_eq!(total, MAX_TOPICS + 5, "every point kept");
+    }
+
+    #[test]
+    fn the_prompt_stays_bounded() {
+        let mut notes = Notes::default();
+        for i in 0..40 {
+            notes.merge(update(json!({ "topics": [{ "topic": format!("Topic {i}"),
+                "points": (0..30).map(|p| format!("point {p} of topic {i} with some words")).collect::<Vec<_>>() }] })));
+        }
+        let context = notes.context();
+        assert_eq!(context["topics"].as_array().unwrap().len(), CONTEXT_TOPICS);
+        assert_eq!(context["topics"][0]["topic"], "Topic 39", "most recent first");
+        assert_eq!(context["topics"][0]["latest_points"].as_array().unwrap().len(), CONTEXT_POINTS);
+        assert_eq!(context["other_topics"].as_array().unwrap().len(), 30);
+        assert!(context.to_string().len() < 6000);
+    }
+
+    #[test]
+    fn markdown_has_everything_and_json_round_trips() {
+        let mut notes = Notes::default();
+        notes.merge(update(json!({ "summary": "Launch moved.", "topics": [
+            { "topic": "Launch date", "at": "00:00:10", "points": ["QA needs a week"], "decisions": ["Ship on the 19th"],
+              "actions": [{ "text": "Tell sales", "owner": "Ana" }], "questions": ["Press release?"] },
+        ]})));
         let md = notes.to_markdown("Launch sync", Some("2026-10-30 14:05"));
-        assert!(md.starts_with("# Launch sync\n\n_2026-10-30 14:05_\n\n## Summary\n\nLaunch moved.\n\n## Decisions\n\n- Ship on the 12th\n"));
+        assert!(md.starts_with("# Launch sync\n\n_2026-10-30 14:05_\n\n## Summary\n\nLaunch moved.\n\n## Decisions\n\n- Ship on the 19th _(Launch date)_\n"));
         assert!(md.contains("## Action items\n\n- [ ] Tell sales (Ana)\n"));
-        assert!(!md.contains("## Topics"));
+        assert!(md.contains("### Launch date (00:00:10)\n\n- QA needs a week\n- **Decision:** Ship on the 19th\n"));
+        let back: Notes = serde_json::from_str(&serde_json::to_string(&notes).unwrap()).unwrap();
+        assert_eq!(back, notes);
         let messages = notes.update_messages(&["[00:00:05] hello".into()], true);
-        assert_eq!(messages.len(), 2);
-        let user = crate::chat::build_request("m", &messages, &[], &Default::default());
-        assert!(user.contains("hello") && user.contains("final notes"));
+        let request = crate::chat::build_request("m", &messages, &[], &Default::default());
+        assert!(request.contains("hello") && request.contains("final summary") && request.contains("Launch date"));
         assert_eq!(transcript_line(3_725_000, " hi "), "[01:02:05] hi");
-        assert!(Notes::default().to_scene("Meeting", "Listening", Keep::Turn).cards().len() == 1);
     }
 }

@@ -1,5 +1,6 @@
 //! What other threads tell the UI.
 
+use voice_core::notes::Notes;
 use voice_core::scene::Scene;
 use voice_core::settings::Settings;
 
@@ -48,6 +49,27 @@ pub enum SetupStatus {
     Failed(String),
     /// Connected or cancelled: close the setup screen.
     Closed,
+}
+
+/// One session's notes, for the notes screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotesShown {
+    /// The recording's id.
+    pub id: String,
+    pub title: String,
+    /// `Taking notes · 12 min` or when it was.
+    pub status: String,
+    /// Still being taken.
+    pub live: bool,
+    pub notes: Notes,
+}
+
+/// A saved session in "All notes".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteSessionRow {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
 }
 
 /// What a capture session is doing.
@@ -110,10 +132,13 @@ pub enum UiEvent {
     Setup(SetupStatus),
     /// A scene from the agent; `Keep::Home` replaces the idle screen.
     Scene(Box<Scene>),
-    /// Back to the home scene (or the standing one).
+    /// Back to the home scene.
     ClearScene,
-    /// Shown instead of the home scene until replaced or removed (`None`): the live notes.
-    Standing(Option<Box<Scene>>),
+    /// Notes to show: the note taker's as they grow (opening the notes screen when a session
+    /// starts), or a session opened from the memory card.
+    Notes(Box<NotesShown>),
+    /// The sessions with notes on the memory card ("All notes").
+    NoteSessions(Vec<NoteSessionRow>),
     /// Rows for Settings → About.
     About(Vec<(String, String)>),
     Web(WebStatus),

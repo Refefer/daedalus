@@ -50,17 +50,21 @@ const NOTES_QUEUE: usize = 64;
 pub enum RecordingFile {
     Audio,
     Transcript,
+    /// The notes to read (Markdown).
     Notes,
+    /// The notes in full, by topic (`voice_core::notes::Notes`).
+    NotesData,
 }
 
 impl RecordingFile {
-    pub const ALL: [RecordingFile; 3] = [Self::Audio, Self::Transcript, Self::Notes];
+    pub const ALL: [RecordingFile; 4] = [Self::Audio, Self::Transcript, Self::Notes, Self::NotesData];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Audio => "audio.wav",
             Self::Transcript => "transcript.txt",
             Self::Notes => "notes.md",
+            Self::NotesData => "notes.json",
         }
     }
 
@@ -69,6 +73,7 @@ impl RecordingFile {
             Self::Audio => "audio/wav",
             Self::Transcript => "text/plain; charset=utf-8",
             Self::Notes => "text/markdown; charset=utf-8",
+            Self::NotesData => "application/json",
         }
     }
 
@@ -318,6 +323,11 @@ fn new_id() -> RecordingId {
     id
 }
 
+/// A recording's `meta.json`, if it reads.
+pub fn read_meta(id: &RecordingId) -> Option<RecordingMeta> {
+    fs::read(dir(id).join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
 fn write_meta(meta: &RecordingMeta) -> Result<()> {
     let id = RecordingId::parse(&meta.id).ok_or_else(|| anyhow!("bad id"))?;
     let json = serde_json::to_vec_pretty(meta)?;
@@ -461,8 +471,7 @@ pub fn list() -> Result<Value> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(id) = name.to_str().and_then(RecordingId::parse) else { continue };
-            let meta: Option<RecordingMeta> =
-                fs::read(dir(&id).join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            let meta = read_meta(&id);
             let mut files = serde_json::Map::new();
             for file in RecordingFile::ALL {
                 if let Ok(m) = fs::metadata(path(&id, file)) {

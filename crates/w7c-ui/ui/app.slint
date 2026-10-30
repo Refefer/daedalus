@@ -9,10 +9,12 @@ import { AssistantState, ConversationLine, Speaker, Status, TimerChip, TopBar, T
 import { NetworkRow, SettingsModel, SettingsScreen, Setup, SetupScreen } from "settings.slint";
 import { GlyphCoverage } from "glyphs.slint";
 import { Button } from "controls.slint";
+import { NoteLine, NoteSection, NoteSession, NotesModel, NotesView } from "notes.slint";
 
 export { Theme, Icons, CanvasActions, CardData, Clock, ItemData, RowData, WidgetData, WidgetKind }
 export { AssistantState, Speaker, Status, TimerChip, TranscriptEntry }
 export { NetworkRow, SettingsModel, Setup }
+export { NoteLine, NoteSection, NoteSession, NotesModel }
 
 export enum Screen { home, settings, setup }
 
@@ -27,6 +29,8 @@ export component AppWindow inherits Window {
     in property <[RowData]> rows;
     in property <[TranscriptEntry]> transcript;
     in-out property <bool> transcript-open;
+    // The notes screen is over the canvas (the agent's own scenes take precedence).
+    in property <bool> notes-visible;
 
     // The software renderer draws everything under an opaque layer too, so layers that are
     // fully covered are hidden: scrolling the transcript would otherwise redraw the canvas.
@@ -47,7 +51,13 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;
         rows: root.rows;
-        visible: !root.covered && !root.sheet-covers;
+        visible: !root.covered && !root.sheet-covers && !root.notes-visible;
+    }
+
+    if root.notes-visible && !root.covered && !root.sheet-covers: NotesView {
+        y: Theme.bar-height;
+        width: root.width;
+        height: root.height - Theme.bar-height - Theme.line-height;
     }
 
     ConversationLine {
@@ -134,7 +144,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    // The notes button: what to start.
+    // The notes button: take notes, record, or look at notes.
     if Status.capture-menu && !root.covered: Rectangle {
         width: root.width;
         height: root.height;
@@ -146,8 +156,8 @@ export component AppWindow inherits Window {
         }
 
         Rectangle {
-            width: 480px;
-            height: 236px;
+            width: 560px;
+            height: Status.capture-kind == 0 ? 268px : 200px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius;
@@ -158,31 +168,23 @@ export component AppWindow inherits Window {
                 padding: 24px;
                 spacing: 12px;
                 Text {
-                    text: "Take notes?";
+                    text: "Notes";
                     font-size: 24px;
                     font-weight: 700;
                     color: Theme.text;
                 }
 
                 Text {
-                    text: "The device listens to the conversation and keeps notes on screen. The audio, transcript and notes are saved on the memory card.";
+                    text: Status.capture-kind == 0 ? "Take notes: the device listens to the conversation and keeps notes by topic. The audio, transcript and notes are saved on the memory card." : "Notes and recordings are saved on the memory card as they go.";
                     font-size: 14px;
                     color: Theme.text-dim;
                     wrap: word-wrap;
                     vertical-stretch: 1;
                 }
 
-                HorizontalLayout {
+                if Status.capture-kind == 0: HorizontalLayout {
                     alignment: end;
                     spacing: 12px;
-                    Button {
-                        text: "Cancel";
-                        primary: false;
-                        clicked => {
-                            Status.capture-menu = false;
-                        }
-                    }
-
                     Button {
                         text: "Record only";
                         primary: false;
@@ -197,6 +199,35 @@ export component AppWindow inherits Window {
                         clicked => {
                             Status.capture-menu = false;
                             Status.start-capture(2);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 12px;
+                    if Status.notes-available: Button {
+                        text: "Show notes";
+                        primary: false;
+                        clicked => {
+                            Status.capture-menu = false;
+                            Status.show-notes();
+                        }
+                    }
+                    Button {
+                        text: "All notes";
+                        primary: false;
+                        clicked => {
+                            Status.capture-menu = false;
+                            NotesModel.browse();
+                        }
+                    }
+
+                    Button {
+                        text: "Cancel";
+                        primary: false;
+                        clicked => {
+                            Status.capture-menu = false;
                         }
                     }
                 }

@@ -3,13 +3,13 @@
 use std::rc::Rc;
 
 use anyhow::{Result, bail};
-use voice_core::notes::{ActionItem, Notes};
-use voice_core::scene::{Keep, Scene};
+use voice_core::notes::{Notes, Update};
+use voice_core::scene::Scene;
 use voice_core::settings::{Settings, Theme, WifiNetwork};
 use w7c_ui::slint::{ComponentHandle, ModelRc, VecModel};
 use w7c_ui::{
     App, AssistantState, BatteryLevel, Screen, SettingsModel, SetupStatus, Speaker, Status, TimerChip, UiEvent,
-    CaptureKind, CaptureStatus, WebStatus, WifiStatus,
+    CaptureKind, CaptureStatus, NoteSessionRow, NotesModel, NotesShown, WebStatus, WifiStatus,
 };
 
 pub const SCREENSHOT_TIME: w7c_ui::LocalTime =
@@ -31,7 +31,9 @@ pub const ALL: &[(&str, &str)] = &[
     ("settings-assistant", "settings: assistant"),
     ("settings-web", "settings: web page, access code shown"),
     ("recording", "a recording running, a timer, and the stop dialog"),
-    ("notes", "the note taker's live notes"),
+    ("notes", "the note taker's live notes: the overview"),
+    ("notes-topic", "the notes screen: one topic"),
+    ("notes-all", "the notes screen: every saved session"),
     ("notes-menu", "the notes button's choice"),
     ("setup", "Wi-Fi setup hotspot"),
     ("setup-failed", "Wi-Fi setup after a wrong password"),
@@ -172,22 +174,14 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.window().global::<Status>().set_capture_confirm(true);
         }
         "notes" => {
-            let notes = Notes {
-                summary: "Planning the app launch. The payment bug is fixed, but older phones need another week of \
-                          testing, so the launch moves to November 19th."
-                    .into(),
-                topics: vec!["Launch date".into(), "Marketing screenshots".into(), "Testing on older phones".into()],
-                decisions: vec!["Launch on November 19th instead of the 12th".into()],
-                actions: vec![
-                    ActionItem { text: "Send final screenshots by next Friday".into(), owner: Some("Design team".into()) },
-                    ActionItem { text: "Own the testing plan".into(), owner: Some("Sam".into()) },
-                    ActionItem { text: "Ask the agency about a press release".into(), owner: Some("Ana".into()) },
-                ],
-                questions: vec!["Do we need a press release?".into()],
-            };
             app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
-            app.handle(UiEvent::Standing(Some(Box::new(notes.to_scene("Launch planning", "Taking notes · 12 min 34 s", Keep::Session)))));
+            app.handle(UiEvent::Notes(Box::new(sample_notes())));
         }
+        "notes-topic" => {
+            app.handle(UiEvent::Notes(Box::new(sample_notes())));
+            app.window().global::<NotesModel>().invoke_select(1);
+        }
+        "notes-all" => app.handle(UiEvent::NoteSessions(sample_sessions())),
         "notes-menu" => app.window().global::<Status>().set_capture_menu(true),
         "settings-web" => {
             app.handle(UiEvent::Web(WebStatus::Serving {
@@ -209,4 +203,39 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
         other => bail!("unknown state {other:?} (try --list)"),
     }
     Ok(())
+}
+
+/// Notes as the note taker builds them, for the notes screen's states.
+pub fn sample_notes() -> NotesShown {
+    let mut notes = Notes::default();
+    let update = |json: &str| Update::parse(json).expect("sample notes");
+    notes.merge(update(r#"{"summary": "Planning the app launch. The payment bug is fixed, but older phones need another week of testing, so the launch moves from November 12th to the 19th. Marketing needs final screenshots; a press release is undecided.",
+        "topics": [
+          {"topic": "Launch date", "at": "00:00:25", "points": ["The 12th was the plan", "QA needs another week on older phones", "Support asked for two days' notice"],
+           "decisions": ["Launch on November 19th instead of the 12th"], "questions": ["Does the app store review add delay?"]},
+          {"topic": "Marketing screenshots", "at": "00:00:48", "points": ["Final screenshots needed by next Friday", "Dark mode shots too"],
+           "actions": [{"text": "Send final screenshots to Ana", "owner": "Design team"}]},
+          {"topic": "Payment bug", "at": "00:01:08", "points": ["Fixed in build 412", "Crash only on Android 9"],
+           "actions": [{"text": "Write the testing plan", "owner": "Sam"}]},
+          {"topic": "Press release", "at": "00:01:49", "questions": ["Do we need a press release?"],
+           "actions": [{"text": "Ask the agency about a press release", "owner": "Ana"}]}
+        ]}"#));
+    NotesShown {
+        id: "20261030-124225".into(),
+        title: "Launch planning".into(),
+        status: "Taking notes · 12 min · 4 topics".into(),
+        live: true,
+        notes,
+    }
+}
+
+fn sample_sessions() -> Vec<NoteSessionRow> {
+    [
+        ("20261030-124225", "Launch planning", "Today 12:42 · 12 min"),
+        ("20261029-160010", "Kitchen remodel", "Yesterday 16:00 · 48 min"),
+        ("20261027-091500", "Weekly sync", "Mon 27 Oct 09:15 · 31 min"),
+    ]
+    .into_iter()
+    .map(|(id, title, detail)| NoteSessionRow { id: id.into(), title: title.into(), detail: detail.into() })
+    .collect()
 }

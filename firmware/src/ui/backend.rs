@@ -105,6 +105,17 @@ impl Backend for FirmwareBackend {
         }
     }
 
+    fn list_notes(&self) {
+        UiHandle.send(UiEvent::NoteSessions(crate::capture::notes::sessions()));
+    }
+
+    fn open_notes(&self, id: &str) {
+        match crate::capture::notes::load(id) {
+            Some(shown) => UiHandle.send(UiEvent::Notes(Box::new(shown))),
+            None => UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: "Those notes can't be read.".into() }),
+        }
+    }
+
     fn stop_capture(&self) {
         crate::capture::request_stop();
     }

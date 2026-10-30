@@ -437,7 +437,7 @@ const duration = (ms) => {
   return h ? `${h} h ${m} min` : m ? `${m} min ${s % 60} s` : `${s} s`;
 };
 const KIND = { recording: 'Recording', notes: 'Note taking' };
-const FILES = [['audio.wav', 'Audio'], ['transcript.txt', 'Transcript'], ['notes.md', 'Notes']];
+const FILES = [['audio.wav', 'Audio'], ['transcript.txt', 'Transcript'], ['notes.md', 'Notes'], ['notes.json', 'Notes (JSON)']];
 
 async function loadRecordings() {
   clearTimeout(refreshTimer);

@@ -1,0 +1,251 @@
+// The note taker's notes, navigable: an overview and one page per topic, picked from a list on
+// the left; and every session's notes saved on the memory card ("All notes").
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Button, IconButton } from "controls.slint";
+import { ListView } from "std-widgets.slint";
+
+export struct NoteSection {
+    title: string,
+    detail: string,
+}
+
+// kind: 0 heading, 1 paragraph, 2 point, 3 decision, 4 action, 5 open question, 6 answered question.
+export struct NoteLine {
+    kind: int,
+    text: string,
+    detail: string,
+}
+
+export struct NoteSession {
+    id: string,
+    title: string,
+    detail: string,
+}
+
+export global NotesModel {
+    in property <string> title;
+    in property <string> status;
+    in property <bool> live;
+    in property <[NoteSection]> sections;
+    in-out property <int> selected;
+    in property <[NoteLine]> lines;
+    // Showing the list of saved sessions instead of one session's notes.
+    in-out property <bool> browsing;
+    in property <[NoteSession]> sessions;
+    callback select(int);
+    callback browse();
+    callback open-session(string);
+    callback close();
+}
+
+component Panel inherits Rectangle {
+    border-radius: Theme.radius;
+    background: Theme.surface;
+    clip: true;
+}
+
+export component NotesView inherits Rectangle {
+    background: Theme.bg;
+    // Swallow touches between controls.
+    TouchArea { }
+
+    VerticalLayout {
+        Rectangle {
+            height: 56px;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 4px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: NotesModel.browsing ? "All notes" : NotesModel.title;
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: NotesModel.browsing ? "Saved on the memory card" : NotesModel.status;
+                        font-size: 14px;
+                        color: NotesModel.live && !NotesModel.browsing ? Theme.danger : Theme.text-dim;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        height: 40px;
+                        text: NotesModel.browsing ? "Back" : "All notes";
+                        primary: false;
+                        clicked => {
+                            if NotesModel.browsing {
+                                NotesModel.browsing = false;
+                            } else {
+                                NotesModel.browse();
+                            }
+                        }
+                    }
+                }
+
+                IconButton {
+                    icon: Icons.close;
+                    tint: Theme.text-dim;
+                    clicked => {
+                        NotesModel.close();
+                    }
+                }
+            }
+        }
+
+        if !NotesModel.browsing: HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-bottom: 8px;
+            spacing: 8px;
+            Panel {
+                width: 240px;
+                ListView {
+                    mouse-drag-pan-enabled: true;
+                    for section[i] in NotesModel.sections: Rectangle {
+                        height: 58px;
+                        background: i == NotesModel.selected ? Theme.surface-high : section-touch.pressed ? Theme.line : transparent;
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 10px;
+                            alignment: center;
+                            Text {
+                                text: section.title;
+                                font-size: 18px;
+                                font-weight: i == NotesModel.selected ? 700 : 400;
+                                color: Theme.text;
+                                overflow: elide;
+                            }
+
+                            if section.detail != "": Text {
+                                text: section.detail;
+                                font-size: 14px;
+                                color: Theme.text-dim;
+                                overflow: elide;
+                            }
+                        }
+
+                        section-touch := TouchArea {
+                            clicked => {
+                                NotesModel.selected = i;
+                                NotesModel.select(i);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                horizontal-stretch: 1;
+                if NotesModel.lines.length == 0: Text {
+                    text: NotesModel.live ? "Listening. Notes appear as the conversation goes on." : "No notes.";
+                    font-size: 18px;
+                    color: Theme.text-dim;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+                ListView {
+                    mouse-drag-pan-enabled: true;
+                    for line in NotesModel.lines: Rectangle {
+                        // Sized by hand: a layout would measure wrapped text at its unwrapped width.
+                        property <bool> tagged: line.kind >= 3;
+                        property <length> top: line.kind == 0 ? 14px : 6px;
+                        height: top + body.height + (line.detail != "" ? detail.height + 2px : 0px) + 6px;
+                        if line.kind == 2: Text {
+                            x: 18px;
+                            y: top;
+                            text: "•";
+                            font-size: 18px;
+                            color: Theme.text-dim;
+                        }
+                        if tagged: Text {
+                            x: 16px;
+                            y: top + 2px;
+                            width: 84px;
+                            text: line.kind == 3 ? "Decision" : line.kind == 4 ? "To do" : line.kind == 5 ? "Question" : "Answered";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: line.kind == 3 ? Theme.accent : line.kind == 4 ? Theme.good : line.kind == 5 ? Theme.thinking : Theme.text-faint;
+                        }
+                        body := Text {
+                            x: tagged ? 104px : line.kind == 2 ? 36px : 16px;
+                            y: top;
+                            width: parent.width - self.x - 16px;
+                            text: line.text;
+                            font-size: line.kind == 0 ? 14px : 18px;
+                            font-weight: line.kind == 0 ? 700 : 400;
+                            color: line.kind == 0 || line.kind == 6 ? Theme.text-dim : Theme.text;
+                            wrap: word-wrap;
+                        }
+
+                        detail := Text {
+                            x: body.x;
+                            y: body.y + body.height + 2px;
+                            width: body.width;
+                            visible: line.detail != "";
+                            text: line.detail;
+                            font-size: 14px;
+                            color: Theme.text-dim;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        if NotesModel.browsing: Panel {
+            x: 8px;
+            width: parent.width - 16px;
+            vertical-stretch: 1;
+            if NotesModel.sessions.length == 0: Text {
+                text: "No notes saved yet.";
+                font-size: 18px;
+                color: Theme.text-dim;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            ListView {
+                mouse-drag-pan-enabled: true;
+                for session in NotesModel.sessions: Rectangle {
+                    height: 64px;
+                    background: session-touch.pressed ? Theme.surface-high : transparent;
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        alignment: center;
+                        Text {
+                            text: session.title;
+                            font-size: 18px;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: session.detail;
+                            font-size: 14px;
+                            color: Theme.text-dim;
+                            overflow: elide;
+                        }
+                    }
+
+                    session-touch := TouchArea {
+                        clicked => {
+                            NotesModel.open-session(session.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

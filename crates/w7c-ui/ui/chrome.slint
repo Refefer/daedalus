@@ -33,8 +33,10 @@ export global Status {
     in property <int> capture-start-s;
     // Asking whether to stop it.
     in-out property <bool> capture-confirm;
-    // Choosing what to start (the notes button).
+    // The notes button's menu is open.
     in-out property <bool> capture-menu;
+    // Notes are loaded (the live session's or one opened from the card): "Show notes" works.
+    in property <bool> notes-available;
 
     // The conversation line.
     in property <Speaker> line-speaker: Speaker.notice;
@@ -45,6 +47,7 @@ export global Status {
     callback stop-capture();
     // 1: record audio only; 2: take notes (and record).
     callback start-capture(int);
+    callback show-notes();
     callback open-settings();
     callback talk();
     callback interrupt();
@@ -233,7 +236,7 @@ export component TopBar inherits Rectangle {
             y: (parent.height - self.height) / 2;
         }
 
-        if Status.capture-kind == 0: VerticalLayout {
+        VerticalLayout {
             alignment: center;
             IconButton {
                 icon: Icons.notes;

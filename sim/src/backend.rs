@@ -77,6 +77,15 @@ impl Backend for FakeBackend {
         self.later(Duration::ZERO, move || UiEvent::Capture(Some(CaptureStatus { kind, elapsed_s: 0 })));
     }
 
+    fn list_notes(&self) {
+        println!("list notes");
+    }
+
+    fn open_notes(&self, id: &str) {
+        println!("open notes {id}");
+        self.later(Duration::ZERO, || UiEvent::Notes(Box::new(crate::states::sample_notes())));
+    }
+
     fn stop_capture(&self) {
         println!("stop recording");
         self.later(Duration::ZERO, || UiEvent::Capture(None));
