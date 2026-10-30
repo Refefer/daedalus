@@ -14,4 +14,5 @@ pub mod settings;
 pub mod settings_web;
 pub mod sse;
 pub mod text;
+pub mod tool_markup;
 pub mod web;

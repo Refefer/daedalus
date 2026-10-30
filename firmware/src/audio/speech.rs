@@ -81,7 +81,14 @@ pub fn run(afe: &Afe) {
         match endpointer.push(frame.audio, speech) {
             Some(Endpoint::SpeechStarted) => agent::send(Request::SpeechStarted),
             Some(Endpoint::Utterance(samples)) => {
-                log::info!("utterance: {} ms", samples.len() as u32 * 1000 / RATE);
+                // Its level after the AFE: a faint or clipped utterance transcribes badly.
+                let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+                let rms = (samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / samples.len().max(1) as f64).sqrt();
+                let clipped = samples.iter().filter(|s| s.unsigned_abs() >= 32_000).count();
+                log::info!(
+                    "utterance: {} ms, peak {peak} rms {rms:.0}, {clipped} samples clipped",
+                    samples.len() as u32 * 1000 / RATE
+                );
                 // Half duplex: nothing more until the agent listens again.
                 set_capture(Capture::Busy);
                 last_mode = Capture::Busy;

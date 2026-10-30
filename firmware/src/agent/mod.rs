@@ -25,7 +25,8 @@ use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, time_line};
 use voice_core::scene::{Keep, Scene, ToolAction};
 use voice_core::settings::Settings;
 use voice_core::sse::SseParser;
-use voice_core::text::{SentenceSplitter, TextToolCalls, ThinkFilter, clean_for_speech, is_noise};
+use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise};
+use voice_core::tool_markup::{MarkupFilter, RETRY_NUDGE, recover};
 use w7c_ui::{AssistantState, Speaker, UiEvent, UiHandle};
 
 use crate::audio::{Audio, Capture, Player, clips, set_capture};
@@ -352,6 +353,8 @@ impl Agent {
         let mut llm_failed = false;
         let mut answered = false;
         let mut reply = String::new();
+        // Asked once per turn to redo a tool call it wrote as text.
+        let mut nudged = false;
         for round in 0..=tool_rounds {
             if cancelled() || self.speech_failed.is_some() {
                 break;
@@ -362,7 +365,7 @@ impl Agent {
             request.extend(exchange.iter().cloned());
             let body = build_request(model.as_str(), &request, tools, &settings.assistant.chat);
             drop(request);
-            let (round_text, calls) = match self.stream_reply(&api, &body) {
+            let (round_text, calls, markup) = match self.stream_reply(&api, &body) {
                 Ok(result) => result,
                 Err(e) => {
                     if !cancelled() {
@@ -372,6 +375,17 @@ impl Agent {
                     break;
                 }
             };
+            let recovery = recover(calls, &markup, tools);
+            for line in &recovery.log {
+                log::warn!("tool-call markup: {line}");
+            }
+            let calls = recovery.calls;
+            if calls.is_empty() && recovery.retry && !nudged && round < tool_rounds {
+                nudged = true;
+                exchange.push(Message::new(Role::Assistant, round_text));
+                exchange.push(Message::new(Role::User, RETRY_NUDGE.to_owned()));
+                continue;
+            }
             if !round_text.is_empty() {
                 if !reply.is_empty() {
                     reply.push(' ');
@@ -426,15 +440,15 @@ impl Agent {
         outcome
     }
 
-    /// Streams one chat round, speaking sentences as they complete. Returns the round's text and
-    /// its tool calls.
-    fn stream_reply(&mut self, api: &Api, body: &str) -> Result<(String, Vec<ToolCall>)> {
+    /// Streams one chat round, speaking sentences as they complete. Returns the round's text, its
+    /// tool calls, and any tool-call markup taken out of the text (`voice_core::tool_markup`).
+    fn stream_reply(&mut self, api: &Api, body: &str) -> Result<(String, Vec<ToolCall>, String)> {
         // Read on its own thread, so the stream never sits unread while a sentence is spoken.
         let mut response = api.chat(body)?.pump(MAX_REPLY_BYTES, cancelled)?;
         let mut sse = SseParser::default();
         let mut chat = ChatStream::default();
         let mut think = ThinkFilter::default();
-        let mut text_calls = TextToolCalls::default();
+        let mut markup = MarkupFilter::default();
         // The reply as sent (logged when it has tool-call markup in it).
         let mut raw = String::new();
         let mut splitter = SentenceSplitter::default();
@@ -457,7 +471,7 @@ impl Agent {
                         if raw.len() < 8 * 1024 {
                             raw.push_str(&delta.content);
                         }
-                        sentences.extend(splitter.push(&text_calls.push(&think.push(&delta.content))));
+                        sentences.extend(splitter.push(&markup.push(&think.push(&delta.content))));
                     }
                 }
                 Err(e) => stream_error = Some(e),
@@ -479,12 +493,9 @@ impl Agent {
         if let Some(e) = stream_error {
             anyhow::bail!(e);
         }
-        let ending = text_calls.push(&think.finish());
-        let (ending_rest, written_calls) = text_calls.finish();
-        for call in &text_calls.unparsed {
-            log::warn!("a tool call written as text didn't parse: {call}");
-        }
-        if ["<tool_call", "<function", "<parameter", "</"].iter().any(|tag| raw.contains(tag)) {
+        let ending = markup.push(&think.finish());
+        let (ending_rest, markup) = markup.finish();
+        if !markup.is_empty() {
             log::warn!("reply with tool-call markup: {:.3000}", raw.escape_debug());
         }
         if !cancelled() && self.speech_failed.is_none() {
@@ -497,12 +508,7 @@ impl Agent {
                 }
             }
         }
-        let mut calls = chat.take_tool_calls();
-        if !written_calls.is_empty() {
-            log::info!("{} tool calls were written as text", written_calls.len());
-            calls.extend(written_calls);
-        }
-        Ok((text, calls))
+        Ok((text, chat.take_tool_calls(), markup))
     }
 
     /// Records why speech failed, unless the turn was interrupted (which also stops requests).

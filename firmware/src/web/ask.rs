@@ -19,7 +19,8 @@ use voice_core::chat::{ChatStream, History, Message, Role, build_request};
 use voice_core::prompt::time_line;
 use voice_core::scene::Scene;
 use voice_core::sse::SseParser;
-use voice_core::text::{TextToolCalls, ThinkFilter};
+use voice_core::text::ThinkFilter;
+use voice_core::tool_markup::MarkupFilter;
 use voice_core::web::RecordingId;
 use w7c_ui::{UiEvent, UiHandle};
 
@@ -226,7 +227,7 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
     let mut chat = ChatStream::default();
     let mut think = ThinkFilter::default();
     // No tools here: a call the model writes as text is just left out of the answer.
-    let mut text_calls = TextToolCalls::default();
+    let mut markup = MarkupFilter::default();
     let mut buf = vec![0u8; 1024];
     let mut stream_error = None;
     loop {
@@ -236,7 +237,7 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
         }
         let mut text = String::new();
         sse.feed(&buf[..n], &mut |data| match chat.feed(data) {
-            Ok(delta) => text.push_str(&text_calls.push(&think.push(&delta.content))),
+            Ok(delta) => text.push_str(&markup.push(&think.push(&delta.content))),
             Err(e) => stream_error = Some(e),
         });
         append(job.id, &text);
@@ -247,8 +248,8 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
     if let Some(e) = stream_error {
         anyhow::bail!(e);
     }
-    append(job.id, &text_calls.push(&think.finish()));
-    append(job.id, &text_calls.finish().0);
+    append(job.id, &markup.push(&think.finish()));
+    append(job.id, &markup.finish().0);
     let full = ANSWER.lock().expect("answer lock").as_ref().filter(|a| a.id == job.id).map(|a| a.text.clone()).unwrap_or_default();
     history.record(vec![Message::new(Role::User, job.question.clone()), Message::new(Role::Assistant, full.clone())], now);
     if job.show_on_device && !full.trim().is_empty() {
