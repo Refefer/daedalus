@@ -1,0 +1,11 @@
+# Host-buildable crates. The firmware (xtensa `esp` toolchain) and the xzl server are separate
+# builds with their own lockfiles.
+[workspace]
+resolver = "3"
+members = ["crates/*", "sim"]
+exclude = ["firmware", "server", "xiaozhi-esp32"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"

@@ -4,3 +4,6 @@
 /.claude/
 # Generated from the firmware submodule; the submodule branch is the source of truth.
 /*.patch
+
+# Host workspace build output (crates/, sim/).
+/target/

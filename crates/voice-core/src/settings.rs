@@ -1,0 +1,788 @@
+//! Device settings: typed, validated on construction, stored as versioned JSON.
+//!
+//! Every field type checks its own invariants (`TryFrom`), and serde goes through those checks,
+//! so a `Settings` value is valid by construction wherever it came from: NVS, the LAN page or a
+//! test. Loading is per section: one invalid section falls back to its defaults (with a warning)
+//! instead of discarding everything, so a bad URL never costs the saved Wi-Fi networks.
+
+use std::fmt;
+use std::num::NonZeroU16;
+
+use serde::{Deserialize, Serialize};
+
+/// The settings schema version written by this build.
+pub const VERSION: u32 = 1;
+
+/// A rejected value, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invalid(pub String);
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+fn invalid<T>(message: impl Into<String>) -> Result<T, Invalid> {
+    Err(Invalid(message.into()))
+}
+
+/// Defines a string newtype that validates through `check` on every construction path.
+macro_rules! checked_string {
+    ($(#[$meta:meta])* $name:ident, $check:expr) => {
+        $(#[$meta])*
+        #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl TryFrom<String> for $name {
+            type Error = Invalid;
+            fn try_from(value: String) -> Result<Self, Invalid> {
+                let check: fn(String) -> Result<String, Invalid> = $check;
+                check(value).map(Self)
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = Invalid;
+            fn try_from(value: &str) -> Result<Self, Invalid> {
+                Self::try_from(value.to_owned())
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> String {
+                value.0
+            }
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    };
+}
+
+/// `Debug` prints the value (for non-secret newtypes).
+macro_rules! debug_plain {
+    ($name:ident) => {
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&self.0, f)
+            }
+        }
+    };
+}
+
+/// `Debug` hides the value, so secrets never reach logs.
+macro_rules! debug_redacted {
+    ($name:ident) => {
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(if self.0.is_empty() { "\"\"" } else { "\"***\"" })
+            }
+        }
+    };
+}
+
+checked_string!(
+    /// A Wi-Fi network name: 1–32 bytes (802.11 limit).
+    Ssid,
+    |s| match s.len() {
+        1..=32 => Ok(s),
+        _ => invalid("an SSID must be 1–32 bytes"),
+    }
+);
+debug_plain!(Ssid);
+
+checked_string!(
+    /// A WPA2 passphrase (8–63 printable ASCII characters), or empty for an open network.
+    WifiPassword,
+    |s| {
+        if s.is_empty() || (8..=63).contains(&s.len()) && s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            Ok(s)
+        } else {
+            invalid("a Wi-Fi password must be empty (open network) or 8–63 printable ASCII characters")
+        }
+    }
+);
+debug_redacted!(WifiPassword);
+
+impl WifiPassword {
+    pub fn is_open(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+checked_string!(
+    /// An API key or bearer token: 1–512 bytes without whitespace.
+    Secret,
+    |s| {
+        if s.is_empty() || s.len() > 512 || s.chars().any(char::is_whitespace) {
+            invalid("a key or token must be 1–512 characters without spaces")
+        } else {
+            Ok(s)
+        }
+    }
+);
+debug_redacted!(Secret);
+
+checked_string!(
+    /// An http(s) base URL with a host and no fragment; stored without a trailing slash.
+    BaseUrl,
+    |s| {
+        let trimmed = s.trim().trim_end_matches('/');
+        let rest = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://"));
+        let Some(rest) = rest else {
+            return invalid("a URL must start with http:// or https://");
+        };
+        let host = rest.split(['/', '?']).next().unwrap_or_default();
+        if host.is_empty() || host.starts_with(':') {
+            invalid("a URL needs a host")
+        } else if trimmed.len() > 256 || trimmed.contains('#') || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            invalid("a URL must be at most 256 characters, without spaces or a #fragment")
+        } else {
+            Ok(trimmed.to_owned())
+        }
+    }
+);
+debug_plain!(BaseUrl);
+
+checked_string!(
+    /// A model, voice or similar identifier: 1–128 characters without control characters.
+    Identifier,
+    |s| {
+        let s = s.trim().to_owned();
+        if s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) {
+            invalid("an identifier must be 1–128 characters")
+        } else {
+            Ok(s)
+        }
+    }
+);
+debug_plain!(Identifier);
+
+checked_string!(
+    /// Free text such as a system prompt: 1–4096 bytes after trimming.
+    LongText,
+    |s| {
+        let s = s.trim().to_owned();
+        if s.is_empty() || s.len() > 4096 { invalid("text must be 1–4096 bytes") } else { Ok(s) }
+    }
+);
+debug_plain!(LongText);
+
+checked_string!(
+    /// An MCP server's short name, used to namespace its tools: 1–32 of `a-z 0-9 _ -`.
+    McpName,
+    |s| {
+        if (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+            Ok(s)
+        } else {
+            invalid("a server name must be 1–32 characters of a-z, 0-9, _ and -")
+        }
+    }
+);
+debug_plain!(McpName);
+
+checked_string!(
+    /// A POSIX TZ string (`TZ` environment variable), such as `CET-1CEST,M3.5.0,M10.5.0/3`.
+    TzString,
+    |s| {
+        let ok = (3..=64).contains(&s.len())
+            && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '<')
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"<>+-,./:".contains(&b));
+        if ok { Ok(s) } else { invalid("not a POSIX TZ string") }
+    }
+);
+debug_plain!(TzString);
+
+checked_string!(
+    /// An NTP server: a hostname or IPv4 address.
+    Hostname,
+    |s| {
+        let ok = (1..=253).contains(&s.len())
+            && s.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            });
+        if ok { Ok(s) } else { invalid("not a hostname") }
+    }
+);
+debug_plain!(Hostname);
+
+/// 0–100 %.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct Percent(u8);
+
+impl Percent {
+    pub const fn new(value: u8) -> Option<Self> {
+        if value <= 100 {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// Clamps into range (for slider input).
+    pub fn saturating(value: i32) -> Self {
+        Self(value.clamp(0, 100) as u8)
+    }
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for Percent {
+    type Error = Invalid;
+    fn try_from(value: u8) -> Result<Self, Invalid> {
+        Self::new(value).ok_or_else(|| Invalid("a percentage must be 0–100".into()))
+    }
+}
+
+impl From<Percent> for u8 {
+    fn from(value: Percent) -> u8 {
+        value.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiNetwork {
+    pub ssid: Ssid,
+    pub password: WifiPassword,
+}
+
+/// Saved Wi-Fi networks: at most [`WifiNetworks::MAX`], unique by SSID, most recently added
+/// first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<WifiNetwork>", into = "Vec<WifiNetwork>")]
+pub struct WifiNetworks(Vec<WifiNetwork>);
+
+impl WifiNetworks {
+    pub const MAX: usize = 8;
+
+    /// Adds `network` (replacing a saved one with the same SSID) as the most recent; the
+    /// oldest is dropped when the list is full.
+    pub fn add(&mut self, network: WifiNetwork) {
+        self.0.retain(|n| n.ssid != network.ssid);
+        self.0.insert(0, network);
+        self.0.truncate(Self::MAX);
+    }
+
+    /// Removes the network named `ssid`; returns whether it was saved.
+    pub fn remove(&mut self, ssid: &Ssid) -> bool {
+        let before = self.0.len();
+        self.0.retain(|n| &n.ssid != ssid);
+        self.0.len() != before
+    }
+
+    pub fn get(&self, ssid: &Ssid) -> Option<&WifiNetwork> {
+        self.0.iter().find(|n| &n.ssid == ssid)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &WifiNetwork> {
+        self.0.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl TryFrom<Vec<WifiNetwork>> for WifiNetworks {
+    type Error = Invalid;
+    fn try_from(networks: Vec<WifiNetwork>) -> Result<Self, Invalid> {
+        if networks.len() > Self::MAX {
+            return invalid(format!("at most {} Wi-Fi networks", Self::MAX));
+        }
+        for (i, n) in networks.iter().enumerate() {
+            if networks[..i].iter().any(|m| m.ssid == n.ssid) {
+                return invalid(format!(
+                    "Wi-Fi network {:?} is listed twice",
+                    n.ssid.as_str()
+                ));
+            }
+        }
+        Ok(Self(networks))
+    }
+}
+
+impl From<WifiNetworks> for Vec<WifiNetwork> {
+    fn from(value: WifiNetworks) -> Self {
+        value.0
+    }
+}
+
+/// The OpenAI-compatible endpoint and models. Nothing is assumed: unset fields stay unset
+/// until the user (or the build environment) provides them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Assistant {
+    pub base_url: Option<BaseUrl>,
+    pub api_key: Option<Secret>,
+    pub chat_model: Option<Identifier>,
+    pub stt_model: Option<Identifier>,
+    pub tts_model: Option<Identifier>,
+    pub voice: Option<Identifier>,
+    pub system_prompt: Option<LongText>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    pub name: McpName,
+    pub url: BaseUrl,
+    #[serde(default)]
+    pub token: Option<Secret>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Configured MCP servers: at most [`McpServers::MAX`], unique by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<McpServer>", into = "Vec<McpServer>")]
+pub struct McpServers(Vec<McpServer>);
+
+impl McpServers {
+    pub const MAX: usize = 8;
+
+    pub fn iter(&self) -> impl Iterator<Item = &McpServer> {
+        self.0.iter()
+    }
+}
+
+impl TryFrom<Vec<McpServer>> for McpServers {
+    type Error = Invalid;
+    fn try_from(servers: Vec<McpServer>) -> Result<Self, Invalid> {
+        if servers.len() > Self::MAX {
+            return invalid(format!("at most {} MCP servers", Self::MAX));
+        }
+        for (i, s) in servers.iter().enumerate() {
+            if servers[..i].iter().any(|t| t.name == s.name) {
+                return invalid(format!(
+                    "MCP server name {:?} is used twice",
+                    s.name.as_str()
+                ));
+            }
+        }
+        Ok(Self(servers))
+    }
+}
+
+impl From<McpServers> for Vec<McpServer> {
+    fn from(value: McpServers) -> Self {
+        value.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// When the screen turns off without touch or assistant activity. Stored as minutes, 0 = never.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub enum SleepAfter {
+    Never,
+    Minutes(NonZeroU16),
+}
+
+impl SleepAfter {
+    pub const MAX_MINUTES: u16 = 240;
+    /// The choices the settings screen cycles through.
+    pub const CHOICES: [u16; 6] = [1, 5, 10, 30, 60, 0];
+
+    pub fn minutes(self) -> Option<u16> {
+        match self {
+            Self::Never => None,
+            Self::Minutes(m) => Some(m.get()),
+        }
+    }
+}
+
+impl Default for SleepAfter {
+    fn default() -> Self {
+        Self::Minutes(NonZeroU16::new(10).expect("non-zero"))
+    }
+}
+
+impl TryFrom<u16> for SleepAfter {
+    type Error = Invalid;
+    fn try_from(minutes: u16) -> Result<Self, Invalid> {
+        match NonZeroU16::new(minutes) {
+            None => Ok(Self::Never),
+            Some(m) if m.get() <= Self::MAX_MINUTES => Ok(Self::Minutes(m)),
+            Some(_) => invalid(format!(
+                "screen sleep must be 0 (never) to {} minutes",
+                Self::MAX_MINUTES
+            )),
+        }
+    }
+}
+
+impl From<SleepAfter> for u16 {
+    fn from(value: SleepAfter) -> u16 {
+        value.minutes().unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Display {
+    pub brightness: Percent,
+    pub theme: Theme,
+    pub sleep_after: SleepAfter,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            brightness: Percent(80),
+            theme: Theme::default(),
+            sleep_after: SleepAfter::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Audio {
+    pub volume: Percent,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            volume: Percent(70),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Time {
+    /// The time zone as a POSIX TZ string; see [`TIME_ZONES`] for named choices.
+    pub tz: TzString,
+    /// Used alongside any NTP server the DHCP server announces.
+    pub ntp_server: Hostname,
+}
+
+impl Default for Time {
+    fn default() -> Self {
+        Self {
+            tz: TzString("UTC0".into()),
+            ntp_server: Hostname("pool.ntp.org".into()),
+        }
+    }
+}
+
+/// Named time zones offered on the device, as (name, POSIX TZ). Any other zone can be entered
+/// as a TZ string from the LAN settings page.
+pub const TIME_ZONES: &[(&str, &str)] = &[
+    ("UTC", "UTC0"),
+    ("Honolulu", "HST10"),
+    ("Anchorage", "AKST9AKDT,M3.2.0,M11.1.0"),
+    ("Los Angeles", "PST8PDT,M3.2.0,M11.1.0"),
+    ("Phoenix", "MST7"),
+    ("Denver", "MST7MDT,M3.2.0,M11.1.0"),
+    ("Chicago", "CST6CDT,M3.2.0,M11.1.0"),
+    ("New York", "EST5EDT,M3.2.0,M11.1.0"),
+    ("Halifax", "AST4ADT,M3.2.0,M11.1.0"),
+    ("Mexico City", "CST6"),
+    ("Bogotá", "<-05>5"),
+    ("São Paulo", "<-03>3"),
+    ("Buenos Aires", "<-03>3"),
+    ("London", "GMT0BST,M3.5.0/1,M10.5.0"),
+    ("Dublin", "IST-1GMT0,M10.5.0,M3.5.0/1"),
+    ("Lisbon", "WET0WEST,M3.5.0/1,M10.5.0"),
+    ("Paris / Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Athens / Helsinki", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
+    ("Istanbul", "<+03>-3"),
+    ("Moscow", "MSK-3"),
+    ("Cairo", "EET-2EEST,M4.5.5/0,M10.5.4/24"),
+    ("Johannesburg", "SAST-2"),
+    ("Nairobi", "EAT-3"),
+    ("Dubai", "<+04>-4"),
+    ("Karachi", "PKT-5"),
+    ("India", "IST-5:30"),
+    ("Bangkok / Jakarta", "<+07>-7"),
+    ("Singapore", "<+08>-8"),
+    ("China", "CST-8"),
+    ("Tokyo", "JST-9"),
+    ("Seoul", "KST-9"),
+    ("Brisbane", "AEST-10"),
+    ("Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"),
+    ("Auckland", "NZST-12NZDT,M9.5.0,M4.1.0/3"),
+];
+
+/// The name for `tz` in [`TIME_ZONES`], if it is one of them.
+pub fn time_zone_name(tz: &TzString) -> Option<&'static str> {
+    TIME_ZONES
+        .iter()
+        .find(|(_, posix)| *posix == tz.as_str())
+        .map(|(name, _)| *name)
+}
+
+/// Everything the device stores.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub wifi: WifiNetworks,
+    pub assistant: Assistant,
+    pub mcp: McpServers,
+    pub display: Display,
+    pub audio: Audio,
+    pub time: Time,
+}
+
+/// The stored form: the version plus each section.
+#[derive(Serialize)]
+struct Stored<'a> {
+    version: u32,
+    wifi: &'a WifiNetworks,
+    assistant: &'a Assistant,
+    mcp: &'a McpServers,
+    display: &'a Display,
+    audio: &'a Audio,
+    time: &'a Time,
+}
+
+/// Why stored settings couldn't be used at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    /// Not a JSON object.
+    Corrupt(String),
+    /// Written by a newer firmware with a schema this build doesn't know.
+    TooNew(u32),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Corrupt(e) => write!(f, "stored settings are corrupt: {e}"),
+            Self::TooNew(v) => write!(
+                f,
+                "stored settings are version {v}, newer than this firmware ({VERSION})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl Settings {
+    /// Serialises for storage.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(&Stored {
+            version: VERSION,
+            wifi: &self.wifi,
+            assistant: &self.assistant,
+            mcp: &self.mcp,
+            display: &self.display,
+            audio: &self.audio,
+            time: &self.time,
+        })
+        .expect("settings always serialise")
+    }
+
+    /// Loads stored settings. A section that fails validation is replaced by its defaults and
+    /// reported in the returned warnings; only an unreadable document fails as a whole.
+    pub fn from_json(bytes: &[u8]) -> Result<(Settings, Vec<String>), LoadError> {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| LoadError::Corrupt(e.to_string()))?;
+        let serde_json::Value::Object(mut map) = value else {
+            return Err(LoadError::Corrupt("not a JSON object".into()));
+        };
+        let version = map
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if version > u64::from(VERSION) {
+            return Err(LoadError::TooNew(version.try_into().unwrap_or(u32::MAX)));
+        }
+        // Older versions would be migrated here; version 1 is the first.
+        let mut warnings = Vec::new();
+        let mut section = |name: &str| map.remove(name);
+        fn take<T: Default + serde::de::DeserializeOwned>(
+            name: &str,
+            value: Option<serde_json::Value>,
+            warnings: &mut Vec<String>,
+        ) -> T {
+            let Some(value) = value else {
+                return T::default();
+            };
+            match serde_path_to_error::deserialize(value) {
+                Ok(v) => v,
+                Err(e) => {
+                    warnings.push(format!(
+                        "{name}.{}: {}; using defaults",
+                        e.path(),
+                        e.inner()
+                    ));
+                    T::default()
+                }
+            }
+        }
+        let settings = Settings {
+            wifi: take("wifi", section("wifi"), &mut warnings),
+            assistant: take("assistant", section("assistant"), &mut warnings),
+            mcp: take("mcp", section("mcp"), &mut warnings),
+            display: take("display", section("display"), &mut warnings),
+            audio: take("audio", section("audio"), &mut warnings),
+            time: take("time", section("time"), &mut warnings),
+        };
+        Ok((settings, warnings))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network(ssid: &str, password: &str) -> WifiNetwork {
+        WifiNetwork {
+            ssid: ssid.try_into().unwrap(),
+            password: password.try_into().unwrap(),
+        }
+    }
+
+    #[test]
+    fn newtypes_reject_invalid_values() {
+        assert!(Ssid::try_from("").is_err());
+        assert!(Ssid::try_from("x".repeat(33)).is_err());
+        assert!(WifiPassword::try_from("short").is_err());
+        assert!(WifiPassword::try_from("").unwrap().is_open());
+        assert!(WifiPassword::try_from("tab\there!").is_err());
+        assert!(BaseUrl::try_from("ftp://host").is_err());
+        assert!(BaseUrl::try_from("http://").is_err());
+        assert!(BaseUrl::try_from("http://host/v1#x").is_err());
+        assert_eq!(
+            BaseUrl::try_from("http://host:1234/v1/").unwrap().as_str(),
+            "http://host:1234/v1"
+        );
+        assert!(McpName::try_from("Home").is_err());
+        assert!(Percent::try_from(101).is_err());
+        assert!(SleepAfter::try_from(241).is_err());
+        assert_eq!(SleepAfter::try_from(0).unwrap(), SleepAfter::Never);
+        assert!(TzString::try_from("rm -rf").is_err());
+        assert!(Hostname::try_from("-bad.example").is_err());
+        assert!(Hostname::try_from("192.168.1.1").is_ok());
+    }
+
+    #[test]
+    fn all_named_time_zones_are_valid() {
+        for (name, tz) in TIME_ZONES {
+            assert!(TzString::try_from(*tz).is_ok(), "{name}: {tz}");
+        }
+    }
+
+    #[test]
+    fn secrets_never_print() {
+        let password = WifiPassword::try_from("hunter2hunter2").unwrap();
+        assert!(!format!("{password:?}").contains("hunter2"));
+        let mut settings = Settings::default();
+        settings.wifi.add(WifiNetwork {
+            ssid: "home".try_into().unwrap(),
+            password,
+        });
+        settings.assistant.api_key = Some("sk-secret".try_into().unwrap());
+        let debug = format!("{settings:?}");
+        assert!(
+            !debug.contains("hunter2") && !debug.contains("sk-secret"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn wifi_networks_stay_unique_and_bounded() {
+        let mut networks = WifiNetworks::default();
+        for i in 0..10 {
+            networks.add(network(&format!("net{i}"), ""));
+        }
+        assert_eq!(networks.len(), WifiNetworks::MAX);
+        assert_eq!(networks.iter().next().unwrap().ssid.as_str(), "net9");
+        networks.add(network("net5", "password123"));
+        assert_eq!(networks.len(), WifiNetworks::MAX);
+        assert_eq!(
+            networks.iter().next().unwrap().password.as_str(),
+            "password123"
+        );
+        assert!(networks.remove(&"net5".try_into().unwrap()));
+        assert!(!networks.remove(&"net5".try_into().unwrap()));
+        let duplicate = r#"[{"ssid":"a","password":""},{"ssid":"a","password":""}]"#;
+        assert!(serde_json::from_str::<WifiNetworks>(duplicate).is_err());
+    }
+
+    #[test]
+    fn round_trips() {
+        let mut settings = Settings::default();
+        settings.wifi.add(network("home", "correct horse"));
+        settings.assistant.base_url = Some("http://192.168.1.2:8090/v1".try_into().unwrap());
+        settings.display.theme = Theme::Light;
+        settings.display.sleep_after = SleepAfter::Never;
+        settings.time.tz = "CET-1CEST,M3.5.0,M10.5.0/3".try_into().unwrap();
+        let json = settings.to_json();
+        assert!(json.contains("\"version\":1"));
+        let (loaded, warnings) = Settings::from_json(json.as_bytes()).unwrap();
+        assert_eq!(loaded, settings);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn invalid_section_falls_back_alone() {
+        let json = r#"{"version":1,
+            "wifi":[{"ssid":"home","password":"correct horse"}],
+            "assistant":{"base_url":"not a url"},
+            "display":{"brightness":250}}"#;
+        let (settings, warnings) = Settings::from_json(json.as_bytes()).unwrap();
+        assert_eq!(settings.wifi.len(), 1);
+        assert_eq!(settings.assistant, Assistant::default());
+        assert_eq!(settings.display, Display::default());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("assistant.base_url"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("display.brightness"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_unreadable_and_newer_documents() {
+        assert!(matches!(
+            Settings::from_json(b"\xff"),
+            Err(LoadError::Corrupt(_))
+        ));
+        assert!(matches!(
+            Settings::from_json(b"[1]"),
+            Err(LoadError::Corrupt(_))
+        ));
+        assert_eq!(
+            Settings::from_json(br#"{"version":9}"#),
+            Err(LoadError::TooNew(9))
+        );
+        let (settings, warnings) = Settings::from_json(b"{}").unwrap();
+        assert_eq!(settings, Settings::default());
+        assert!(warnings.is_empty());
+    }
+}
