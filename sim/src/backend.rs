@@ -119,6 +119,10 @@ impl Backend for FakeBackend {
         println!("screen {}", if on { "on" } else { "off" });
     }
 
+    fn settings_applied(&self, settings: &Settings) {
+        println!("settings applied: brightness {}%", settings.display.brightness.get());
+    }
+
     fn widget_input(&self, widget: &Widget, input: WidgetInput) {
         println!("widget {:?}: {input:?}", widget.id().map(|id| id.as_str()));
     }

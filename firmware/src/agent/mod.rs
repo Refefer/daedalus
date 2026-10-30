@@ -1,0 +1,588 @@
+//! The conversation agent: one thread that owns the conversation.
+//!
+//! A wake word (or the microphone button) opens a session: the speech thread listens and hands
+//! over each utterance. A turn transcribes it, streams a chat completion (running tool calls),
+//! and speaks the reply sentence by sentence, each sentence's audio requested while the previous
+//! one plays. Then it listens again, until 30 s pass without speech, the user says goodbye
+//! (`end_conversation`) or taps stop.
+//!
+//! Interrupting doesn't wait for the agent thread: [`send`] cancels the running turn and
+//! flushes playback itself, so a wake word or a tap stops the voice at once.
+
+mod api;
+mod http;
+mod tools;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use esp_idf_svc::hal::cpu::Core;
+use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request};
+use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, time_line};
+use voice_core::scene::{Keep, Scene, ToolAction};
+use voice_core::settings::Settings;
+use voice_core::sse::SseParser;
+use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise};
+use w7c_ui::{AssistantState, Speaker, UiEvent, UiHandle};
+
+use crate::audio::{Audio, Capture, Player, clips, set_capture};
+use crate::task::{Stack, spawn, stack_left};
+use api::Api;
+
+/// What other threads ask of the agent.
+pub enum Request {
+    /// The wake word: open a session, or interrupt and listen again.
+    Wake,
+    /// The microphone button.
+    Talk,
+    /// The stop button: end the turn and the session.
+    Stop,
+    SpeechStarted,
+    Utterance(Vec<i16>),
+    /// Typed or tapped text, handled like a transcript.
+    Text(String),
+    /// A widget's tool action, with the widget's value for `value_arg`.
+    WidgetTool(ToolAction, Option<serde_json::Value>),
+    /// Something the user did on screen, told to the model with the next message.
+    Note(String),
+}
+
+/// How long a session listens without hearing speech.
+const IDLE: Duration = Duration::from_secs(30);
+/// After speaking, the microphone stays deaf this long (the room's echo).
+const GUARD: Duration = Duration::from_millis(300);
+/// Rounds that may call tools; one more, without tools, makes the model answer in words.
+const MAX_TOOL_ROUNDS: usize = 6;
+const HISTORY_EXCHANGES: usize = 20;
+const HISTORY_TTL: Duration = Duration::from_secs(10 * 60);
+/// Speech pushed to the player in pieces of about 100 ms.
+const SPEECH_CHUNK: usize = 2400;
+const MAX_NOTES: usize = 5;
+
+const LLM_ERROR_LINE: &str = "Sorry, I can't reach the language model right now.";
+const NO_ANSWER_LINE: &str = "Sorry, I don't have an answer for that.";
+const TOOL_LIMIT_LINE: &str = "Sorry, I couldn't finish that.";
+
+static REQUESTS: OnceLock<Mutex<Sender<Request>>> = OnceLock::new();
+static PLAYER: OnceLock<Player> = OnceLock::new();
+/// A turn is running.
+static BUSY: AtomicBool = AtomicBool::new(false);
+/// The running turn should stop.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn cancelled() -> bool {
+    CANCEL.load(Ordering::Acquire)
+}
+
+/// Sends a request to the agent. Wake and stop interrupt a running turn right away.
+pub fn send(request: Request) {
+    if BUSY.load(Ordering::Acquire) {
+        match request {
+            Request::Wake => interrupt(true),
+            Request::Stop => interrupt(false),
+            _ => {}
+        }
+    }
+    match REQUESTS.get() {
+        Some(tx) => {
+            tx.lock().expect("agent channel").send(request).ok();
+        }
+        None => log::warn!("agent not running"),
+    }
+}
+
+/// Stops the running turn: silence now, then listen again or close. A stop after a wake-word
+/// interrupt still closes the conversation.
+fn interrupt(listen: bool) {
+    if cancelled() && listen {
+        return;
+    }
+    log::info!("interrupted ({})", if listen { "wake word" } else { "stop" });
+    CANCEL.store(true, Ordering::Release);
+    if let Some(player) = PLAYER.get() {
+        player.flush();
+        if listen {
+            player.play(clips::chime());
+        }
+    }
+    set_capture(if listen { Capture::Listening } else { Capture::Off });
+    UiHandle.send(UiEvent::Assistant(if listen { AssistantState::Listening } else { AssistantState::Idle }));
+}
+
+pub fn start(audio: Audio) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    REQUESTS.set(Mutex::new(tx)).map_err(|_| anyhow!("agent started twice"))?;
+    PLAYER.set(audio.player().clone()).ok();
+    spawn(c"agent", Core::Core0, 4, Stack::Psram(16 * 1024), move || {
+        crate::alloc::prefer_psram();
+        Agent::new(audio).run(rx);
+    })?;
+    Ok(())
+}
+
+enum Input {
+    Speech(Vec<i16>),
+    Text(String),
+}
+
+/// How a turn ended.
+#[derive(Default)]
+struct Outcome {
+    end_conversation: bool,
+    /// The endpoint failed in a way speech can't report: shown on screen instead.
+    error: Option<String>,
+}
+
+struct Agent {
+    audio: Audio,
+    ui: UiHandle,
+    history: History,
+    session: bool,
+    last_activity: Instant,
+    notes: Vec<String>,
+    /// A scene over the home screen, if any.
+    scene: Option<Scene>,
+    home: Scene,
+    /// Sentences actually queued for playback this turn.
+    spoken: Vec<String>,
+    turn_started: Instant,
+    first_audio: bool,
+    speech_failed: Option<String>,
+}
+
+impl Agent {
+    fn new(audio: Audio) -> Self {
+        Self {
+            audio,
+            ui: UiHandle,
+            history: History::new(HISTORY_EXCHANGES, HISTORY_TTL),
+            session: false,
+            last_activity: Instant::now(),
+            notes: Vec::new(),
+            scene: None,
+            home: crate::settings::home().unwrap_or_else(Scene::default_home),
+            spoken: Vec::new(),
+            turn_started: Instant::now(),
+            first_audio: false,
+            speech_failed: None,
+        }
+    }
+
+    fn player(&self) -> &Player {
+        self.audio.player()
+    }
+
+    fn run(mut self, requests: Receiver<Request>) {
+        loop {
+            let listening = self.session && crate::audio::capture_mode() == Capture::Listening;
+            let timeout = if listening { IDLE.saturating_sub(self.last_activity.elapsed()) } else { Duration::from_secs(3600) };
+            match requests.recv_timeout(timeout) {
+                Ok(Request::Wake | Request::Talk) => self.open_session(),
+                Ok(Request::Stop) => self.close_session(),
+                Ok(Request::SpeechStarted) => self.last_activity = Instant::now(),
+                Ok(Request::Utterance(samples)) => self.turn(Input::Speech(samples)),
+                Ok(Request::Text(text)) => {
+                    if !self.session {
+                        self.session = true;
+                    }
+                    self.turn(Input::Text(text));
+                }
+                Ok(Request::WidgetTool(action, value)) => self.widget_tool(action, value),
+                Ok(Request::Note(note)) => {
+                    if self.notes.len() < MAX_NOTES {
+                        self.notes.push(note);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if listening && self.last_activity.elapsed() >= IDLE {
+                        log::info!("no speech for {} s; closing the conversation", IDLE.as_secs());
+                        self.close_session();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn open_session(&mut self) {
+        self.last_activity = Instant::now();
+        if self.session && crate::audio::capture_mode() == Capture::Listening {
+            return; // already listening (e.g. after an interrupt)
+        }
+        self.session = true;
+        self.player().play(clips::chime());
+        set_capture(Capture::Listening);
+        self.ui.send(UiEvent::Assistant(AssistantState::Listening));
+    }
+
+    fn close_session(&mut self) {
+        self.session = false;
+        set_capture(Capture::Off);
+        self.notes.clear();
+        self.ui.send(UiEvent::Assistant(AssistantState::Idle));
+        if self.scene.take().is_some() {
+            self.ui.send(UiEvent::ClearScene);
+        }
+    }
+
+    /// Ends the session because the endpoint failed; the error stays on screen.
+    fn fail_session(&mut self, message: &str) {
+        log::error!("{message}");
+        self.session = false;
+        set_capture(Capture::Off);
+        self.ui.send(UiEvent::Line { speaker: Speaker::Notice, text: message.to_owned() });
+        self.ui.send(UiEvent::Assistant(AssistantState::Error));
+    }
+
+    fn turn(&mut self, input: Input) {
+        BUSY.store(true, Ordering::Release);
+        CANCEL.store(false, Ordering::Release);
+        set_capture(Capture::Busy);
+        self.turn_started = Instant::now();
+        self.first_audio = false;
+        self.spoken.clear();
+        self.speech_failed = None;
+        self.ui.send(UiEvent::Assistant(AssistantState::Thinking));
+
+        let outcome = self.converse(input);
+
+        let cancelled = cancelled();
+        if !cancelled {
+            self.player().wait_idle(Duration::from_secs(120));
+            std::thread::sleep(GUARD);
+        }
+        BUSY.store(false, Ordering::Release);
+        log::info!(
+            "turn done in {} ms (agent stack left {} B)",
+            self.turn_started.elapsed().as_millis(),
+            stack_left()
+        );
+        crate::internal_ram("turn");
+        if cancelled {
+            // `interrupt` already set listening or closed; follow it.
+            self.session = crate::audio::capture_mode() != Capture::Off;
+            if !self.session {
+                self.close_session();
+            }
+            self.last_activity = Instant::now();
+            return;
+        }
+        if let Some(error) = outcome.error {
+            self.fail_session(&error);
+        } else if outcome.end_conversation || !self.session {
+            self.close_session();
+        } else {
+            set_capture(Capture::Listening);
+            self.ui.send(UiEvent::Assistant(AssistantState::Listening));
+            self.last_activity = Instant::now();
+        }
+    }
+
+    fn converse(&mut self, input: Input) -> Outcome {
+        let settings = crate::settings::current();
+        let Some(api) = Api::new(&settings.assistant) else {
+            return Outcome { error: Some("No assistant endpoint is set.".into()), ..Outcome::default() };
+        };
+        let transcript = match input {
+            Input::Text(text) => text,
+            Input::Speech(samples) => {
+                let started = Instant::now();
+                let result = api.transcribe(&samples);
+                drop(samples);
+                match result {
+                    Ok(text) => {
+                        log::info!(">> {text:?} (speech to text {} ms)", started.elapsed().as_millis());
+                        text
+                    }
+                    Err(e) if cancelled() => {
+                        log::info!("transcription cancelled: {e:#}");
+                        return Outcome::default();
+                    }
+                    Err(e) => {
+                        log::error!("transcription failed: {e:#}");
+                        return Outcome { error: Some(format!("Can't reach the assistant at {}.", api.base())), ..Outcome::default() };
+                    }
+                }
+            }
+        };
+        if is_noise(&transcript) || cancelled() {
+            log::info!("ignored: {transcript:?}");
+            return Outcome::default();
+        }
+        if self.scene.as_ref().is_some_and(|s| s.keep() == Keep::Turn) {
+            self.scene = None;
+            self.ui.send(UiEvent::ClearScene);
+        }
+        self.ui.send(UiEvent::Said { speaker: Speaker::User, text: transcript.clone() });
+
+        let Some(model) = settings.assistant.chat_model.clone() else {
+            return Outcome { error: Some("No chat model is set.".into()), ..Outcome::default() };
+        };
+        let mut user = transcript;
+        if !self.notes.is_empty() {
+            user = format!("[On screen: {}] {user}", self.notes.join(" "));
+            self.notes.clear();
+        }
+        let mut messages = vec![Message::new(Role::System, system_prompt(&settings))];
+        messages.extend(self.history.snapshot(Instant::now()));
+        let mut exchange = vec![Message::new(Role::User, user)];
+        let tool_definitions = tools::definitions();
+
+        let mut outcome = Outcome::default();
+        let mut llm_failed = false;
+        let mut answered = false;
+        let mut reply = String::new();
+        for round in 0..=MAX_TOOL_ROUNDS {
+            if cancelled() || self.speech_failed.is_some() {
+                break;
+            }
+            // The last round offers no tools, so the model has to answer.
+            let tools: &[serde_json::Value] = if round == MAX_TOOL_ROUNDS { &[] } else { &tool_definitions };
+            let mut request = messages.clone();
+            request.extend(exchange.iter().cloned());
+            let body = build_request(model.as_str(), &request, tools, &settings.assistant.chat);
+            drop(request);
+            let (round_text, calls) = match self.stream_reply(&api, &body) {
+                Ok(result) => result,
+                Err(e) => {
+                    if !cancelled() {
+                        log::error!("chat failed: {e:#}");
+                        llm_failed = true;
+                    }
+                    break;
+                }
+            };
+            if !round_text.is_empty() {
+                if !reply.is_empty() {
+                    reply.push(' ');
+                }
+                reply.push_str(&round_text);
+            }
+            if calls.is_empty() || round == MAX_TOOL_ROUNDS {
+                if !calls.is_empty() {
+                    log::warn!("tool calls after the last round ignored");
+                    if self.spoken.is_empty() {
+                        self.say(&api, TOOL_LIMIT_LINE);
+                    }
+                }
+                exchange.push(Message::new(Role::Assistant, round_text));
+                answered = !reply.is_empty();
+                break;
+            }
+            exchange.push(Message::assistant_calls(round_text, calls.clone()));
+            for call in calls {
+                let result = self.call_tool(&call.name, &call.arguments);
+                log::info!("tool {}({}) -> {}", call.name, call.arguments, result.content);
+                outcome.end_conversation |= result.end_conversation;
+                exchange.push(Message::tool_result(call.id, result.content));
+            }
+            answered = true;
+        }
+
+        if let Some(error) = self.speech_failed.take() {
+            log::error!("speech failed: {error}");
+            outcome.error = Some(format!("Can't get speech from the assistant at {}.", api.base()));
+            return outcome;
+        }
+        if !cancelled() && self.spoken.is_empty() {
+            if llm_failed {
+                self.say(&api, LLM_ERROR_LINE);
+            } else if !answered {
+                self.say(&api, NO_ANSWER_LINE);
+            }
+        }
+        if !self.spoken.is_empty() {
+            self.ui.send(UiEvent::Transcript { speaker: Speaker::Assistant, text: self.spoken.join(" ") });
+        }
+        if !llm_failed && !self.spoken.is_empty() {
+            if cancelled() {
+                // Keep only what was heard.
+                exchange.truncate(1);
+                exchange.push(Message::new(Role::Assistant, self.spoken.join(" ")));
+            }
+            self.history.record(exchange, Instant::now());
+        }
+        log::info!("<< {reply:?} ({} ms)", self.turn_started.elapsed().as_millis());
+        outcome
+    }
+
+    /// Streams one chat round, speaking sentences as they complete. Returns the round's text and
+    /// its tool calls.
+    fn stream_reply(&mut self, api: &Api, body: &str) -> Result<(String, Vec<ToolCall>)> {
+        let mut response = api.chat(body)?;
+        let mut sse = SseParser::default();
+        let mut chat = ChatStream::default();
+        let mut think = ThinkFilter::default();
+        let mut splitter = SentenceSplitter::default();
+        let mut text = String::new();
+        let mut stream_error: Option<String> = None;
+        let mut first_token = true;
+        let mut buf = vec![0u8; 1024];
+        'read: loop {
+            if cancelled() {
+                break;
+            }
+            let n = response.read(&mut buf, &cancelled)?;
+            if n == 0 {
+                break;
+            }
+            let mut sentences = Vec::new();
+            sse.feed(&buf[..n], &mut |data| match chat.feed(data) {
+                Ok(delta) => {
+                    if !delta.content.is_empty() {
+                        sentences.extend(splitter.push(&think.push(&delta.content)));
+                    }
+                }
+                Err(e) => stream_error = Some(e),
+            });
+            if first_token && (!sentences.is_empty() || chat.done()) {
+                first_token = false;
+                log::info!("model replied after {} ms", self.turn_started.elapsed().as_millis());
+            }
+            for sentence in sentences {
+                append(&mut text, &sentence);
+                if !self.say(api, &sentence) {
+                    break 'read;
+                }
+            }
+            if stream_error.is_some() || chat.done() {
+                break;
+            }
+        }
+        if let Some(e) = stream_error {
+            anyhow::bail!(e);
+        }
+        if !cancelled() && self.speech_failed.is_none() {
+            let mut rest = splitter.push(&think.finish());
+            rest.extend(splitter.finish());
+            for sentence in rest {
+                append(&mut text, &sentence);
+                if !self.say(api, &sentence) {
+                    break;
+                }
+            }
+        }
+        Ok((text, chat.take_tool_calls()))
+    }
+
+    /// Speaks one sentence: streams its speech into the player behind a marker that shows the
+    /// sentence when it starts playing. Returns false when the turn should stop.
+    fn say(&mut self, api: &Api, sentence: &str) -> bool {
+        let Some(text) = clean_for_speech(sentence) else { return true };
+        if cancelled() {
+            return false;
+        }
+        let requested = Instant::now();
+        let mut body = match api.speech(&text) {
+            Ok(body) => body,
+            Err(e) => {
+                self.speech_failed = Some(format!("{e:#}"));
+                return false;
+            }
+        };
+        let head_ms = requested.elapsed().as_millis();
+        let mut first_bytes_ms = None;
+        let mut total_bytes = 0usize;
+        let mut reads = 0u32;
+        let mut buf = vec![0u8; 2048];
+        let mut pcm: Vec<i16> = Vec::with_capacity(SPEECH_CHUNK);
+        let mut odd: Option<u8> = None;
+        let mut announced = false;
+        loop {
+            if cancelled() {
+                return false;
+            }
+            let n = match body.read(&mut buf, &cancelled) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.speech_failed = Some(format!("{e:#}"));
+                    return false;
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            first_bytes_ms.get_or_insert(requested.elapsed().as_millis());
+            total_bytes += n;
+            reads += 1;
+            let mut bytes = &buf[..n];
+            if let Some(low) = odd.take() {
+                pcm.push(i16::from_le_bytes([low, bytes[0]]));
+                bytes = &bytes[1..];
+            }
+            let mut pairs = bytes.chunks_exact(2);
+            pcm.extend(pairs.by_ref().map(|p| i16::from_le_bytes([p[0], p[1]])));
+            odd = pairs.remainder().first().copied();
+            if pcm.len() >= SPEECH_CHUNK {
+                if !announced {
+                    announced = true;
+                    self.announce(&text);
+                }
+                self.player().play(std::mem::replace(&mut pcm, Vec::with_capacity(SPEECH_CHUNK)));
+            }
+        }
+        if !pcm.is_empty() {
+            if !announced {
+                self.announce(&text);
+            }
+            self.player().play(pcm);
+        }
+        log::info!(
+            "speech for {} chars: head {head_ms} ms, first bytes {first_bytes_ms:?} ms, {total_bytes} B in {reads} reads, {} ms",
+            text.len(),
+            requested.elapsed().as_millis()
+        );
+        self.spoken.push(text);
+        !cancelled()
+    }
+
+    /// Queues the marker that shows `text` (and the speaking state) when its audio starts.
+    fn announce(&mut self, text: &str) {
+        if !self.first_audio {
+            self.first_audio = true;
+            log::info!("first audio queued {} ms after the turn started", self.turn_started.elapsed().as_millis());
+        }
+        let text = text.to_owned();
+        self.player().mark(move || {
+            UiHandle.send(UiEvent::Assistant(AssistantState::Speaking));
+            UiHandle.send(UiEvent::Line { speaker: Speaker::Assistant, text });
+        });
+    }
+
+    /// A widget's tool action: run it now and tell the model what happened next time.
+    fn widget_tool(&mut self, action: ToolAction, value: Option<serde_json::Value>) {
+        let mut args = action.args.clone();
+        if let (Some(name), Some(value)) = (&action.value_arg, value) {
+            args.insert(name.clone(), value);
+        }
+        let arguments = serde_json::Value::Object(args).to_string();
+        let result = self.call_tool(&action.tool, &arguments);
+        log::info!("widget tool {}({arguments}) -> {}", action.tool, result.content);
+        let call = ToolCall { id: format!("widget_{}", self.history.len()), name: action.tool.clone(), arguments };
+        self.history.record(
+            vec![Message::assistant_calls("", vec![call.clone()]), Message::tool_result(call.id, result.content)],
+            Instant::now(),
+        );
+    }
+}
+
+/// Appends a sentence to the round's text.
+fn append(text: &mut String, sentence: &str) {
+    if !text.is_empty() {
+        text.push(' ');
+    }
+    text.push_str(sentence);
+}
+
+fn system_prompt(settings: &Settings) -> String {
+    let mut prompt =
+        settings.assistant.system_prompt.as_ref().map_or(DEFAULT_SYSTEM_PROMPT, |p| p.as_str()).to_owned();
+    if let Some(t) = crate::clock::local_time() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&time_line(t.year, t.month, t.day, t.weekday, t.hour, t.minute));
+    }
+    prompt
+}

@@ -34,6 +34,24 @@ enum Command {
 }
 
 static COMMANDS: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
+/// The last reported Wi-Fi status.
+static STATUS: Mutex<Option<WifiStatus>> = Mutex::new(None);
+
+/// Reports Wi-Fi status to the UI (and keeps it for [`describe`]).
+fn report(ui: &UiHandle, status: WifiStatus) {
+    *STATUS.lock().expect("status lock") = Some(status.clone());
+    ui.send(UiEvent::Wifi(status));
+}
+
+/// The Wi-Fi state in words, for the agent.
+pub fn describe() -> String {
+    match STATUS.lock().expect("status lock").clone() {
+        Some(WifiStatus::Connected { ssid, rssi, ip }) => format!("connected to {ssid} ({rssi} dBm, {ip})"),
+        Some(WifiStatus::Connecting { ssid }) => format!("connecting to {ssid}"),
+        Some(WifiStatus::Offline { .. }) => "offline, retrying".into(),
+        Some(WifiStatus::Off) | None => "off".into(),
+    }
+}
 
 fn command(c: Command) {
     match COMMANDS.get() {
@@ -89,9 +107,10 @@ impl Network {
         COMMANDS.set(Mutex::new(tx)).map_err(|_| anyhow!("network started twice"))?;
         setup::watch_disconnects(&self.sysloop)?;
         spawn(c"net", Core::Core0, 4, Stack::Psram(12 * 1024), move || {
+            crate::alloc::prefer_psram();
             if let Err(e) = run(self, ui, rx) {
                 log::error!("network stopped: {e:#}");
-                ui.send(UiEvent::Wifi(WifiStatus::Off));
+                report(&ui, WifiStatus::Off);
             }
         })?;
         Ok(())
@@ -123,7 +142,7 @@ fn run(net: Network, ui: UiHandle, commands: Receiver<Command>) -> Result<()> {
             Mode::Connected { ssid } => stay_connected(&mut wifi, &ui, &commands, ssid),
             Mode::Setup => setup::run(&mut wifi, &ui, &commands),
             Mode::Off => {
-                ui.send(UiEvent::Wifi(WifiStatus::Off));
+                report(&ui, WifiStatus::Off);
                 match commands.recv() {
                     Ok(Command::StartSetup) => Mode::Setup,
                     Ok(_) if !crate::settings::current().wifi.is_empty() => Mode::Searching { failures: 0 },
@@ -157,14 +176,14 @@ fn search(wifi: &mut BlockingWifi<EspWifi<'static>>, ui: &UiHandle, commands: &R
     };
     candidates.sort_by_key(|(_, rssi)| std::cmp::Reverse(*rssi));
     for (network, _) in candidates {
-        ui.send(UiEvent::Wifi(WifiStatus::Connecting { ssid: network.ssid.as_str().into() }));
+        report(ui, WifiStatus::Connecting { ssid: network.ssid.as_str().into() });
         match connect(wifi, &network) {
             Ok(()) => return Mode::Connected { ssid: network.ssid },
             Err(e) => log::warn!("Wi-Fi {:?}: {e:#}", network.ssid.as_str()),
         }
     }
     let wait = BACKOFF[failures.min(BACKOFF.len() - 1)];
-    ui.send(UiEvent::Wifi(WifiStatus::Offline { retry_in_s: wait.as_secs() as u32 }));
+    report(ui, WifiStatus::Offline { retry_in_s: wait.as_secs() as u32 });
     match commands.recv_timeout(wait) {
         Ok(Command::StartSetup) => Mode::Setup,
         Ok(_) | Err(RecvTimeoutError::Timeout) => Mode::Searching { failures: failures + 1 },
@@ -222,7 +241,7 @@ fn stay_connected(
 ) -> Mode {
     let ip = wifi.wifi().sta_netif().get_ip_info().map(|i| i.ip.to_string()).unwrap_or_default();
     let report = |rssi: i8| {
-        ui.send(UiEvent::Wifi(WifiStatus::Connected { ssid: ssid.as_str().into(), rssi, ip: ip.clone() }));
+        report(ui, WifiStatus::Connected { ssid: ssid.as_str().into(), rssi, ip: ip.clone() });
     };
     report(rssi().unwrap_or(-70));
     let mut reported = Instant::now();

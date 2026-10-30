@@ -1,12 +1,20 @@
-//! Waveshare ESP32-S3-Touch-LCD-7C firmware: a local voice assistant (M1: platform and UI shell).
+//! Waveshare ESP32-S3-Touch-LCD-7C firmware: a local voice assistant.
 
+mod agent;
+mod alloc;
 mod audio;
 mod board;
 mod clock;
+#[cfg(feature = "dev-console")]
+mod console;
 mod net;
 mod settings;
 mod task;
+mod timers;
 mod ui;
+
+#[global_allocator]
+static ALLOCATOR: alloc::RoutingAlloc = alloc::RoutingAlloc;
 
 use anyhow::Result;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
@@ -90,7 +98,7 @@ fn main() -> Result<()> {
     internal_ram("panel");
     let audio = match Codec::new(&bus, settings.audio.volume.get()).and_then(|codec| {
         internal_ram("codec");
-        audio::start(codec, UiHandle)
+        audio::start(codec)
     }) {
         Ok(audio) => Some(audio),
         Err(e) => {
@@ -98,6 +106,12 @@ fn main() -> Result<()> {
             None
         }
     };
+    if let Some(audio) = &audio {
+        timers::start(audio.player().clone())?;
+        agent::start(audio.clone())?;
+    }
+    #[cfg(feature = "dev-console")]
+    console::start()?;
     internal_ram("audio threads");
     network.start(UiHandle)?;
 
@@ -105,6 +119,9 @@ fn main() -> Result<()> {
     // bounce-buffer interrupt, which copies framebuffer lines out of PSRAM ~39 times a second.
     // The I2C bus stays alive in this frame while the UI thread runs.
     task::spawn(c"ui", Core::Core1, 5, task::Stack::Internal(24 * 1024), move || {
+        // Slint's item trees and models are many small blocks: in internal RAM, one card of
+        // widgets cost ~14 KB. Rendering's hot buffers are statics, so PSRAM is fine here.
+        alloc::prefer_psram();
         if let Err(e) = ui::run(lcd, touch, expander, battery, audio, settings) {
             log::error!("UI stopped: {e:#}");
         }

@@ -1,4 +1,5 @@
-//! Settings storage: one JSON blob (`voice_core::settings`) in NVS, namespace `w7c`.
+//! Settings storage: one JSON blob (`voice_core::settings`) in NVS, namespace `w7c`, plus the
+//! pinned home scene.
 //!
 //! The current settings live here, shared by every thread. Changes are applied with [`update`]
 //! and written by the main thread ([`Store::run`]), debounced, because a flash write needs the
@@ -13,19 +14,41 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
-use voice_core::settings::{BaseUrl, Identifier, Secret, Settings, WifiNetwork};
+use voice_core::scene::Scene;
+use voice_core::settings::{BaseUrl, ChatOptions, Identifier, Secret, Settings, WifiNetwork};
 
 const NAMESPACE: &str = "w7c";
 const KEY: &str = "settings";
+/// The pinned home scene (JSON), when the agent has pinned one.
+const HOME_KEY: &str = "home";
 /// Writes wait this long for further changes.
 const DEBOUNCE: Duration = Duration::from_secs(2);
 
 static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
+static HOME: Mutex<Option<String>> = Mutex::new(None);
 static SAVES: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 
 /// The current settings.
 pub fn current() -> Settings {
     CURRENT.lock().expect("settings lock").clone().unwrap_or_default()
+}
+
+/// The pinned home scene, if one is stored.
+pub fn home() -> Option<Scene> {
+    let json = HOME.lock().expect("home lock").clone()?;
+    Scene::parse(&json).map_err(|e| log::warn!("stored home scene: {e}")).ok()
+}
+
+/// Stores `scene` as the home scene.
+pub fn save_home(scene: &Scene) {
+    *HOME.lock().expect("home lock") = Some(scene.to_json());
+    schedule_save();
+}
+
+fn schedule_save() {
+    if let Some(saves) = SAVES.get() {
+        saves.lock().expect("save channel").send(()).ok();
+    }
 }
 
 /// Changes the settings and schedules a save; returns the new settings.
@@ -36,9 +59,7 @@ pub fn update(edit: impl FnOnce(&mut Settings)) -> Settings {
         edit(settings);
         settings.clone()
     };
-    if let Some(saves) = SAVES.get() {
-        saves.lock().expect("save channel").send(()).ok();
-    }
+    schedule_save();
     updated
 }
 
@@ -46,6 +67,8 @@ pub fn update(edit: impl FnOnce(&mut Settings)) -> Settings {
 pub struct Store {
     nvs: EspNvs<NvsDefault>,
     saves: Receiver<()>,
+    /// What was last written, to skip unchanged blobs.
+    written: (String, Option<String>),
 }
 
 impl Store {
@@ -55,8 +78,8 @@ impl Store {
         let nvs = EspNvs::new(partition, NAMESPACE, true).context("opening NVS")?;
         let (tx, saves) = mpsc::channel();
         SAVES.set(Mutex::new(tx)).ok();
-        let store = Self { nvs, saves };
-        let (settings, seeded) = match store.read() {
+        let mut store = Self { nvs, saves, written: (String::new(), None) };
+        let (mut settings, seeded) = match store.read() {
             Ok(Some(settings)) => (settings, false),
             Ok(None) => {
                 log::info!("no stored settings; starting from defaults and the build environment");
@@ -67,11 +90,16 @@ impl Store {
                 (Settings::default(), true)
             }
         };
+        let filled = fill_from_build_env(&mut settings);
         // Debug output redacts secrets.
         log::info!("settings: {settings:?}");
+        store.written.0 = if seeded || filled { String::new() } else { settings.to_json() };
         *CURRENT.lock().expect("settings lock") = Some(settings);
-        if seeded {
-            update(|_| {});
+        let home = store.read_home();
+        store.written.1 = home.clone();
+        *HOME.lock().expect("home lock") = home;
+        if seeded || filled {
+            schedule_save();
         }
         Ok(store)
     }
@@ -87,9 +115,16 @@ impl Store {
         Ok(Some(settings))
     }
 
+    fn read_home(&self) -> Option<String> {
+        let len = self.nvs.blob_len(HOME_KEY).ok()??;
+        let mut buffer = vec![0u8; len];
+        let bytes = self.nvs.get_blob(HOME_KEY, &mut buffer).ok()??;
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+
     /// Writes settings as they change; never returns. Run on a thread with an internal-RAM
     /// stack (the main task).
-    pub fn run(self) -> ! {
+    pub fn run(mut self) -> ! {
         loop {
             if self.saves.recv().is_err() {
                 // No senders can exist while SAVES holds one; idle rather than spin.
@@ -104,15 +139,94 @@ impl Store {
                 }
             }
             let json = current().to_json();
-            match self.nvs.set_blob(KEY, json.as_bytes()) {
-                Ok(()) => log::info!("settings saved ({} bytes)", json.len()),
-                Err(e) => log::error!("saving settings: {e:#}"),
+            if json != self.written.0 {
+                match self.nvs.set_blob(KEY, json.as_bytes()) {
+                    Ok(()) => {
+                        log::info!("settings saved ({} bytes)", json.len());
+                        self.written.0 = json;
+                    }
+                    Err(e) => log::error!("saving settings: {e:#}"),
+                }
+            }
+            let home = HOME.lock().expect("home lock").clone();
+            if home != self.written.1
+                && let Some(json) = &home
+            {
+                match self.nvs.set_blob(HOME_KEY, json.as_bytes()) {
+                    Ok(()) => {
+                        log::info!("home scene saved ({} bytes)", json.len());
+                        self.written.1 = home;
+                    }
+                    Err(e) => log::error!("saving the home scene: {e:#}"),
+                }
             }
         }
     }
 }
 
-/// Defaults plus what `firmware/local.env` provided at build time.
+/// Fills assistant settings that are still unset from `firmware/local.env` (at every boot, so
+/// adding a value there and reflashing takes effect). Returns whether anything changed.
+fn fill_from_build_env(settings: &mut Settings) -> bool {
+    let a = &mut settings.assistant;
+    let before = (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some());
+    if a.base_url.is_none() {
+        a.base_url = option_env!("LLM_BASE_URL").and_then(|v| BaseUrl::try_from(v).ok());
+    }
+    if a.chat_model.is_none() {
+        a.chat_model = option_env!("LLM_MODEL").and_then(|v| Identifier::try_from(v).ok());
+    }
+    if a.api_key.is_none() {
+        a.api_key = option_env!("LLM_API_KEY").and_then(|v| Secret::try_from(v).ok());
+    }
+    let mut changed = before != (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some());
+    if a.chat == ChatOptions::default()
+        && let Some(options) = chat_options_from_build_env()
+        && options != a.chat
+    {
+        a.chat = options;
+        changed = true;
+    }
+    changed
+}
+
+/// Chat request options from `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_THINKING`
+/// (on/off), `LLM_REASONING_EFFORT` (low/medium/high), `LLM_STOP` (`|`-separated),
+/// `LLM_CHAT_TEMPLATE_KWARGS` and `LLM_EXTRA_PARAMS` (JSON objects) and `LLM_TIMEOUT_S`.
+fn chat_options_from_build_env() -> Option<ChatOptions> {
+    use serde_json::Value;
+    let mut object = serde_json::Map::new();
+    let number = |v: &str| v.trim().parse::<f64>().ok().map(Value::from);
+    let integer = |v: &str| v.trim().parse::<u64>().ok().map(Value::from);
+    let word = |v: &str| Some(Value::from(v.trim().to_lowercase()));
+    let json = |v: &str| serde_json::from_str::<Value>(v).ok();
+    let stops = |v: &str| Some(Value::from(v.split('|').map(str::to_owned).collect::<Vec<_>>()));
+    let fields: [(&str, Option<&str>, &dyn Fn(&str) -> Option<Value>); 9] = [
+        ("temperature", option_env!("LLM_TEMPERATURE"), &number),
+        ("top_p", option_env!("LLM_TOP_P"), &number),
+        ("max_tokens", option_env!("LLM_MAX_TOKENS"), &integer),
+        ("thinking", option_env!("LLM_THINKING"), &word),
+        ("reasoning_effort", option_env!("LLM_REASONING_EFFORT"), &word),
+        ("stop", option_env!("LLM_STOP"), &stops),
+        ("chat_template_kwargs", option_env!("LLM_CHAT_TEMPLATE_KWARGS"), &json),
+        ("extra_params", option_env!("LLM_EXTRA_PARAMS"), &json),
+        ("timeout_s", option_env!("LLM_TIMEOUT_S"), &integer),
+    ];
+    for (key, raw, parse) in fields {
+        let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { continue };
+        match parse(raw) {
+            Some(value) => {
+                object.insert(key.into(), value);
+            }
+            None => log::warn!("local.env: can't read the {key} chat option; ignored"),
+        }
+    }
+    if object.is_empty() {
+        return None;
+    }
+    serde_json::from_value(Value::Object(object)).map_err(|e| log::warn!("local.env chat options: {e}; ignored")).ok()
+}
+
+/// Defaults plus the Wi-Fi network `firmware/local.env` provided at build time (first boot).
 fn from_build_env() -> Settings {
     let mut settings = Settings::default();
     if let Some(ssid) = option_env!("W7C_WIFI_SSID") {
@@ -122,9 +236,5 @@ fn from_build_env() -> Settings {
             _ => log::warn!("build-time Wi-Fi credentials are invalid; ignored"),
         }
     }
-    let assistant = &mut settings.assistant;
-    assistant.base_url = option_env!("LLM_BASE_URL").and_then(|v| BaseUrl::try_from(v).ok());
-    assistant.chat_model = option_env!("LLM_MODEL").and_then(|v| Identifier::try_from(v).ok());
-    assistant.api_key = option_env!("LLM_API_KEY").and_then(|v| Secret::try_from(v).ok());
     settings
 }

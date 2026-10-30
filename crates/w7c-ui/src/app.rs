@@ -14,7 +14,7 @@ use crate::events::{SetupStatus, UiEvent, WifiStatus};
 use crate::scene_view::{self, Shown};
 use crate::{
     AppWindow, AssistantState, CanvasActions, Clock, ItemData, NetworkRow, Screen, SettingsModel, Setup, Speaker, Status,
-    Theme, TranscriptEntry,
+    Theme, TimerChip, TranscriptEntry,
 };
 
 /// Wall-clock time in the configured zone.
@@ -68,6 +68,8 @@ pub trait Backend {
     fn interrupt(&self);
     /// Turns the backlight on or off (screen sleep).
     fn screen_power(&self, on: bool);
+    /// Settings changed elsewhere (the agent, Wi-Fi setup): apply what affects the hardware.
+    fn settings_applied(&self, settings: &Settings);
     fn widget_input(&self, widget: &Widget, input: WidgetInput);
 }
 
@@ -181,12 +183,26 @@ impl App {
             UiEvent::MicLevel(level) => status.set_mic_level(level.clamp(0.0, 1.0)),
             UiEvent::Line { speaker, text } => self.set_line(speaker, &text),
             UiEvent::Said { speaker, text } => {
-                let text: SharedString = sanitize(&text, false).as_ref().into();
                 self.set_line(speaker, &text);
-                if self.transcript.row_count() == TRANSCRIPT_MAX {
-                    self.transcript.remove(0);
+                self.add_to_transcript(speaker, &text);
+            }
+            UiEvent::Transcript { speaker, text } => self.add_to_transcript(speaker, &text),
+            UiEvent::Timers(timers) => {
+                let now = self.now_s();
+                let chips: Vec<TimerChip> = timers
+                    .iter()
+                    .map(|(label, left)| TimerChip {
+                        label: sanitize(label, false).as_ref().into(),
+                        end_s: now.saturating_add(*left as i32),
+                    })
+                    .collect();
+                status.set_timers(ModelRc::new(VecModel::from(chips)));
+            }
+            UiEvent::ScreenOff => {
+                if !self.asleep.replace(true) {
+                    self.window.set_transcript_open(false);
+                    self.backend.screen_power(false);
                 }
-                self.transcript.push(TranscriptEntry { speaker, text });
             }
             UiEvent::Wifi(wifi) => {
                 status.set_wifi_bars(wifi.bars().map_or(-1, i32::from));
@@ -203,8 +219,11 @@ impl App {
                 self.tick();
             }
             UiEvent::Settings(settings) => {
+                self.backend.settings_applied(&settings);
                 *self.settings.borrow_mut() = *settings;
+                self.shown_minute.set(None);
                 self.apply_settings();
+                self.tick();
             }
             UiEvent::Setup(setup) => self.apply_setup(setup),
             UiEvent::Scene(scene) => {
@@ -233,6 +252,13 @@ impl App {
 
     fn now_s(&self) -> i32 {
         self.started.elapsed().as_secs() as i32
+    }
+
+    fn add_to_transcript(&self, speaker: Speaker, text: &str) {
+        if self.transcript.row_count() == TRANSCRIPT_MAX {
+            self.transcript.remove(0);
+        }
+        self.transcript.push(TranscriptEntry { speaker, text: sanitize(text, false).as_ref().into() });
     }
 
     fn set_line(&self, speaker: Speaker, text: &str) {
@@ -472,6 +498,7 @@ impl App {
                 detail: if a.api_key.is_some() { "Set" } else { "Not set" }.into(),
                 checked: false,
             },
+            ItemData { text: "Generation".into(), detail: generation(&a.chat).into(), checked: false },
             ItemData { text: "MCP servers".into(), detail: settings.mcp.iter().count().to_string().into(), checked: false },
         ];
         model.set_assistant(ModelRc::new(VecModel::from(rows)));
@@ -540,6 +567,44 @@ impl App {
             }
         }
     }
+}
+
+/// The chat options in one line, e.g. "temperature 0.7, max 300 tokens, thinking off, timeout 60 s".
+fn generation(options: &voice_core::settings::ChatOptions) -> String {
+    use voice_core::settings::{ReasoningEffort, Thinking};
+    let mut parts = Vec::new();
+    if let Some(t) = options.temperature {
+        parts.push(format!("temperature {}", t.get()));
+    }
+    if let Some(p) = options.top_p {
+        parts.push(format!("top-p {}", p.get()));
+    }
+    if let Some(n) = options.max_tokens {
+        parts.push(format!("max {n} tokens"));
+    }
+    match options.thinking {
+        Thinking::On => parts.push("thinking on".into()),
+        Thinking::Off => parts.push("thinking off".into()),
+        Thinking::Default => {}
+    }
+    if let Some(effort) = options.reasoning_effort {
+        parts.push(
+            match effort {
+                ReasoningEffort::Low => "low effort",
+                ReasoningEffort::Medium => "medium effort",
+                ReasoningEffort::High => "high effort",
+            }
+            .into(),
+        );
+    }
+    if !options.stop.get().is_empty() {
+        parts.push(format!("{} stop sequences", options.stop.get().len()));
+    }
+    if options.chat_template_kwargs.is_some() || options.extra_params.is_some() {
+        parts.push("extra parameters".into());
+    }
+    parts.push(format!("timeout {} s", options.timeout_s.get()));
+    parts.join(", ")
 }
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];

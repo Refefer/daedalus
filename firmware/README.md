@@ -4,15 +4,18 @@ Firmware for the Waveshare ESP32-S3-Touch-LCD-7C: a local voice assistant agains
 OpenAI-compatible endpoint. Rust on ESP-IDF 5.5 (std), with Espressif's C components (RGB panel,
 audio codecs, speech front end) through FFI and the UI in Slint's software renderer.
 
-Status: milestone 1 (platform and UI shell). The voice agent arrives in M2, MCP in M3, the LAN
-settings page in M4. The xiaozhi firmware in `../xiaozhi-esp32` stays as a fallback.
+Status: milestone 2 (voice agent). MCP arrives in M3, the LAN settings page in M4. The xiaozhi
+firmware in `../xiaozhi-esp32` stays as a fallback.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `src/board/` | I2C bus, CH32V003 IO expander (backlight PWM, resets, SD chip select), RGB panel with triple buffering, GT911 touch, ES7210/ES8389 codecs, microSD, bq27220 battery gauge |
-| `src/audio/` | Capture (×3 mic gain, 24→16 kHz) → esp-sr AFE (WakeNet "Computer", VAD, AEC) → listening window; playback |
+| `src/audio/` | Capture (×3 mic gain, 24→16 kHz) → esp-sr AFE (WakeNet "Computer", VAD, AEC) → endpointing (`speech.rs`); the `Player` (bounded queue, sentence markers, flush) |
+| `src/agent/` | The conversation agent: session, turns (transcribe → streamed chat with tools → sentence-by-sentence speech), native tools (`tools.rs`), the OpenAI-compatible API (`api.rs`) over a small HTTP/1.1 client (`http.rs`) |
+| `src/timers.rs` | Countdown timers set by the agent |
+| `src/alloc.rs` | Global allocator: tasks that opt in (UI, agent, network) allocate from PSRAM |
 | `src/net/` | Wi-Fi over saved networks, SNTP, the Wi-Fi setup hotspot (`setup.rs`) |
 | `src/settings.rs` | Settings in NVS (see `voice_core::settings`) |
 | `src/ui/` | The Slint platform (rendering into the panel, touch, event-loop proxy) and the device `Backend` for the shared UI in `../crates/w7c-ui` |
@@ -32,6 +35,8 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 | `capture` | 0 | 8 | internal 6 KB | I2S read, gain, resample, AFE feed (AEC runs here) |
 | `speech` | 0 | 7 | internal 6 KB | AFE fetch: wake word, VAD, listening window, mic level |
 | `playback` | 1 | 6 | PSRAM | speaker output |
+| `agent` | 0 | 4 | PSRAM 16 KB | conversation turns, HTTP, tools |
+| `timers` | 0 | 3 | PSRAM 4 KB | timer deadlines and alarms |
 | `net` | 0 | 4 | PSRAM 12 KB | Wi-Fi state machine, setup hotspot |
 | `dns` | 0 | 3 | PSRAM 4 KB | captive-portal DNS (only during Wi-Fi setup) |
 
@@ -52,10 +57,27 @@ boards may be attached. The speech models go to the `model` partition at `0x9100
 
 ### Local settings
 
-`firmware/local.env` (gitignored, `KEY=VALUE` lines) seeds the settings on first boot only:
-`W7C_WIFI_SSID`, `W7C_WIFI_PASSWORD`, `LLM_BASE_URL` (OpenAI-compatible, including `/v1`),
-`LLM_MODEL`, `LLM_API_KEY`. After that the settings live in NVS and change from the device (and,
-from M4, the LAN page). Without Wi-Fi settings the device opens the setup hotspot.
+`firmware/local.env` (gitignored, `KEY=VALUE` lines) seeds the settings. The Wi-Fi network
+(`W7C_WIFI_SSID`, `W7C_WIFI_PASSWORD`) only on first boot; the assistant values fill whatever is
+still unset at every boot, so adding one and reflashing takes effect:
+
+| Variable | Setting |
+|---|---|
+| `LLM_BASE_URL` | OpenAI-compatible endpoint, including `/v1` (speech and chat) |
+| `LLM_MODEL`, `LLM_API_KEY` | chat model, bearer key |
+| `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS` | sampling |
+| `LLM_THINKING` (`on`/`off`), `LLM_REASONING_EFFORT` (`low`/`medium`/`high`) | `chat_template_kwargs.enable_thinking`, `reasoning_effort` (sent unless thinking is off) |
+| `LLM_STOP` | stop sequences, `|`-separated |
+| `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` | JSON objects: template arguments, and fields merged into the request last (e.g. `{"top_k":20}`) |
+| `LLM_TIMEOUT_S` | how long to wait for the server, 5–300 s (default 60) |
+
+Unset options are left out of requests, so the server's defaults apply. Settings → Assistant shows
+them. Without Wi-Fi settings the device opens the setup hotspot.
+
+### Testing without speaking
+
+`scripts/build.sh --features dev-console` makes each line typed on the USB serial console a
+question to the agent (`/wake` and `/stop` act like the wake word and the stop button).
 
 ## Using it
 
@@ -63,7 +85,12 @@ from M4, the LAN page). Without Wi-Fi settings the device opens the setup hotspo
 - **Canvas:** the home scene (a clock until the agent pins something else) or whatever the agent
   shows.
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the
-  microphone to listen; tap while listening to stop. Swipe up for the whole transcript.
+  microphone, then talk; the assistant answers out loud, sentence by sentence, and listens for a
+  follow-up (30 s). Say "Computer" again or tap the stop button to interrupt; "goodbye" ends the
+  conversation. Swipe up for the whole transcript.
+- **Agent tools:** volume, brightness, theme, screen off, device status, timers, and the screen
+  itself (`ui_show`/`ui_update`/`ui_clear`: cards of lists, numbers, charts, countdowns, QR codes,
+  buttons). A scene pinned with `keep: home` becomes the idle screen and survives reboots.
 - **Settings:** brightness, theme, screen sleep, volume, time zone and 12/24-hour clock, Wi-Fi
   networks (forget, or add one through the setup hotspot), assistant endpoint (read-only), about.
 - **Wi-Fi setup:** the screen shows a hotspot name and password with a QR code to join, and a
@@ -93,10 +120,17 @@ Carried over from the xiaozhi board code and confirmed here:
 - Under heavy scrolling with every AFE stage on (only while listening), core 0 can be saturated
   for seconds (the task watchdog reports it; audio keeps running). M2 throttles the UI while
   listening.
-- The transcript's Slint models live in internal RAM (small allocations): 100 entries cost about
-  28 KB, so it is capped at 50.
+- Internal RAM: the UI, agent and network tasks allocate from PSRAM (`alloc.rs`). Before that,
+  one card of widgets cost ~14 KB of internal RAM and 100 transcript entries ~28 KB; now about
+  80 KB stays free during conversations, with no change in render speed.
 - Code and read-only data execute from PSRAM, so the embedded fonts (six sizes, Latin-1) cost
   about 2 MB of PSRAM as well as flash.
 - Toolchain traps: Slint 1.18.1's no-std `Path` doesn't compile (line charts are drawn in Rust);
   the Xtensa backend fails on some atomic read-modify-write operations (`swap`, `fetch_max`),
   so the code uses compare-exchange.
+- HTTP: `esp_http_client` fills the caller's buffer before returning and waits out its whole
+  timeout after the last chunk of a kept-alive chunked response (a 15 s stall per sentence of
+  speech), so the agent has its own HTTP/1.1 client. Plain-socket waits are sliced so a
+  cancelled turn lets go at once; HTTPS (esp-tls) waits its whole timeout.
+- Latency is dominated by the chat server: on an idle GPU the first sentence comes about 1 s
+  after the question, and each tool call costs another round.

@@ -59,6 +59,12 @@ pub enum UiEvent {
     Line { speaker: Speaker, text: String },
     /// Something said: shown on the line and added to the transcript.
     Said { speaker: Speaker, text: String },
+    /// Added to the transcript only (e.g. a whole reply whose sentences were shown one by one).
+    Transcript { speaker: Speaker, text: String },
+    /// Running timers: label and seconds left.
+    Timers(Vec<(String, u32)>),
+    /// Turn the screen off now (the agent's `screen_off` tool).
+    ScreenOff,
     Wifi(WifiStatus),
     Battery(Option<BatteryLevel>),
     TimeSynced,

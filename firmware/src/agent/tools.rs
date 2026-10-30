@@ -1,0 +1,302 @@
+//! The device's own tools, offered to the model as OpenAI functions.
+
+use serde_json::{Map, Value, json};
+use voice_core::chat::function_tool;
+use voice_core::scene::{self, Keep, Scene};
+use voice_core::settings::{Percent, Theme};
+use w7c_ui::{Speaker, UiEvent};
+
+use super::Agent;
+
+/// Longest tool result passed back to the model.
+const MAX_RESULT: usize = 4096;
+
+pub struct ToolResult {
+    pub content: String,
+    pub end_conversation: bool,
+}
+
+impl ToolResult {
+    fn ok(content: impl Into<String>) -> Self {
+        let mut content = content.into();
+        if content.len() > MAX_RESULT {
+            let mut cut = MAX_RESULT;
+            while !content.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            content.truncate(cut);
+            content.push_str(" … (truncated)");
+        }
+        Self { content, end_conversation: false }
+    }
+
+    fn error(message: impl std::fmt::Display) -> Self {
+        Self::ok(format!("error: {message}"))
+    }
+}
+
+fn no_parameters() -> Value {
+    json!({ "type": "object", "properties": {} })
+}
+
+fn level(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "properties": { "level": { "type": "integer", "minimum": 0, "maximum": 100, "description": description } },
+        "required": ["level"],
+    })
+}
+
+/// The tool definitions sent with every chat request.
+pub fn definitions() -> Vec<Value> {
+    vec![
+        function_tool(
+            "get_device_status",
+            "The device's time, Wi-Fi, battery, volume, brightness, theme and running timers.",
+            no_parameters(),
+        ),
+        function_tool("set_volume", "Set the speaker volume.", level("Percent, 0-100.")),
+        function_tool("set_brightness", "Set the screen brightness.", level("Percent, 5-100.")),
+        function_tool(
+            "set_theme",
+            "Switch the screen between dark and light.",
+            json!({
+                "type": "object",
+                "properties": { "theme": { "type": "string", "enum": ["dark", "light"] } },
+                "required": ["theme"],
+            }),
+        ),
+        function_tool("screen_off", "Turn the screen off until it is touched.", no_parameters()),
+        function_tool(
+            "ui_show",
+            "Show cards on the screen: lists, numbers, timers, charts, QR codes, buttons. Replaces what the \
+             assistant showed before. Keep the spoken reply short when the screen holds the details.",
+            scene::schema(),
+        ),
+        function_tool(
+            "ui_update",
+            "Change fields of a widget shown with an id, e.g. {\"id\": \"shopping\", \"fields\": {\"items\": [...]}}.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "fields": { "type": "object", "description": "New values for the widget's fields." },
+                },
+                "required": ["id", "fields"],
+            }),
+        ),
+        function_tool("ui_clear", "Remove what the assistant showed, back to the home screen.", no_parameters()),
+        function_tool(
+            "timer_set",
+            "Start a countdown timer (an alarm sounds when it ends). Setting an existing label restarts it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "seconds": { "type": "integer", "minimum": 1, "maximum": crate::timers::MAX_SECONDS },
+                    "label": { "type": "string", "description": "Short name, e.g. \"tea\"." },
+                },
+                "required": ["seconds", "label"],
+            }),
+        ),
+        function_tool("timer_list", "Running timers and the time left on each.", no_parameters()),
+        function_tool(
+            "timer_cancel",
+            "Cancel a running timer.",
+            json!({
+                "type": "object",
+                "properties": { "label": { "type": "string" } },
+                "required": ["label"],
+            }),
+        ),
+        function_tool(
+            "end_conversation",
+            "End the conversation after your reply has been spoken, returning to wake-word standby. Use it when \
+             the user says goodbye or wants to stop.",
+            no_parameters(),
+        ),
+    ]
+}
+
+fn seconds_text(s: u32) -> String {
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, _) => format!("{h} h {m} min"),
+    }
+}
+
+impl Agent {
+    pub(super) fn call_tool(&mut self, name: &str, arguments: &str) -> ToolResult {
+        let args: Map<String, Value> = match serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments })
+        {
+            Ok(Value::Object(map)) => map,
+            _ => return ToolResult::error("the arguments must be a JSON object"),
+        };
+        let result = self.run_tool(name, &args);
+        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "ui_update") {
+            self.ui.send(UiEvent::Transcript { speaker: Speaker::Notice, text: activity(name, &args) });
+        }
+        result
+    }
+
+    fn run_tool(&mut self, name: &str, args: &Map<String, Value>) -> ToolResult {
+        let int = |key: &str| args.get(key).and_then(Value::as_i64);
+        let text = |key: &str| args.get(key).and_then(Value::as_str);
+        match name {
+            "get_device_status" => ToolResult::ok(self.status()),
+            "set_volume" => {
+                let Some(level) = int("level") else { return ToolResult::error("level is required") };
+                let volume = Percent::saturating(level as i32);
+                let settings = crate::settings::update(|s| s.audio.volume = volume);
+                self.audio.set_volume(volume);
+                self.ui.send(UiEvent::Settings(Box::new(settings)));
+                ToolResult::ok(format!("volume is {}%", volume.get()))
+            }
+            "set_brightness" => {
+                let Some(level) = int("level") else { return ToolResult::error("level is required") };
+                let brightness = Percent::saturating(level.max(5) as i32);
+                let settings = crate::settings::update(|s| s.display.brightness = brightness);
+                self.ui.send(UiEvent::Settings(Box::new(settings)));
+                ToolResult::ok(format!("brightness is {}%", brightness.get()))
+            }
+            "set_theme" => {
+                let theme = match text("theme") {
+                    Some("dark") => Theme::Dark,
+                    Some("light") => Theme::Light,
+                    _ => return ToolResult::error("theme must be \"dark\" or \"light\""),
+                };
+                let settings = crate::settings::update(|s| s.display.theme = theme);
+                self.ui.send(UiEvent::Settings(Box::new(settings)));
+                ToolResult::ok("done")
+            }
+            "screen_off" => {
+                self.ui.send(UiEvent::ScreenOff);
+                ToolResult::ok("the screen is off")
+            }
+            "ui_show" => {
+                let json = Value::Object(args.clone()).to_string();
+                match Scene::parse(&json) {
+                    Ok(scene) => {
+                        if scene.keep() == Keep::Home {
+                            crate::settings::save_home(&scene);
+                            self.home = scene.clone();
+                            self.scene = None;
+                        } else {
+                            self.scene = Some(scene.clone());
+                        }
+                        self.ui.send(UiEvent::Scene(Box::new(scene)));
+                        ToolResult::ok("shown")
+                    }
+                    Err(e) => ToolResult::error(format!("{e}. {}", scene::EXAMPLES)),
+                }
+            }
+            "ui_update" => {
+                let Some(id) = text("id") else { return ToolResult::error("id is required") };
+                let Some(Value::Object(fields)) = args.get("fields") else { return ToolResult::error("fields must be an object") };
+                let in_overlay = self.scene.as_mut().map(|s| s.update(id, fields));
+                match in_overlay {
+                    Some(Ok(())) => {
+                        let scene = self.scene.clone().expect("checked");
+                        self.ui.send(UiEvent::Scene(Box::new(scene)));
+                        ToolResult::ok("updated")
+                    }
+                    _ => match self.home.update(id, fields) {
+                        Ok(()) => {
+                            crate::settings::save_home(&self.home);
+                            if self.scene.is_none() {
+                                self.ui.send(UiEvent::Scene(Box::new(self.home.clone())));
+                            }
+                            ToolResult::ok("updated")
+                        }
+                        Err(e) => ToolResult::error(match in_overlay {
+                            Some(Err(overlay_error)) if !overlay_error.starts_with("id:") => overlay_error,
+                            _ => e,
+                        }),
+                    },
+                }
+            }
+            "ui_clear" => {
+                self.scene = None;
+                self.ui.send(UiEvent::ClearScene);
+                ToolResult::ok("cleared")
+            }
+            "timer_set" => {
+                let (Some(seconds), Some(label)) = (int("seconds"), text("label")) else {
+                    return ToolResult::error("seconds and label are required");
+                };
+                match crate::timers::set(label, seconds.clamp(0, i64::from(u32::MAX)) as u32) {
+                    Ok(()) => ToolResult::ok(format!("timer \"{label}\" set for {}", seconds_text(seconds as u32))),
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "timer_list" => {
+                let timers = crate::timers::list();
+                if timers.is_empty() {
+                    ToolResult::ok("no timers are running")
+                } else {
+                    ToolResult::ok(
+                        timers.iter().map(|(label, left)| format!("{label}: {} left", seconds_text(*left))).collect::<Vec<_>>().join("; "),
+                    )
+                }
+            }
+            "timer_cancel" => {
+                let Some(label) = text("label") else { return ToolResult::error("label is required") };
+                if crate::timers::cancel(label) {
+                    ToolResult::ok(format!("timer \"{label}\" cancelled"))
+                } else {
+                    ToolResult::error(format!("no timer named \"{label}\""))
+                }
+            }
+            "end_conversation" => {
+                ToolResult { content: "The conversation will end after your reply.".into(), end_conversation: true }
+            }
+            other => ToolResult::error(format!("unknown tool {other}")),
+        }
+    }
+
+    fn status(&self) -> String {
+        let settings = crate::settings::current();
+        let mut parts = Vec::new();
+        if let Some(t) = crate::clock::local_time() {
+            parts.push(format!("time {:02}:{:02}", t.hour, t.minute));
+        }
+        parts.push(format!("Wi-Fi: {}", crate::net::describe()));
+        parts.push(match crate::board::battery::last() {
+            Some(b) => format!("battery {}%{}", b.percent, if b.charging { " (charging)" } else { "" }),
+            None => "no battery".into(),
+        });
+        parts.push(format!("volume {}%", settings.audio.volume.get()));
+        parts.push(format!("brightness {}%", settings.display.brightness.get()));
+        parts.push(format!("theme {}", if settings.display.theme == Theme::Dark { "dark" } else { "light" }));
+        let timers = crate::timers::list();
+        if timers.is_empty() {
+            parts.push("no timers".into());
+        } else {
+            for (label, left) in timers {
+                parts.push(format!("timer {label}: {} left", seconds_text(left)));
+            }
+        }
+        parts.join("; ")
+    }
+}
+
+/// A short line for the transcript about what a tool did.
+fn activity(name: &str, args: &Map<String, Value>) -> String {
+    let get = |key: &str| args.get(key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).unwrap_or_default();
+    match name {
+        "set_volume" => format!("Volume set to {}%", get("level")),
+        "set_brightness" => format!("Brightness set to {}%", get("level")),
+        "set_theme" => format!("Theme set to {}", get("theme")),
+        "screen_off" => "Screen turned off".into(),
+        "ui_show" => match args.get("title").and_then(Value::as_str) {
+            Some(title) => format!("Showed: {title}"),
+            None => "Showed a card".into(),
+        },
+        "ui_clear" => "Cleared the screen".into(),
+        "timer_set" => format!("Timer \"{}\" set", get("label")),
+        "timer_cancel" => format!("Timer \"{}\" cancelled", get("label")),
+        "end_conversation" => "Conversation ended".into(),
+        other => format!("Used {other}"),
+    }
+}
+

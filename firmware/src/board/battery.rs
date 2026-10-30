@@ -4,6 +4,8 @@
 //! full battery on USB draws 0 mA. So an implausible reading keeps the last good level, and only
 //! a positive current counts as charging.
 
+use std::sync::Mutex;
+
 use anyhow::Result;
 use w7c_ui::BatteryLevel;
 
@@ -16,6 +18,13 @@ const REG_CURRENT: u8 = 0x0C;
 const REG_STATE_OF_CHARGE: u8 = 0x2C;
 /// `BatteryStatus` bit: a battery is present.
 const BATTPRES: u16 = 1 << 3;
+
+/// The last reading, for the agent.
+static LAST: Mutex<Option<BatteryLevel>> = Mutex::new(None);
+
+pub fn last() -> Option<BatteryLevel> {
+    *LAST.lock().expect("battery lock")
+}
 
 pub struct Battery {
     dev: I2cDevice,
@@ -59,6 +68,7 @@ impl Battery {
             && status & BATTPRES == 0
         {
             self.last_level = None;
+            *LAST.lock().expect("battery lock") = None;
             return None;
         }
         let voltage = self.register(REG_VOLTAGE).unwrap_or(0);
@@ -68,6 +78,8 @@ impl Battery {
         if plausible {
             self.last_level = Some(soc as u8);
         }
-        self.last_level.map(|percent| BatteryLevel { percent, charging: current > 0 })
+        let level = self.last_level.map(|percent| BatteryLevel { percent, charging: current > 0 });
+        *LAST.lock().expect("battery lock") = level;
+        level
     }
 }

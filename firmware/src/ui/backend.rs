@@ -2,10 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 
-use voice_core::scene::Widget;
+use voice_core::scene::{Action, Widget};
 use voice_core::settings::{Percent, Settings};
 use w7c_ui::{Backend, Change, LocalTime, WidgetInput};
 
+use crate::agent::{self, Request};
 use crate::audio::Audio;
 use crate::board::expander::Expander;
 
@@ -81,15 +82,11 @@ impl Backend for FirmwareBackend {
     }
 
     fn talk(&self) {
-        if let Some(audio) = &self.audio {
-            audio.listen();
-        }
+        agent::send(Request::Talk);
     }
 
     fn interrupt(&self) {
-        if let Some(audio) = &self.audio {
-            audio.stop();
-        }
+        agent::send(Request::Stop);
     }
 
     fn screen_power(&self, on: bool) {
@@ -97,8 +94,32 @@ impl Backend for FirmwareBackend {
         self.set_backlight(if on { self.brightness.get() } else { Percent::saturating(0) });
     }
 
+    fn settings_applied(&self, settings: &Settings) {
+        if settings.display.brightness != self.brightness.get() {
+            self.brightness.set(settings.display.brightness);
+            self.set_backlight(settings.display.brightness);
+        }
+    }
+
     fn widget_input(&self, widget: &Widget, input: WidgetInput) {
-        // The agent handles these from M2.
         log::info!("widget {:?}: {input:?}", widget.id().map(|id| id.as_str()));
+        let (action, value) = match (widget, &input) {
+            (Widget::Button { action, .. }, WidgetInput::Pressed) => (Some(action), None),
+            (Widget::Toggle { action, .. }, WidgetInput::Toggled(on)) => (action.as_ref(), Some(serde_json::Value::Bool(*on))),
+            (Widget::Slider { action, .. }, WidgetInput::Slid(v)) => (action.as_ref(), serde_json::Number::from_f64(f64::from(*v).round()).map(serde_json::Value::Number)),
+            (Widget::List { items, .. }, WidgetInput::ItemToggled { item, checked }) => {
+                if let Some(entry) = items.get(*item) {
+                    let what = if *checked { "checked" } else { "unchecked" };
+                    agent::send(Request::Note(format!("The user {what} \"{}\".", entry.text())));
+                }
+                return;
+            }
+            _ => return,
+        };
+        match action {
+            Some(Action::Say(say)) => agent::send(Request::Text(say.say.clone())),
+            Some(Action::Tool(tool)) => agent::send(Request::WidgetTool(tool.clone(), value)),
+            None => {}
+        }
     }
 }

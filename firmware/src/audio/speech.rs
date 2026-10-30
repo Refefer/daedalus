@@ -1,0 +1,86 @@
+//! The speech thread: fetches processed 16 kHz frames from the AFE, reports wake words to the
+//! agent, and while a conversation listens, finds utterances (`voice_core::audio::Endpointer`).
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use voice_core::audio::{EndpointConfig, Endpoint, Endpointer};
+use w7c_ui::{UiEvent, UiHandle};
+
+use super::afe::Afe;
+use super::{Capture, FORCED_STAGES, NOT_FORCED, STAGE_AEC, STAGE_VAD, capture_mode, set_capture, take_mic_level};
+use crate::agent::{self, Request};
+use crate::task::stack_left;
+
+/// The AFE's output rate.
+const RATE: u32 = 16_000;
+/// How often the mic level goes to the UI while listening.
+const LEVEL_EVERY: Duration = Duration::from_millis(100);
+
+pub fn run(afe: &Afe) {
+    let mut endpointer = Endpointer::new(EndpointConfig::default(), RATE);
+    // The AFE starts with every stage on; the first frame applies the wanted ones.
+    let mut stages = STAGE_VAD | STAGE_AEC;
+    let mut last_mode = Capture::Off;
+    let mut level_sent = Instant::now();
+    let mut fetched = 0u32;
+    let mut ring_free_min = 1f32;
+    loop {
+        let mode = capture_mode();
+        let forced = FORCED_STAGES.load(Ordering::Relaxed);
+        let wanted = if forced != NOT_FORCED {
+            forced
+        } else if mode == Capture::Off {
+            0
+        } else {
+            STAGE_VAD | STAGE_AEC
+        };
+        if wanted != stages {
+            afe.set_vad(wanted & STAGE_VAD != 0);
+            afe.set_aec(wanted & STAGE_AEC != 0);
+            log::info!("AFE stages: VAD {}, AEC {}", wanted & STAGE_VAD != 0, wanted & STAGE_AEC != 0);
+            stages = wanted;
+        }
+        if mode != last_mode {
+            endpointer.reset();
+            last_mode = mode;
+        }
+
+        let Some(frame) = afe.fetch() else { continue };
+        fetched += 1;
+        ring_free_min = ring_free_min.min(frame.ring_free);
+        if fetched == 1 || fetched % 3000 == 0 {
+            crate::internal_ram(&format!(
+                "{fetched} AFE fetches (ring free min {:.0}%, speech stack left {} B)",
+                ring_free_min * 100.0,
+                stack_left()
+            ));
+            ring_free_min = 1.0;
+        }
+        if frame.wake_word {
+            log::info!("wake word");
+            agent::send(Request::Wake);
+            continue;
+        }
+        if mode != Capture::Listening {
+            continue;
+        }
+        if level_sent.elapsed() >= LEVEL_EVERY {
+            level_sent = Instant::now();
+            UiHandle.send(UiEvent::MicLevel(take_mic_level()));
+        }
+        // VAD needs AEC and VAD running; until the stage change lands, treat audio as silence.
+        let speech = frame.speech && stages & STAGE_VAD != 0;
+        match endpointer.push(frame.audio, speech) {
+            Some(Endpoint::SpeechStarted) => agent::send(Request::SpeechStarted),
+            Some(Endpoint::Utterance(samples)) => {
+                log::info!("utterance: {} ms", samples.len() as u32 * 1000 / RATE);
+                // Half duplex: nothing more until the agent listens again.
+                set_capture(Capture::Busy);
+                last_mode = Capture::Busy;
+                agent::send(Request::Utterance(samples));
+            }
+            None => {}
+        }
+    }
+}

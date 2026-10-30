@@ -22,6 +22,8 @@ opt-level = "z"
 [features]
 # Scripted scrolling benchmark at boot (logs fps and render time per render mode).
 scroll-bench = []
+# Lines typed on the USB serial console become questions to the agent (for testing).
+dev-console = []
 
 [dependencies]
 anyhow = "1"
