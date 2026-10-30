@@ -32,6 +32,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("settings-web", "settings: web page, access code shown"),
     ("recording", "a recording running, a timer, and the stop dialog"),
     ("notes", "the note taker's live notes"),
+    ("notes-menu", "the notes button's choice"),
     ("setup", "Wi-Fi setup hotspot"),
     ("setup-failed", "Wi-Fi setup after a wrong password"),
 ];
@@ -187,6 +188,7 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
             app.handle(UiEvent::Standing(Some(Box::new(notes.to_scene("Launch planning", "Taking notes · 12 min 34 s", Keep::Session)))));
         }
+        "notes-menu" => app.window().global::<Status>().set_capture_menu(true),
         "settings-web" => {
             app.handle(UiEvent::Web(WebStatus::Serving {
                 url: "https://w7c-59ec.local".into(),

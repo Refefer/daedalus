@@ -8,7 +8,9 @@ use std::time::Duration;
 use voice_core::scene::{Scene, Widget};
 use voice_core::settings::{Percent, Settings};
 use w7c_ui::slint::{Timer, TimerMode};
-use w7c_ui::{App, AssistantState, Backend, Change, LocalTime, SetupStatus, Speaker, UiEvent, WidgetInput};
+use w7c_ui::{
+    App, AssistantState, Backend, CaptureKind, CaptureStatus, Change, LocalTime, SetupStatus, Speaker, UiEvent, WidgetInput,
+};
 
 pub struct FakeBackend {
     /// Fixed time for reproducible screenshots; `None` reads the system clock.
@@ -68,6 +70,11 @@ impl Backend for FakeBackend {
                 closes_in_s: 600,
             })
         });
+    }
+
+    fn start_capture(&self, kind: CaptureKind) {
+        println!("start {kind:?}");
+        self.later(Duration::ZERO, move || UiEvent::Capture(Some(CaptureStatus { kind, elapsed_s: 0 })));
     }
 
     fn stop_capture(&self) {

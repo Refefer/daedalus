@@ -65,6 +65,8 @@ pub trait Backend {
     fn cancel_setup(&self);
     /// Replaces the web page's access code (signing out every browser).
     fn new_web_token(&self);
+    /// Starts a recording or note taking (the top bar's notes button).
+    fn start_capture(&self, kind: CaptureKind);
     /// Stops the recording or note taking (the top bar's chip).
     fn stop_capture(&self);
     /// The microphone button: start listening.
@@ -372,6 +374,12 @@ impl App {
             }
         };
         status.on_stop_capture(on(|app| app.backend.stop_capture()));
+        let weak = Rc::downgrade(self);
+        status.on_start_capture(move |kind| {
+            if let Some(app) = weak.upgrade() {
+                app.backend.start_capture(if kind == 2 { CaptureKind::Notes } else { CaptureKind::Recording });
+            }
+        });
         status.on_open_settings(on(|app| {
             app.window.set_transcript_open(false);
             app.window.set_screen(Screen::Settings);

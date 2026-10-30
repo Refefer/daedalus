@@ -4,7 +4,8 @@ use std::cell::{Cell, RefCell};
 
 use voice_core::scene::{Action, Widget};
 use voice_core::settings::{Percent, Settings};
-use w7c_ui::{Backend, Change, LocalTime, WidgetInput};
+use voice_core::capture::SessionKind;
+use w7c_ui::{Backend, CaptureKind, Change, LocalTime, Speaker, UiEvent, UiHandle, WidgetInput};
 
 use crate::agent::{self, Request};
 use crate::audio::Audio;
@@ -91,6 +92,17 @@ impl Backend for FirmwareBackend {
 
     fn start_setup(&self) {
         crate::net::start_setup();
+    }
+
+    fn start_capture(&self, kind: CaptureKind) {
+        let kind = match kind {
+            CaptureKind::Recording => SessionKind::Recording,
+            CaptureKind::Notes => SessionKind::Notes,
+        };
+        if let Err(e) = crate::capture::start(kind, None, true) {
+            log::warn!("starting {} from the screen: {e:#}", crate::capture::describe_kind(kind));
+            UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: format!("Can't start: {e}.") });
+        }
     }
 
     fn stop_capture(&self) {

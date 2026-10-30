@@ -95,7 +95,8 @@ speak the text for its own microphone to hear, which tests recordings and the no
 
 ## Using it
 
-- **Top bar:** time and date, assistant state, timers, battery, Wi-Fi; the gear opens Settings.
+- **Top bar:** time and date, assistant state, timers, a running recording, battery, Wi-Fi; the
+  notes button (take notes or record, without speaking) and the gear (Settings).
 - **Canvas:** the home scene (a clock until the agent pins something else) or whatever the agent
   shows.
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the
@@ -108,21 +109,26 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Settings:** brightness, theme, screen sleep, volume, time zone and 12/24-hour clock, Wi-Fi
   networks (forget, or add one through the setup hotspot), assistant endpoint (read-only), the
   web page, about.
-- **Recording:** "Computer, record this meeting" (the `recording_start` tool) or Start on the web
-  page. Audio goes to `/sdcard/recordings/<date-time>/audio.wav` (16 kHz mono, about 115 MB per
+- **Recording:** "Computer, record this meeting" (the `recording_start` tool), the notes button in
+  the top bar (Record only), or Start on the web page. Audio goes to `/sdcard/recordings/<date-time>/audio.wav` (16 kHz mono, about 115 MB per
   hour) while the assistant keeps working; a red chip in the top bar shows the time, and tapping
   it asks whether to stop. It stops by itself at the limit in settings (4 hours by default) or
   when the card is nearly full. What the wake word does meanwhile is a setting: answer, answer but
   leave the exchange out of the notes, or ignore it (tap the microphone instead). Download or
   delete recordings on the web page. The card must be FAT32 (exFAT isn't supported).
-- **Note taker:** "Computer, take notes on this meeting" (`notes_start`) or Take notes on the web
-  page. Besides the audio, the device transcribes each stretch of conversation (cut at pauses,
+- **Note taker:** "Computer, take notes on this meeting" (`notes_start`), the notes button in the
+  top bar (Take notes), or Take notes on the web page. Besides the audio, the device transcribes each stretch of conversation (cut at pauses,
   8–30 s) into `transcript.txt` and, every 90 s of new conversation (a setting), asks the model
   to update the notes: summary, topics, decisions, action items with owners, open questions.
   The live notes replace the home screen while it runs (the assistant's own cards still go over
   them), and are saved as `notes.md`; when it stops, a final pass finishes them. Ask "what did we
   decide?" during the meeting and the assistant reads the notes (`notes_get`). Only the notes
   and the newest lines go to the model each time, so long meetings don't grow the prompt.
+  Everything is kept on the card as it goes: each transcript line is appended when it's
+  transcribed, and `notes.md` is replaced (written beside, then swapped in) at every update. If
+  the server is busy or unreachable, pieces wait in order and are retried (5 tries, backing off);
+  only then is a piece marked "(couldn't transcribe this part)" — its audio is still in
+  `audio.wav` unless audio was turned off.
 - **Questions on the web page (Ask):** type a question on the page and the answer streams in
   there: nothing is spoken and the device carries on (a conversation, a recording, the note
   taker). Ask about the notes being taken now, a past recording's notes and transcript, or

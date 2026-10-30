@@ -134,6 +134,76 @@ export component AppWindow inherits Window {
         }
     }
 
+    // The notes button: what to start.
+    if Status.capture-menu && !root.covered: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #000000a0;
+        TouchArea {
+            clicked => {
+                Status.capture-menu = false;
+            }
+        }
+
+        Rectangle {
+            width: 480px;
+            height: 236px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius;
+            background: Theme.surface;
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: "Take notes?";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: "The device listens to the conversation and keeps notes on screen. The audio, transcript and notes are saved on the memory card.";
+                    font-size: 14px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                    vertical-stretch: 1;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 12px;
+                    Button {
+                        text: "Cancel";
+                        primary: false;
+                        clicked => {
+                            Status.capture-menu = false;
+                        }
+                    }
+
+                    Button {
+                        text: "Record only";
+                        primary: false;
+                        clicked => {
+                            Status.capture-menu = false;
+                            Status.start-capture(1);
+                        }
+                    }
+
+                    Button {
+                        text: "Take notes";
+                        clicked => {
+                            Status.capture-menu = false;
+                            Status.start-capture(2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if root.screen == Screen.settings: SettingsScreen {
         width: root.width;
         height: root.height;

@@ -33,6 +33,8 @@ export global Status {
     in property <int> capture-start-s;
     // Asking whether to stop it.
     in-out property <bool> capture-confirm;
+    // Choosing what to start (the notes button).
+    in-out property <bool> capture-menu;
 
     // The conversation line.
     in property <Speaker> line-speaker: Speaker.notice;
@@ -41,6 +43,8 @@ export global Status {
     in property <float> mic-level;
 
     callback stop-capture();
+    // 1: record audio only; 2: take notes (and record).
+    callback start-capture(int);
     callback open-settings();
     callback talk();
     callback interrupt();
@@ -227,6 +231,20 @@ export component TopBar inherits Rectangle {
             width: 24px;
             height: 24px;
             y: (parent.height - self.height) / 2;
+        }
+
+        if Status.capture-kind == 0: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.notes;
+                tint: Theme.text-dim;
+                width: 48px;
+                height: 40px;
+                size: 36px;
+                clicked => {
+                    Status.capture-menu = true;
+                }
+            }
         }
 
         VerticalLayout {

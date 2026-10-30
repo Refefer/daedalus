@@ -1,6 +1,8 @@
 //! The note taker: transcribes each piece of conversation the recorder cuts at a pause, appends
-//! it to `transcript.txt`, and every few minutes of new conversation asks the model to update the
-//! notes (`notes.md`, and the live notes on screen).
+//! it to `transcript.txt` (line by line, so a crash keeps everything transcribed so far), and every
+//! few minutes of new conversation asks the model to update the notes (`notes.md`, rewritten each
+//! time, and the live notes on screen). Pieces the server can't take yet wait in order and are
+//! retried; only after several failures is one marked as lost in the transcript.
 //!
 //! It runs on its own thread, so the recording never waits for the server, and the agent's
 //! conversations go on as usual (both share the endpoint).
@@ -27,6 +29,12 @@ use crate::agent::api::Api;
 const TAIL: usize = 200;
 /// New lines kept for the next update while the server is unreachable.
 const MAX_PENDING: usize = 300;
+/// Pieces waiting to be transcribed (8–30 s each): about half an hour or more.
+const MAX_QUEUED: usize = 120;
+/// Attempts at a piece before it's marked as lost.
+const MAX_TRIES: u32 = 5;
+/// Wait before the next attempt, times the failures so far.
+const RETRY_AFTER: Duration = Duration::from_secs(15);
 
 /// The notes being taken, shared with the agent and the web page.
 pub struct Live {
@@ -82,21 +90,62 @@ impl Worker {
         let mut last_update = Instant::now();
         let mut notes = Notes::default();
         self.show(&notes, &title, &format!("Taking notes · {}", super::duration_words(0)));
+        // Pieces wait here, in order, until transcribed: a busy or unreachable server delays the
+        // transcript instead of losing parts of it.
+        let mut queue: VecDeque<Segment> = VecDeque::new();
+        let mut failures = 0;
+        let mut retry_at = Instant::now();
+        let mut ended = false;
         loop {
-            match self.segments.recv_timeout(Duration::from_secs(1)) {
-                Ok(segment) => {
-                    if let Some(line) = self.transcribe(&segment) {
-                        self.append(&id, &line);
-                        pending.push(line);
-                        if pending.len() > MAX_PENDING {
-                            pending.remove(0);
+            if !ended {
+                let wait = if queue.is_empty() { Duration::from_secs(1) } else { Duration::ZERO };
+                match self.segments.recv_timeout(wait) {
+                    Ok(segment) => queue.push_back(segment),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => ended = true,
+                }
+                while let Ok(segment) = self.segments.try_recv() {
+                    queue.push_back(segment);
+                }
+                while queue.len() > MAX_QUEUED {
+                    let lost = queue.pop_front().expect("not empty");
+                    self.append(&id, &transcript_line(lost.start_ms, "(not transcribed: the server fell too far behind)"));
+                }
+            }
+            if let Some(segment) = queue.front()
+                && Instant::now() >= retry_at
+            {
+                match self.transcribe(segment) {
+                    Ok(line) => {
+                        failures = 0;
+                        if let Some(line) = line {
+                            self.append(&id, &line);
+                            pending.push(line);
+                            if pending.len() > MAX_PENDING {
+                                pending.remove(0);
+                            }
+                        }
+                        queue.pop_front();
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        log::warn!("notes {}: transcription failed ({failures}): {e:#}", self.meta.id);
+                        // After the session, don't keep a dead server's queue waiting long.
+                        if failures >= if ended { 2 } else { MAX_TRIES } {
+                            failures = 0;
+                            let lost = queue.pop_front().expect("not empty");
+                            self.append(&id, &transcript_line(lost.start_ms, "(couldn't transcribe this part)"));
+                        } else {
+                            retry_at = Instant::now() + RETRY_AFTER * failures;
                         }
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+            } else if ended && queue.is_empty() {
+                break;
+            } else if !queue.is_empty() {
+                std::thread::sleep(Duration::from_millis(500));
             }
-            if !pending.is_empty() && last_update.elapsed() >= every {
+            if !ended && !pending.is_empty() && last_update.elapsed() >= every {
                 last_update = Instant::now();
                 if let Some(updated) = self.update(&notes, &pending, false) {
                     notes = updated;
@@ -135,17 +184,12 @@ impl Worker {
         Api::new(&crate::settings::current().assistant).map(|api| api.with_cancel(never))
     }
 
-    /// The segment's text as a transcript line, or `None` for noise or a failed request.
-    fn transcribe(&self, segment: &Segment) -> Option<String> {
-        let api = self.api()?;
+    /// The segment's text as a transcript line, `None` for noise; an error if the server didn't
+    /// answer (the piece is tried again).
+    fn transcribe(&self, segment: &Segment) -> anyhow::Result<Option<String>> {
+        let api = self.api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
         let started = Instant::now();
-        let text = match api.transcribe(&segment.samples) {
-            Ok(text) => text.trim().to_owned(),
-            Err(e) => {
-                log::warn!("notes {}: transcription failed: {e:#}", self.meta.id);
-                return Some(transcript_line(segment.start_ms, "(couldn't transcribe this part)"));
-            }
-        };
+        let text = api.transcribe(&segment.samples)?.trim().to_owned();
         log::info!(
             "notes: {} s of speech in {} ms: {text:?}",
             segment.samples.len() / super::RATE as usize,
@@ -154,9 +198,9 @@ impl Worker {
         // The cleaned-up form (lower case, no punctuation) only decides what is noise.
         let plain = normalize_transcript(&text);
         if plain.is_empty() || is_noise(&plain) {
-            return None;
+            return Ok(None);
         }
-        Some(transcript_line(segment.start_ms, &text))
+        Ok(Some(transcript_line(segment.start_ms, &text)))
     }
 
     fn append(&self, id: &RecordingId, line: &str) {
@@ -204,7 +248,17 @@ impl Worker {
 
     fn save(&self, id: &RecordingId, notes: &Notes, title: &str) {
         let markdown = notes.to_markdown(title, self.meta.started.as_deref());
-        if let Err(e) = std::fs::write(path(id, RecordingFile::Notes), markdown) {
+        // Written beside, then swapped in, so a crash mid-write keeps the previous notes. (FAT
+        // can't rename over a file, so the old one goes first.)
+        let target = path(id, RecordingFile::Notes);
+        let fresh = target.with_extension("new");
+        let saved = std::fs::write(&fresh, markdown)
+            .and_then(|()| match std::fs::remove_file(&target) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
+            .and_then(|()| std::fs::rename(&fresh, &target));
+        if let Err(e) = saved {
             log::warn!("notes {}: writing notes.md: {e}", self.meta.id);
         }
     }
