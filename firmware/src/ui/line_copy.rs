@@ -8,21 +8,29 @@
 //! has a state (empty → full → copying → empty) claimed with compare-and-swap, so a line is
 //! copied exactly once, by whichever thread claims it. Lines of one frame go to disjoint parts of
 //! the framebuffer, so the order they land in doesn't matter.
+//!
+//! The helper spins briefly when the ring is empty (the next line is usually microseconds away),
+//! then parks until the UI thread fills a slot: during long renders, a helper that only spun
+//! would keep core 0's idle task (and the task watchdog) from ever running.
 
 use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::thread::Thread;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
 
 use crate::task::{Stack, spawn};
-use slint::platform::software_renderer::{LineBufferProvider, Rgb565Pixel};
+use w7c_ui::slint::platform::software_renderer::{LineBufferProvider, Rgb565Pixel};
 
 use crate::board::LCD_WIDTH;
 
 const SLOTS: usize = 8;
+
+/// How long the helper spins on an empty ring before parking.
+const SPIN_FOR: Duration = Duration::from_micros(200);
 
 const EMPTY: u8 = 0;
 const FULL: u8 = 1;
@@ -58,6 +66,8 @@ struct Ring {
     slots: [Slot; SLOTS],
     /// True while a frame is being rendered; the helper spins only then.
     active: AtomicBool,
+    /// The helper is parked (or about to): the producer must unpark it after filling a slot.
+    parked: AtomicBool,
     framebuffer: AtomicPtr<u16>,
 }
 
@@ -75,6 +85,7 @@ static RING: Ring = Ring {
         }
     }; SLOTS],
     active: AtomicBool::new(false),
+    parked: AtomicBool::new(false),
     framebuffer: AtomicPtr::new(std::ptr::null_mut()),
 };
 
@@ -95,12 +106,12 @@ impl LineCopier {
         RING.framebuffer.store(framebuffer.as_mut_ptr().cast(), Ordering::Release);
         RING.active.store(true, Ordering::Release);
         self.helper.unpark();
-        Frame { _copier: self, framebuffer, next: 0 }
+        Frame { copier: self, framebuffer, next: 0 }
     }
 }
 
 pub struct Frame<'a> {
-    _copier: &'a LineCopier,
+    copier: &'a LineCopier,
     /// Held so nothing else touches the framebuffer while lines are copied into it.
     framebuffer: &'a mut [Rgb565Pixel],
     /// The slot to fill next (round robin).
@@ -139,6 +150,9 @@ impl LineBufferProvider for &mut Frame<'_> {
             *slot.dst.get() = (start, range.len());
         }
         slot.state.store(FULL, Ordering::Release);
+        if RING.parked.load(Ordering::Acquire) {
+            self.copier.helper.unpark();
+        }
     }
 }
 
@@ -152,14 +166,33 @@ impl Drop for Frame<'_> {
 }
 
 fn helper_loop() {
+    let mut idle_since: Option<Instant> = None;
     loop {
-        std::thread::park();
-        while RING.active.load(Ordering::Acquire) {
-            let framebuffer = RING.framebuffer.load(Ordering::Acquire);
-            let copied = RING.slots.iter().filter(|slot| slot.try_copy(framebuffer)).count();
-            if copied == 0 {
-                std::hint::spin_loop();
-            }
+        if !RING.active.load(Ordering::Acquire) {
+            park();
+            continue;
+        }
+        let framebuffer = RING.framebuffer.load(Ordering::Acquire);
+        let copied = RING.slots.iter().filter(|slot| slot.try_copy(framebuffer)).count();
+        if copied > 0 {
+            idle_since = None;
+        } else if idle_since.get_or_insert_with(Instant::now).elapsed() < SPIN_FOR {
+            std::hint::spin_loop();
+        } else {
+            idle_since = None;
+            park();
         }
     }
+}
+
+/// Parks until the producer fills a slot or starts a frame. The flag is raised before the
+/// final check, so a slot filled in between is either seen here or followed by an unpark (and
+/// a stray unpark only makes the next `park` return at once).
+fn park() {
+    RING.parked.store(true, Ordering::Release);
+    let pending = RING.slots.iter().any(|slot| slot.state.load(Ordering::Acquire) == FULL);
+    if !pending {
+        std::thread::park();
+    }
+    RING.parked.store(false, Ordering::Release);
 }

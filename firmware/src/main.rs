@@ -1,8 +1,10 @@
-//! Waveshare ESP32-S3-Touch-LCD-7C firmware (M0/S2: display, touch and Slint spike).
+//! Waveshare ESP32-S3-Touch-LCD-7C firmware: a local voice assistant (M1: platform and UI shell).
 
 mod audio;
 mod board;
+mod clock;
 mod net;
+mod settings;
 mod task;
 mod ui;
 
@@ -10,8 +12,11 @@ use anyhow::Result;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys;
+use w7c_ui::UiHandle;
 
+use board::battery::Battery;
 use board::codec::Codec;
 use board::expander::Expander;
 use board::i2c::I2cBus;
@@ -54,6 +59,9 @@ fn main() -> Result<()> {
     log::info!("w7c firmware {} starting", env!("CARGO_PKG_VERSION"));
 
     let peripherals = Peripherals::take()?;
+    let store = settings::Store::open(EspDefaultNvsPartition::take()?)?;
+    let settings = settings::current();
+    clock::set_time_zone(&settings.time.tz);
     let bus = I2cBus::new(board::I2C_SDA, board::I2C_SCL)?;
     let mut expander = Expander::new(&bus)?;
     internal_ram("start");
@@ -68,14 +76,6 @@ fn main() -> Result<()> {
                 info.speed_khz,
                 sdcard::MOUNT_POINT
             );
-            match std::fs::read_dir(sdcard::MOUNT_POINT) {
-                Ok(entries) => {
-                    let names: Vec<String> =
-                        entries.flatten().take(10).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-                    log::info!("SD card root: {names:?}");
-                }
-                Err(e) => log::warn!("SD card present but its filesystem can't be read: {e}"),
-            }
             Some(card)
         }
         Err(e) => {
@@ -84,32 +84,31 @@ fn main() -> Result<()> {
         }
     };
     let touch = Gt911::new(&bus, &mut expander)?;
+    let battery = Battery::new(&bus);
     internal_ram("touch + SD");
     let lcd = Lcd::new()?;
     internal_ram("panel");
-    match Codec::new(&bus, 70).and_then(|codec| {
+    let audio = match Codec::new(&bus, settings.audio.volume.get()).and_then(|codec| {
         internal_ram("codec");
-        audio::start(codec)
+        audio::start(codec, UiHandle)
     }) {
-        Ok(()) => {}
-        Err(e) => log::error!("audio unavailable: {e:#}"),
-    }
+        Ok(audio) => Some(audio),
+        Err(e) => {
+            log::error!("audio unavailable: {e:#}");
+            None
+        }
+    };
     internal_ram("audio threads");
-    if let Some(network) = network {
-        network.start()?;
-    }
-    expander.set_backlight(80)?;
+    network.start(UiHandle)?;
 
     // The UI renders on core 1: core 0 (where the panel was created) services the RGB driver's
     // bounce-buffer interrupt, which copies framebuffer lines out of PSRAM ~39 times a second.
-    // The bus and expander stay alive in this frame while the UI thread runs.
-    let ui = task::spawn(c"ui", Core::Core1, 5, task::Stack::Internal(24 * 1024), move || {
-        if let Err(e) = ui::run(lcd, touch) {
+    // The I2C bus stays alive in this frame while the UI thread runs.
+    task::spawn(c"ui", Core::Core1, 5, task::Stack::Internal(24 * 1024), move || {
+        if let Err(e) = ui::run(lcd, touch, expander, battery, audio, settings) {
             log::error!("UI stopped: {e:#}");
         }
     })?;
-    if ui.join().is_err() {
-        anyhow::bail!("UI thread panicked");
-    }
-    Ok(())
+    // The main task has an internal-RAM stack, which flash writes need: it stores settings.
+    store.run()
 }

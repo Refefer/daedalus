@@ -1,138 +1,251 @@
-//! Networking (M0/S4 spike): Wi-Fi station from build-time credentials, and periodic HTTP and
-//! HTTPS requests as load while audio and UI run.
+//! Networking: Wi-Fi station over the saved networks, network time, and the Wi-Fi setup
+//! hotspot (`setup`).
 //!
-//! Build-time settings come from the gitignored `firmware/local.env` (see `scripts/build.sh`):
-//! `W7C_WIFI_SSID`, `W7C_WIFI_PASSWORD`, optionally `LLM_BASE_URL` (an OpenAI-compatible
-//! endpoint, e.g. the xzl gateway, including `/v1`) and `W7C_TLS_TEST_URL`.
+//! One thread owns the Wi-Fi driver and runs a small state machine; other threads steer it with
+//! [`start_setup`], [`cancel_setup`] and [`networks_changed`], and it reports to the UI.
 
+mod setup;
+mod time;
+
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use embedded_svc::http::client::Client;
+use anyhow::{Result, anyhow};
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::hal::modem::Modem;
-use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConnection};
 use esp_idf_svc::sys;
-use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use voice_core::settings::{Ssid, WifiNetwork};
+use w7c_ui::{UiEvent, UiHandle, WifiStatus};
 
-use crate::task::{Stack, spawn, stack_left};
+use crate::task::{Stack, spawn};
 
-const SSID: Option<&str> = option_env!("W7C_WIFI_SSID");
-const PASSWORD: Option<&str> = option_env!("W7C_WIFI_PASSWORD");
-const LLM_BASE_URL: Option<&str> = option_env!("LLM_BASE_URL");
-/// Any HTTPS URL the device may fetch; only the TLS handshake and transfer matter.
-const TLS_TEST_URL: &str = match option_env!("W7C_TLS_TEST_URL") {
-    Some(url) => url,
-    None => "https://example.com/",
-};
-const REQUEST_EVERY: Duration = Duration::from_secs(10);
+/// What other threads ask of the network thread.
+#[derive(Debug)]
+enum Command {
+    StartSetup,
+    CancelSetup,
+    /// The saved networks changed (one was forgotten).
+    NetworksChanged,
+    /// From the setup page: try this network.
+    SetupConnect(WifiNetwork),
+}
+
+static COMMANDS: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
+
+fn command(c: Command) {
+    match COMMANDS.get() {
+        Some(tx) => {
+            tx.lock().expect("command channel").send(c).ok();
+        }
+        None => log::warn!("network not running; {c:?} ignored"),
+    }
+}
+
+/// Opens the Wi-Fi setup hotspot.
+pub fn start_setup() {
+    command(Command::StartSetup);
+}
+
+pub fn cancel_setup() {
+    command(Command::CancelSetup);
+}
+
+/// Call after removing a saved network.
+pub fn networks_changed() {
+    command(Command::NetworksChanged);
+}
+
+/// Retry delays after every saved network failed.
+const BACKOFF: [Duration; 4] =
+    [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)];
+/// How often a connected station checks the link and reports signal strength.
+const LINK_CHECK: Duration = Duration::from_secs(5);
+const RSSI_EVERY: Duration = Duration::from_secs(30);
 
 /// The Wi-Fi driver, created early (its task needs internal RAM before the heap fragments) and
-/// started later with [`Network::start`].
+/// run by [`Network::start`].
 pub struct Network {
     wifi: BlockingWifi<EspWifi<'static>>,
-    ssid: &'static str,
-    password: &'static str,
+    sysloop: EspSystemEventLoop,
 }
 
 impl Network {
-    /// Initialises the Wi-Fi driver; `None` without built-in credentials.
-    pub fn init(modem: Modem<'static>, sysloop: EspSystemEventLoop) -> Result<Option<Self>> {
-        let (Some(ssid), Some(password)) = (SSID, PASSWORD) else {
-            log::warn!("no Wi-Fi credentials built in (firmware/local.env); networking off");
-            return Ok(None);
-        };
-        // No NVS: Wi-Fi settings stay in RAM, so the network thread never writes flash and its
-        // stack can live in PSRAM.
+    pub fn init(modem: Modem<'static>, sysloop: EspSystemEventLoop) -> Result<Self> {
+        // No NVS for the driver: its settings stay in RAM (ours are in `settings`), so the
+        // network thread never writes flash and its stack can live in PSRAM.
         // SAFETY: plain driver init (see components/w7c_shim); must precede EspWifi::new.
         sys::esp!(unsafe { sys::w7c_wifi_init() })?;
-        let wifi = BlockingWifi::wrap(EspWifi::new(modem, sysloop.clone(), None)?, sysloop)?;
+        let wifi = BlockingWifi::wrap(EspWifi::new(modem, sysloop.clone(), None)?, sysloop.clone())?;
         crate::internal_ram("Wi-Fi driver");
-        Ok(Some(Self { wifi, ssid, password }))
+        Ok(Self { wifi, sysloop })
     }
 
-    /// Connects and runs the request loop on a background thread.
-    pub fn start(self) -> Result<()> {
+    /// Starts the network thread.
+    pub fn start(self, ui: UiHandle) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        COMMANDS.set(Mutex::new(tx)).map_err(|_| anyhow!("network started twice"))?;
+        setup::watch_disconnects(&self.sysloop)?;
         spawn(c"net", Core::Core0, 4, Stack::Psram(12 * 1024), move || {
-            if let Err(e) = run(self) {
+            if let Err(e) = run(self, ui, rx) {
                 log::error!("network stopped: {e:#}");
+                ui.send(UiEvent::Wifi(WifiStatus::Off));
             }
         })?;
         Ok(())
     }
 }
 
-fn run(net: Network) -> Result<()> {
-    let Network { mut wifi, ssid, password } = net;
-    wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-        ssid: ssid.try_into().map_err(|_| anyhow::anyhow!("SSID too long"))?,
-        password: password.try_into().map_err(|_| anyhow::anyhow!("password too long"))?,
-        ..Default::default()
-    }))?;
+/// The network thread's state.
+enum Mode {
+    /// Trying the saved networks; `failures` rounds have failed so far.
+    Searching { failures: usize },
+    Connected { ssid: Ssid },
+    Setup,
+    /// No saved networks and no setup running.
+    Off,
+}
+
+fn run(net: Network, ui: UiHandle, commands: Receiver<Command>) -> Result<()> {
+    let Network { mut wifi, .. } = net;
+    time::start(&crate::settings::current().time.ntp_server);
+    wifi.set_configuration(&Configuration::Client(idle_client()))?;
     wifi.start()?;
     crate::internal_ram("Wi-Fi start");
+
+    let mut mode =
+        if crate::settings::current().wifi.is_empty() { Mode::Setup } else { Mode::Searching { failures: 0 } };
     loop {
-        match wifi.connect().and_then(|()| wifi.wait_netif_up()) {
-            Ok(()) => break,
-            Err(e) => {
-                log::warn!("Wi-Fi connect failed: {e}; retrying");
-                std::thread::sleep(Duration::from_secs(5));
+        mode = match mode {
+            Mode::Searching { failures } => search(&mut wifi, &ui, &commands, failures),
+            Mode::Connected { ssid } => stay_connected(&mut wifi, &ui, &commands, ssid),
+            Mode::Setup => setup::run(&mut wifi, &ui, &commands),
+            Mode::Off => {
+                ui.send(UiEvent::Wifi(WifiStatus::Off));
+                match commands.recv() {
+                    Ok(Command::StartSetup) => Mode::Setup,
+                    Ok(_) if !crate::settings::current().wifi.is_empty() => Mode::Searching { failures: 0 },
+                    Ok(_) => Mode::Off,
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+    }
+}
+
+/// Connects to the strongest visible saved network, or waits and retries.
+fn search(wifi: &mut BlockingWifi<EspWifi<'static>>, ui: &UiHandle, commands: &Receiver<Command>, failures: usize) -> Mode {
+    let saved = crate::settings::current().wifi;
+    if saved.is_empty() {
+        return Mode::Off;
+    }
+    let mut candidates: Vec<(WifiNetwork, i8)> = match wifi.scan() {
+        Ok(found) => saved
+            .iter()
+            .filter_map(|n| {
+                let best = found.iter().filter(|ap| ap.ssid.as_str() == n.ssid.as_str()).map(|ap| ap.signal_strength).max();
+                best.map(|rssi| (n.clone(), rssi))
+            })
+            .collect(),
+        Err(e) => {
+            log::warn!("Wi-Fi scan failed: {e}");
+            // Try them all, in saved order.
+            saved.iter().map(|n| (n.clone(), i8::MIN)).collect()
+        }
+    };
+    candidates.sort_by_key(|(_, rssi)| std::cmp::Reverse(*rssi));
+    for (network, _) in candidates {
+        ui.send(UiEvent::Wifi(WifiStatus::Connecting { ssid: network.ssid.as_str().into() }));
+        match connect(wifi, &network) {
+            Ok(()) => return Mode::Connected { ssid: network.ssid },
+            Err(e) => log::warn!("Wi-Fi {:?}: {e:#}", network.ssid.as_str()),
+        }
+    }
+    let wait = BACKOFF[failures.min(BACKOFF.len() - 1)];
+    ui.send(UiEvent::Wifi(WifiStatus::Offline { retry_in_s: wait.as_secs() as u32 }));
+    match commands.recv_timeout(wait) {
+        Ok(Command::StartSetup) => Mode::Setup,
+        Ok(_) | Err(RecvTimeoutError::Timeout) => Mode::Searching { failures: failures + 1 },
+        Err(RecvTimeoutError::Disconnected) => Mode::Off,
+    }
+}
+
+/// Joins `network` as a station (the driver must be started in a mode with a station).
+fn connect(wifi: &mut BlockingWifi<EspWifi<'static>>, network: &WifiNetwork) -> Result<()> {
+    let config = client_config(network)?;
+    let current = wifi.get_configuration()?;
+    let config = match current {
+        Configuration::Mixed(_, ap) => Configuration::Mixed(config, ap),
+        _ => Configuration::Client(config),
+    };
+    wifi.set_configuration(&config)?;
+    setup::clear_disconnect_reason();
+    wifi.connect()?;
+    wifi.wait_netif_up()?;
+    let ip = wifi.wifi().sta_netif().get_ip_info()?;
+    log::info!("Wi-Fi up on {:?}: {} via {}", network.ssid.as_str(), ip.ip, ip.subnet.gateway);
+    crate::internal_ram("Wi-Fi connected");
+    Ok(())
+}
+
+fn client_config(network: &WifiNetwork) -> Result<ClientConfiguration> {
+    Ok(ClientConfiguration {
+        ssid: network.ssid.as_str().try_into().map_err(|_| anyhow!("SSID too long"))?,
+        password: network.password.as_str().try_into().map_err(|_| anyhow!("password too long"))?,
+        // A minimum: WPA2 also admits WPA2/WPA3 networks.
+        auth_method: if network.password.is_open() { AuthMethod::None } else { AuthMethod::WPA2Personal },
+        ..Default::default()
+    })
+}
+
+/// A station configuration that joins nothing (lets the driver start and scan).
+pub(super) fn idle_client() -> ClientConfiguration {
+    ClientConfiguration { auth_method: AuthMethod::None, ..Default::default() }
+}
+
+fn rssi() -> Option<i8> {
+    // SAFETY: plain query into a zeroed out-parameter.
+    unsafe {
+        let mut info: sys::wifi_ap_record_t = std::mem::zeroed();
+        (sys::esp_wifi_sta_get_ap_info(&mut info) == sys::ESP_OK).then_some(info.rssi)
+    }
+}
+
+/// Reports the link while it lasts.
+fn stay_connected(
+    wifi: &mut BlockingWifi<EspWifi<'static>>,
+    ui: &UiHandle,
+    commands: &Receiver<Command>,
+    ssid: Ssid,
+) -> Mode {
+    let ip = wifi.wifi().sta_netif().get_ip_info().map(|i| i.ip.to_string()).unwrap_or_default();
+    let report = |rssi: i8| {
+        ui.send(UiEvent::Wifi(WifiStatus::Connected { ssid: ssid.as_str().into(), rssi, ip: ip.clone() }));
+    };
+    report(rssi().unwrap_or(-70));
+    let mut reported = Instant::now();
+    loop {
+        match commands.recv_timeout(LINK_CHECK) {
+            Ok(Command::StartSetup) => return Mode::Setup,
+            Ok(Command::NetworksChanged) if crate::settings::current().wifi.get(&ssid).is_none() => {
+                log::info!("{:?} was forgotten; disconnecting", ssid.as_str());
+                wifi.disconnect().ok();
+                return Mode::Searching { failures: 0 };
+            }
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Mode::Off,
+        }
+        if !wifi.is_connected().unwrap_or(false) {
+            log::warn!("Wi-Fi {:?} dropped", ssid.as_str());
+            return Mode::Searching { failures: 0 };
+        }
+        if reported.elapsed() >= RSSI_EVERY {
+            reported = Instant::now();
+            if let Some(rssi) = rssi() {
+                report(rssi);
             }
         }
     }
-    let ip = wifi.wifi().sta_netif().get_ip_info()?;
-    log::info!("Wi-Fi up: {} via {}", ip.ip, ip.subnet.gateway);
-    crate::internal_ram("Wi-Fi connected");
-
-    let mut round = 0u32;
-    loop {
-        round += 1;
-        if let Some(base) = LLM_BASE_URL {
-            report("HTTP", &format!("{}/models", base.trim_end_matches('/')), round);
-        }
-        report("HTTPS", TLS_TEST_URL, round);
-        if !wifi.is_connected().unwrap_or(false) {
-            log::warn!("Wi-Fi dropped; reconnecting");
-            let _ = wifi.connect().and_then(|()| wifi.wait_netif_up());
-        }
-        std::thread::sleep(REQUEST_EVERY);
-    }
-}
-
-fn report(kind: &str, url: &str, round: u32) {
-    let started = Instant::now();
-    match get(url) {
-        Ok((status, bytes)) => log::info!(
-            "{kind} #{round} {url}: {status}, {bytes} bytes in {} ms (net stack left {} B)",
-            started.elapsed().as_millis(),
-            stack_left()
-        ),
-        Err(e) => log::warn!("{kind} #{round} {url} failed: {e:#}"),
-    }
-    if round <= 2 {
-        crate::internal_ram(&format!("{kind} request"));
-    }
-}
-
-/// GETs `url`, returning the status and body size.
-fn get(url: &str) -> Result<(u16, usize)> {
-    let config = HttpConfiguration {
-        crt_bundle_attach: Some(sys::esp_crt_bundle_attach),
-        timeout: Some(Duration::from_secs(10)),
-        ..Default::default()
-    };
-    let mut client = Client::wrap(EspHttpConnection::new(&config).context("HTTP client")?);
-    let mut response = client.get(url)?.submit()?;
-    let status = response.status();
-    let mut buf = [0u8; 512];
-    let mut bytes = 0;
-    loop {
-        match response.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => bytes += n,
-            Err(e) => bail!("reading the body: {e:?}"),
-        }
-    }
-    Ok((status, bytes))
 }

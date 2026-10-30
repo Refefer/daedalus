@@ -2,14 +2,18 @@
 //! framebuffers (see `board::lcd` and `damage`), and GT911 reports become pointer events.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use std::ops::Range;
-
-use slint::platform::software_renderer::{LineBufferProvider, MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
-use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{LogicalPosition, PhysicalSize, PlatformError};
+use w7c_ui::slint::platform::software_renderer::{
+    LineBufferProvider, MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel,
+};
+use w7c_ui::slint::platform::{EventLoopProxy, Platform, PointerEventButton, WindowAdapter, WindowEvent};
+use w7c_ui::slint::{self, EventLoopError, LogicalPosition, PhysicalSize, PlatformError};
+use w7c_ui::{Speaker, UiEvent};
 
 use crate::board::lcd::{Lcd, REFRESH_PERIOD};
 
@@ -18,6 +22,7 @@ use super::line_copy::LineCopier;
 use crate::board::touch::{Gt911, Point};
 use crate::board::{LCD_HEIGHT, LCD_WIDTH};
 
+use super::AppSlot;
 use super::bench::Bench;
 
 /// How the software renderer writes into the PSRAM framebuffer. (Rendering straight into the
@@ -74,22 +79,70 @@ struct Devices {
     touch: Gt911,
 }
 
-/// Lets the benchmark change the test screen; set once the UI exists.
-pub type VariantHook = Rc<RefCell<Option<Box<dyn Fn(i32)>>>>;
+/// Work other threads hand to the UI thread (`slint::invoke_from_event_loop`).
+type Jobs = Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>;
+
+struct Proxy(Jobs);
+
+impl EventLoopProxy for Proxy {
+    fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(&self, job: Box<dyn FnOnce() + Send>) -> Result<(), EventLoopError> {
+        self.0.lock().map_err(|_| EventLoopError::EventLoopTerminated)?.push_back(job);
+        Ok(())
+    }
+}
 
 pub struct EspPlatform {
     window: Rc<MinimalSoftwareWindow>,
-    variant_hook: VariantHook,
+    app: AppSlot,
+    jobs: Jobs,
     devices: RefCell<Devices>,
     stats: Rc<RefCell<Stats>>,
     start: Instant,
 }
 
 impl EspPlatform {
-    pub fn new(lcd: Lcd, touch: Gt911, stats: Rc<RefCell<Stats>>, variant_hook: VariantHook) -> Self {
+    pub fn new(lcd: Lcd, touch: Gt911, stats: Rc<RefCell<Stats>>, app: AppSlot) -> Self {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
         window.set_size(PhysicalSize::new(LCD_WIDTH as u32, LCD_HEIGHT as u32));
-        Self { window, variant_hook, devices: RefCell::new(Devices { lcd, touch }), stats, start: Instant::now() }
+        Self {
+            window,
+            app,
+            jobs: Jobs::default(),
+            devices: RefCell::new(Devices { lcd, touch }),
+            stats,
+            start: Instant::now(),
+        }
+    }
+
+    /// Runs what other threads queued, without holding the lock while running it.
+    fn run_jobs(&self) {
+        let jobs: Vec<_> = match self.jobs.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        for job in jobs {
+            job();
+        }
+    }
+
+    /// Whether a new touch should reach the UI (`false`: it only woke the screen).
+    fn touch_allowed(&self) -> bool {
+        self.app.borrow().upgrade().is_none_or(|app| app.touch())
+    }
+
+    /// Fills the transcript and opens it, for the scroll benchmark.
+    fn prepare_bench(&self) {
+        let Some(app) = self.app.borrow().upgrade() else { return };
+        for i in 0..100 {
+            let speaker = if i % 2 == 0 { Speaker::User } else { Speaker::Assistant };
+            let text = format!("Line {i}: the quick brown fox jumps over the lazy dog, then naps in the sun.");
+            app.handle(UiEvent::Said { speaker, text });
+        }
+        app.window().set_transcript_open(true);
     }
 }
 
@@ -107,6 +160,10 @@ impl Platform for EspPlatform {
 
     fn duration_since_start(&self) -> Duration {
         self.start.elapsed()
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(Proxy(self.jobs.clone())))
     }
 
     fn run_event_loop(&self) -> Result<(), PlatformError> {
@@ -127,25 +184,20 @@ impl Platform for EspPlatform {
         use crate::audio::{STAGE_AEC, STAGE_VAD, set_stages};
         let mut bench = cfg!(feature = "scroll-bench").then(|| {
             Bench::new(&[
-                (RenderMode::Lines, 0, "AFE full", || set_stages(STAGE_VAD | STAGE_AEC)),
-                (RenderMode::LinesOffloaded, 0, "AFE full", || set_stages(STAGE_VAD | STAGE_AEC)),
-                (RenderMode::LinesOffloaded, 0, "no VAD", || set_stages(STAGE_AEC)),
-                (RenderMode::LinesOffloaded, 0, "no VAD, no AEC", || set_stages(0)),
-                (RenderMode::Lines, 0, "no VAD, no AEC", || set_stages(0)),
-                (RenderMode::LinesOffloaded, 0, "AFE full", || set_stages(STAGE_VAD | STAGE_AEC)),
+                (RenderMode::LinesOffloaded, "WakeNet only", || set_stages(0)),
+                (RenderMode::Lines, "WakeNet only", || set_stages(0)),
+                (RenderMode::LinesOffloaded, "AFE full", || set_stages(STAGE_VAD | STAGE_AEC)),
             ])
         });
-        let set_variant = |v: i32| {
-            if let Some(hook) = self.variant_hook.borrow().as_ref() {
-                hook(v);
-            }
-        };
+        // A touch that woke the screen is swallowed until it is released.
+        let mut swallowing = false;
 
         loop {
+            self.run_jobs();
             slint::platform::update_timers_and_animations();
 
             if let Some(b) = &mut bench {
-                if let Some(event) = b.next(&mut mode, &set_variant) {
+                if let Some(event) = b.next(&mut mode, &|| self.prepare_bench()) {
                     self.window.dispatch_event_with_result(event)?;
                 }
                 if b.done() {
@@ -165,6 +217,18 @@ impl Platform for EspPlatform {
                             Some(WindowEvent::PointerReleased { position: last, button: PointerEventButton::Left })
                         }
                         _ => None,
+                    };
+                    let event = match event {
+                        Some(WindowEvent::PointerPressed { .. }) if !self.touch_allowed() => {
+                            swallowing = true;
+                            None
+                        }
+                        Some(WindowEvent::PointerReleased { .. }) if swallowing => {
+                            swallowing = false;
+                            None
+                        }
+                        _ if swallowing => None,
+                        event => event,
                     };
                     if let Some(event) = event {
                         let kind = match event {

@@ -1,16 +1,20 @@
-//! Audio (M0/S3 spike): capture → resample → AFE (AEC, VAD, WakeNet), and a playback thread.
-//! Wake words and voice activity are logged; a wake word plays a chime.
+//! Audio: capture → resample → AFE (AEC, VAD, WakeNet), and a playback thread. A wake word (or
+//! the microphone button) opens a listening window, shown on the conversation line; the agent
+//! that consumes the speech arrives in M2.
 
 mod afe;
 mod resample;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
+
+use voice_core::settings::Percent;
+use w7c_ui::{AssistantState, UiEvent, UiHandle};
 
 use crate::task::{Stack, spawn, stack_left};
 
@@ -39,8 +43,60 @@ pub fn set_stages(stages: u8) {
 /// Codec read size: 20 ms.
 const READ_FRAMES: usize = SAMPLE_RATE as usize / 50;
 
+/// How often the mic level goes to the UI while listening.
+const LEVEL_EVERY: Duration = Duration::from_millis(100);
+
+/// Requests from the UI thread to the speech thread.
+static LISTEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Peak mic level since the speech thread last read it (0..=i16::MAX).
+static MIC_PEAK: AtomicU32 = AtomicU32::new(0);
+
+// The Xtensa backend fails ("Undefined temporary symbol") on some atomic read-modify-write
+// operations (`swap`, `fetch_max`), so these use compare-exchange, which it handles.
+
+/// Clears `flag`, returning whether it was set.
+fn take(flag: &AtomicBool) -> bool {
+    flag.compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// Raises `MIC_PEAK` to at least `peak`.
+fn raise_peak(peak: u32) {
+    let mut current = MIC_PEAK.load(Ordering::Relaxed);
+    while peak > current {
+        match MIC_PEAK.compare_exchange_weak(current, peak, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Controls for the running audio threads.
+#[derive(Clone)]
+pub struct Audio {
+    codec: Arc<Codec>,
+}
+
+impl Audio {
+    pub fn set_volume(&self, volume: Percent) {
+        if let Err(e) = self.codec.set_volume(volume.get()) {
+            log::warn!("setting the volume: {e:#}");
+        }
+    }
+
+    /// Starts listening as if the wake word had been heard.
+    pub fn listen(&self) {
+        LISTEN_REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends listening (and, from M2, speaking).
+    pub fn stop(&self) {
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Starts capture, speech processing and playback. Plays a short sweep once as a speaker test.
-pub fn start(codec: Codec) -> Result<()> {
+pub fn start(codec: Codec, ui: UiHandle) -> Result<Audio> {
     let codec = Arc::new(codec);
     let afe = Arc::new(Afe::new()?);
     crate::internal_ram("AFE");
@@ -52,10 +108,10 @@ pub fn start(codec: Codec) -> Result<()> {
     spawn(c"capture", Core::Core0, 8, Stack::Internal(6 * 1024), move || capture(&c, &a))?;
     let a = afe.clone();
     let p = play.clone();
-    spawn(c"speech", Core::Core0, 7, Stack::Internal(6 * 1024), move || speech(&a, &p))?;
+    spawn(c"speech", Core::Core0, 7, Stack::Internal(6 * 1024), move || speech(&a, &p, ui))?;
 
     play.send(sweep(400.0, 1200.0, Duration::from_millis(300))).ok();
-    Ok(())
+    Ok(Audio { codec })
 }
 
 fn capture(codec: &Codec, afe: &Afe) {
@@ -85,6 +141,8 @@ fn capture(codec: &Codec, afe: &Afe) {
             ref_in.push(frame[1]);
         }
         levels.add(&mic_in, &ref_in, rx_overflows() - overflows_at_start);
+        let peak = mic_in.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        raise_peak(u32::from(peak));
         mic_rs.process(&mic_in, &mut mic_16k);
         ref_rs.process(&ref_in, &mut ref_16k);
 
@@ -102,7 +160,7 @@ fn capture(codec: &Codec, afe: &Afe) {
     }
 }
 
-fn speech(afe: &Afe, play: &Sender<Vec<i16>>) {
+fn speech(afe: &Afe, play: &Sender<Vec<i16>>, ui: UiHandle) {
     let mut speaking = false;
     let mut since = Instant::now();
     let mut wakes = 0u32;
@@ -111,6 +169,7 @@ fn speech(afe: &Afe, play: &Sender<Vec<i16>>) {
     let mut stages = STAGE_VAD | STAGE_AEC;
     let mut listening_until: Option<Instant> = None;
     let mut ring_free_min = 1f32;
+    let mut level_sent = Instant::now();
     loop {
         let wanted = STAGES.load(Ordering::Relaxed);
         if wanted != stages {
@@ -130,19 +189,35 @@ fn speech(afe: &Afe, play: &Sender<Vec<i16>>) {
             ));
             ring_free_min = 1.0;
         }
-        if frame.wake_word {
+        let requested = take(&LISTEN_REQUESTED);
+        if frame.wake_word || requested {
             wakes += 1;
-            log::warn!("WAKE WORD #{wakes}: listening");
+            log::info!("{} #{wakes}: listening", if requested { "talk button" } else { "wake word" });
             play.send(chime()).ok();
+            if listening_until.is_none() {
+                ui.send(UiEvent::Assistant(AssistantState::Listening));
+            }
             listening_until = Some(Instant::now() + LISTEN_FOR);
             STAGES.store(STAGE_VAD | STAGE_AEC, Ordering::Relaxed);
         }
+        let stop = take(&STOP_REQUESTED);
         match listening_until {
+            Some(_) if stop => listening_until = Some(Instant::now()),
             Some(_) if frame.speech => listening_until = Some(Instant::now() + LISTEN_FOR),
-            Some(until) if Instant::now() > until => {
+            _ => {}
+        }
+        match listening_until {
+            Some(until) if Instant::now() >= until => {
                 log::info!("listening ended");
                 listening_until = None;
                 STAGES.store(0, Ordering::Relaxed);
+                ui.send(UiEvent::Assistant(AssistantState::Idle));
+            }
+            Some(_) if level_sent.elapsed() >= LEVEL_EVERY => {
+                level_sent = Instant::now();
+                let peak = MIC_PEAK.load(Ordering::Relaxed);
+                MIC_PEAK.store(0, Ordering::Relaxed);
+                ui.send(UiEvent::MicLevel(peak as f32 / f32::from(i16::MAX)));
             }
             _ => {}
         }

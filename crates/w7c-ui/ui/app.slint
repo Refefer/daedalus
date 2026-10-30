@@ -27,11 +27,18 @@ export component AppWindow inherits Window {
     in property <[TranscriptEntry]> transcript;
     in-out property <bool> transcript-open;
 
+    // The software renderer draws everything under an opaque layer too, so layers that are
+    // fully covered are hidden: scrolling the transcript would otherwise redraw the canvas.
+    // A full-screen screen (settings, setup) is open.
+    property <bool> covered: root.screen != Screen.home;
+    property <bool> sheet-covers: transcript.y <= Theme.bar-height;
+
     GlyphCoverage { }
 
     TopBar {
         y: 0;
         width: root.width;
+        visible: !root.covered;
     }
 
     Canvas {
@@ -39,22 +46,24 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;
         rows: root.rows;
+        visible: !root.covered && !root.sheet-covers;
     }
 
     ConversationLine {
         y: root.height - self.height;
         width: root.width;
+        visible: !root.covered && !root.sheet-covers;
         swipe-up => {
             root.transcript-open = true;
         }
     }
 
-    TranscriptSheet {
+    transcript := TranscriptSheet {
         x: 0;
         y: root.transcript-open ? Theme.bar-height : root.height;
         width: root.width;
         height: root.height - Theme.bar-height;
-        visible: self.y < root.height;
+        visible: self.y < root.height && !root.covered;
         entries: root.transcript;
         close => {
             root.transcript-open = false;

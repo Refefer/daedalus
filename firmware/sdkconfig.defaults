@@ -81,3 +81,13 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 # ESP-IDF's C code (drivers, codecs, heap) at -O2 rather than the -Og debug default
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# M1: settings in NVS, network time, the Wi-Fi setup page.
+# PHY calibration data would be written to NVS from the network thread, whose stack is in
+# PSRAM (flash writes need internal-RAM stacks); calibrate on every boot instead.
+CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE=n
+# Use the NTP server the DHCP server announces (SNTP server 0) before the configured one (1).
+CONFIG_LWIP_DHCP_GET_NTP_SRV=y
+CONFIG_LWIP_SNTP_MAX_SERVERS=2
+# Phones' captive-portal probes carry long headers.
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
