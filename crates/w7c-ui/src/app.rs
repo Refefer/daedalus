@@ -10,7 +10,7 @@ use voice_core::display_text::sanitize;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
-use crate::events::{SetupStatus, UiEvent, WifiStatus};
+use crate::events::{SetupStatus, UiEvent, WebStatus, WifiStatus};
 use crate::scene_view::{self, Shown};
 use crate::{
     AppWindow, AssistantState, CanvasActions, Clock, ItemData, NetworkRow, Screen, SettingsModel, Setup, Speaker, Status,
@@ -40,6 +40,7 @@ pub enum Change {
     TimeZone,
     HourFormat,
     ForgetNetwork(Ssid),
+    WebEnabled,
 }
 
 /// What happened to a widget the agent put on screen.
@@ -62,6 +63,8 @@ pub trait Backend {
     fn settings_changed(&self, settings: &Settings, change: Change);
     fn start_setup(&self);
     fn cancel_setup(&self);
+    /// Replaces the web page's access code (signing out every browser).
+    fn new_web_token(&self);
     /// The microphone button: start listening.
     fn talk(&self);
     /// Stop speaking or listening.
@@ -240,6 +243,7 @@ impl App {
                     self.render_scene();
                 }
             }
+            UiEvent::Web(status) => self.apply_web(status),
             UiEvent::About(rows) => {
                 let rows: Vec<ItemData> = rows
                     .into_iter()
@@ -450,7 +454,37 @@ impl App {
             }
         });
         model.on_add_network(on(|app| app.backend.start_setup()));
+        let weak = Rc::downgrade(self);
+        model.on_web_enabled_changed(move |enabled| {
+            if let Some(app) = weak.upgrade() {
+                app.change(Change::WebEnabled, |s| s.web.enabled = enabled);
+            }
+        });
+        model.on_web_new_token(on(|app| app.backend.new_web_token()));
         self.window.global::<Setup>().on_cancel(on(|app| app.backend.cancel_setup()));
+    }
+
+    fn apply_web(&self, status: WebStatus) {
+        let model = self.window.global::<SettingsModel>();
+        let (serving, text) = match &status {
+            WebStatus::Disabled => (false, "Off. Settings, recordings and questions from a browser are unavailable."),
+            WebStatus::Offline => (false, "Waiting for Wi-Fi."),
+            WebStatus::Serving { .. } => (true, "Open the address in a browser on the same network."),
+        };
+        model.set_web_serving(serving);
+        model.set_web_status(text.into());
+        if let WebStatus::Serving { url, ip_url, token, fingerprint } = status {
+            let plain_token: String = token.chars().filter(|c| *c != '-').collect();
+            model.set_web_qr(crate::qr::image(&format!("{url}/#token={plain_token}"), 180));
+            model.set_web_url(url.into());
+            model.set_web_ip_url(ip_url.into());
+            model.set_web_token(token.into());
+            // Browsers show the whole fingerprint; its start is enough to compare.
+            let short: String = fingerprint.split(':').take(8).collect::<Vec<_>>().join(":");
+            model.set_web_fingerprint(format!("{short}…").into());
+        } else {
+            model.set_web_revealed(false);
+        }
     }
 
     fn change(&self, change: Change, edit: impl FnOnce(&mut Settings)) {
@@ -484,6 +518,7 @@ impl App {
         model.set_zone(zone.map_or(-1, |i| i as i32));
         model.set_zone_custom(settings.time.tz.as_str().into());
         model.set_hour_format(i32::from(!settings.time.clock_24h));
+        model.set_web_enabled(settings.web.enabled);
 
         let a = &settings.assistant;
         let or_unset = |v: Option<&str>| SharedString::from(v.unwrap_or("Not set"));

@@ -446,68 +446,58 @@ impl From<StopList> for Vec<String> {
     }
 }
 
-/// Seconds to wait for the chat server (connect, first token, between chunks): 5–300.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u16", into = "u16")]
-pub struct TimeoutSecs(u16);
+/// Defines an integer newtype limited to `MIN..=MAX`, with a default, validated on every
+/// construction path (serde included).
+macro_rules! bounded {
+    ($(#[$meta:meta])* $name:ident($int:ty), $min:literal..=$max:literal, default $default:literal, $message:literal) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(try_from = "u64", into = "u64")]
+        pub struct $name($int);
 
-impl TimeoutSecs {
-    pub fn get(self) -> u16 {
-        self.0
-    }
+        impl $name {
+            pub const MIN: $int = $min;
+            pub const MAX: $int = $max;
+
+            pub fn get(self) -> $int {
+                self.0
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self($default)
+            }
+        }
+
+        impl TryFrom<u64> for $name {
+            type Error = Invalid;
+            fn try_from(value: u64) -> Result<Self, Invalid> {
+                match <$int>::try_from(value) {
+                    Ok(v) if (Self::MIN..=Self::MAX).contains(&v) => Ok(Self(v)),
+                    _ => invalid($message),
+                }
+            }
+        }
+
+        impl From<$name> for u64 {
+            fn from(value: $name) -> u64 {
+                value.0.into()
+            }
+        }
+    };
 }
 
-impl Default for TimeoutSecs {
-    fn default() -> Self {
-        Self(60)
-    }
-}
+bounded!(
+    /// Seconds to wait for the chat server (connect, first token, between chunks).
+    TimeoutSecs(u16), 5..=300, default 60, "a timeout must be 5–300 seconds"
+);
 
-impl TryFrom<u16> for TimeoutSecs {
-    type Error = Invalid;
-    fn try_from(value: u16) -> Result<Self, Invalid> {
-        if (5..=300).contains(&value) { Ok(Self(value)) } else { invalid("a timeout must be 5–300 seconds") }
-    }
-}
-
-impl From<TimeoutSecs> for u16 {
-    fn from(value: TimeoutSecs) -> u16 {
-        value.0
-    }
-}
-
-/// How many model rounds in one turn may call tools: 0–16 (default 6). One more round, offered
-/// no tools, makes the model answer in words; 0 turns tools off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-pub struct ToolRounds(u8);
-
-impl ToolRounds {
-    pub const MAX: u8 = 16;
-
-    pub fn get(self) -> u8 {
-        self.0
-    }
-}
-
-impl Default for ToolRounds {
-    fn default() -> Self {
-        Self(6)
-    }
-}
-
-impl TryFrom<u8> for ToolRounds {
-    type Error = Invalid;
-    fn try_from(value: u8) -> Result<Self, Invalid> {
-        if value <= Self::MAX { Ok(Self(value)) } else { invalid("tool rounds must be 0–16") }
-    }
-}
-
-impl From<ToolRounds> for u8 {
-    fn from(value: ToolRounds) -> u8 {
-        value.0
-    }
-}
+bounded!(
+    /// How many model rounds in one turn may call tools. One more round, offered no tools, makes
+    /// the model answer in words; 0 turns tools off.
+    ToolRounds(u8), 0..=16, default 6, "tool rounds must be 0–16"
+);
 
 /// Request options for chat completions. Unset options are left out of the request, so the
 /// server's defaults apply.
@@ -689,6 +679,50 @@ impl Default for Time {
     }
 }
 
+/// The device's web page (settings, recordings, questions), over HTTPS with a token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Web {
+    pub enabled: bool,
+}
+
+impl Default for Web {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// What the wake word does while a recording or note taking runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeWhileRecording {
+    /// Answer as usual; the exchange is recorded and noted like everything else.
+    #[default]
+    Answer,
+    /// Answer; the audio is recorded but the exchange is left out of the notes.
+    AnswerUnnoted,
+    /// Don't answer (tap the microphone to talk).
+    Ignore,
+}
+
+bounded!(
+    /// Longest recording before it stops by itself, in hours.
+    RecordingHours(u8), 1..=12, default 4, "a recording limit must be 1–12 hours"
+);
+
+bounded!(
+    /// How often the note taker updates the notes, in seconds of new conversation.
+    NotesInterval(u16), 30..=600, default 90, "notes must update every 30–600 seconds"
+);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Recording {
+    pub wake_word: WakeWhileRecording,
+    pub max_hours: RecordingHours,
+    pub notes_every_s: NotesInterval,
+}
+
 /// Named time zones offered on the device, as (name, POSIX TZ). Any other zone can be entered
 /// as a TZ string from the LAN settings page.
 pub const TIME_ZONES: &[(&str, &str)] = &[
@@ -745,6 +779,8 @@ pub struct Settings {
     pub display: Display,
     pub audio: Audio,
     pub time: Time,
+    pub web: Web,
+    pub recording: Recording,
 }
 
 /// The stored form: the version plus each section.
@@ -757,6 +793,8 @@ struct Stored<'a> {
     display: &'a Display,
     audio: &'a Audio,
     time: &'a Time,
+    web: &'a Web,
+    recording: &'a Recording,
 }
 
 /// Why stored settings couldn't be used at all.
@@ -793,6 +831,8 @@ impl Settings {
             display: &self.display,
             audio: &self.audio,
             time: &self.time,
+            web: &self.web,
+            recording: &self.recording,
         })
         .expect("settings always serialise")
     }
@@ -842,8 +882,62 @@ impl Settings {
             display: take("display", section("display"), &mut warnings),
             audio: take("audio", section("audio"), &mut warnings),
             time: take("time", section("time"), &mut warnings),
+            web: take("web", section("web"), &mut warnings),
+            recording: take("recording", section("recording"), &mut warnings),
         };
         Ok((settings, warnings))
+    }
+
+    /// Parses a whole settings document (from the web page), rejecting it if anything is
+    /// invalid, with the path of the first problem: `assistant.base_url: a URL must ...`.
+    /// Missing sections and fields take their defaults; unknown ones are errors.
+    pub fn from_json_strict(bytes: &[u8]) -> Result<Settings, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Document {
+            #[serde(default)]
+            version: Option<u32>,
+            #[serde(default)]
+            wifi: WifiNetworks,
+            #[serde(default)]
+            assistant: Assistant,
+            #[serde(default)]
+            mcp: McpServers,
+            #[serde(default)]
+            display: Display,
+            #[serde(default)]
+            audio: Audio,
+            #[serde(default)]
+            time: Time,
+            #[serde(default)]
+            web: Web,
+            #[serde(default)]
+            recording: Recording,
+        }
+        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+        let doc: Document = serde_path_to_error::deserialize(&mut deserializer).map_err(|e| {
+            let path = e.path().to_string();
+            let mut message = e.into_inner().to_string();
+            // serde_json appends " at line L column C"; the path says where.
+            if let Some(at) = message.rfind(" at line ") {
+                message.truncate(at);
+            }
+            if path.is_empty() || path == "." { message } else { format!("{path}: {message}") }
+        })?;
+        deserializer.end().map_err(|_| "trailing characters after the settings".to_string())?;
+        if doc.version.is_some_and(|v| v > VERSION) {
+            return Err(format!("settings version {} is newer than this firmware", doc.version.unwrap_or(0)));
+        }
+        Ok(Settings {
+            wifi: doc.wifi,
+            assistant: doc.assistant,
+            mcp: doc.mcp,
+            display: doc.display,
+            audio: doc.audio,
+            time: doc.time,
+            web: doc.web,
+            recording: doc.recording,
+        })
     }
 }
 

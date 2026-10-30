@@ -1,0 +1,450 @@
+//! Settings as the device's web page sees them: secrets masked on the way out and kept when the
+//! mask comes back, and a schema the page renders its form from.
+//!
+//! The schema is a hand-written table next to the types it describes; a test checks that it
+//! covers exactly the fields `Settings` serialises, so adding a field without describing it
+//! fails the build's tests.
+
+use serde_json::{Value, json};
+
+use crate::settings::{
+    NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
+};
+
+/// What a set secret looks like on the page; posting it back keeps the stored value.
+pub const MASK: &str = "****";
+
+/// The settings with every secret replaced by [`MASK`] (or left empty/null when unset).
+pub fn redacted(settings: &Settings) -> Value {
+    let mut value: Value = serde_json::from_str(&settings.to_json()).expect("settings serialise to JSON");
+    let mask = |v: &mut Value| {
+        if v.as_str().is_some_and(|s| !s.is_empty()) {
+            *v = MASK.into();
+        }
+    };
+    if let Some(key) = value.pointer_mut("/assistant/api_key") {
+        mask(key);
+    }
+    for (list, key) in [("wifi", "password"), ("mcp", "token")] {
+        for item in value.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(secret) = item.get_mut(key) {
+                mask(secret);
+            }
+        }
+    }
+    value
+}
+
+/// Restores secrets in a posted settings document: [`MASK`] keeps the stored value (Wi-Fi
+/// passwords matched by SSID, MCP tokens by server name), an empty key or token clears it, and
+/// anything else is the new value. Runs before validation, so the mask never meets it.
+pub fn merge_secrets(posted: &mut Value, current: &Settings) -> Result<(), String> {
+    if !posted.is_object() {
+        return Err("settings must be a JSON object".into());
+    }
+    if let Some(api_key) = posted.pointer_mut("/assistant/api_key") {
+        if api_key.as_str() == Some(MASK) {
+            *api_key = current.assistant.api_key.as_ref().map_or(Value::Null, |k| k.as_str().into());
+        } else if api_key.as_str() == Some("") {
+            *api_key = Value::Null;
+        }
+    }
+    if let Some(wifi) = posted.get_mut("wifi").and_then(Value::as_array_mut) {
+        for (i, network) in wifi.iter_mut().enumerate() {
+            if network["password"].as_str() != Some(MASK) {
+                continue;
+            }
+            let ssid = network["ssid"].as_str().unwrap_or_default();
+            let saved = current.wifi.iter().find(|n| n.ssid.as_str() == ssid);
+            let Some(saved) = saved else {
+                return Err(format!("wifi[{i}].password: enter the password for {ssid:?}"));
+            };
+            network["password"] = saved.password.as_str().into(); // an object: it has "password"
+        }
+    }
+    if let Some(servers) = posted.get_mut("mcp").and_then(Value::as_array_mut) {
+        for (i, server) in servers.iter_mut().enumerate() {
+            let Some(token) = server.get_mut("token") else { continue };
+            if token.as_str() == Some("") {
+                *token = Value::Null;
+            } else if token.as_str() == Some(MASK) {
+                let name = server["name"].as_str().unwrap_or_default().to_owned();
+                let saved = current.mcp.iter().find(|s| s.name.as_str() == name).and_then(|s| s.token.as_ref());
+                let Some(saved) = saved else {
+                    return Err(format!("mcp[{i}].token: enter the token for {name:?}"));
+                };
+                server["token"] = saved.as_str().into(); // an object: it has "token"
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One setting (or group of settings) in the schema.
+#[derive(Debug)]
+pub struct Field {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
+    /// May be left empty (stored as null; the server's or device's default applies).
+    pub optional: bool,
+    pub help: &'static str,
+}
+
+#[derive(Debug)]
+pub enum Kind {
+    Bool,
+    Int { min: i64, max: i64, unit: &'static str },
+    Number { min: f64, max: f64, step: f64 },
+    /// One of these (value, label) pairs.
+    Choice(&'static [(&'static str, &'static str)]),
+    /// Free text; `suggestions` are (label, value) pairs offered alongside.
+    Text { max: usize, multiline: bool, suggestions: &'static [(&'static str, &'static str)] },
+    /// Shown masked; see [`MASK`].
+    Secret,
+    Strings { max_items: usize },
+    /// A JSON object, edited as text.
+    Json,
+    Object(&'static [Field]),
+    List { max_items: usize, fields: &'static [Field] },
+}
+
+const fn field(key: &'static str, label: &'static str, kind: Kind) -> Field {
+    Field { key, label, kind, optional: false, help: "" }
+}
+
+const fn optional(key: &'static str, label: &'static str, kind: Kind, help: &'static str) -> Field {
+    Field { key, label, kind, optional: true, help }
+}
+
+const fn helped(key: &'static str, label: &'static str, kind: Kind, help: &'static str) -> Field {
+    Field { key, label, kind, optional: false, help }
+}
+
+const fn text(max: usize) -> Kind {
+    Kind::Text { max, multiline: false, suggestions: &[] }
+}
+
+const fn int(min: i64, max: i64, unit: &'static str) -> Kind {
+    Kind::Int { min, max, unit }
+}
+
+/// Every setting, section by section, in the order the page shows them.
+pub const SCHEMA: &[Field] = &[
+    field(
+        "assistant",
+        "Assistant",
+        Kind::Object(&[
+            optional("base_url", "Endpoint", text(256), "OpenAI-compatible base URL, including /v1"),
+            optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
+            optional("chat_model", "Chat model", text(128), ""),
+            optional("stt_model", "Speech-to-text model", text(128), "Empty: the server's default"),
+            optional("tts_model", "Text-to-speech model", text(128), "Empty: the server's default"),
+            optional("voice", "Voice", text(128), "Empty: the server's default"),
+            optional(
+                "system_prompt",
+                "System prompt",
+                Kind::Text { max: 4096, multiline: true, suggestions: &[] },
+                "Empty: the built-in prompt",
+            ),
+            field(
+                "chat",
+                "Chat options",
+                Kind::Object(&[
+                    optional("temperature", "Temperature", Kind::Number { min: 0.0, max: 2.0, step: 0.01 }, ""),
+                    optional("top_p", "Top-p", Kind::Number { min: 0.0, max: 1.0, step: 0.01 }, ""),
+                    optional("max_tokens", "Max tokens", int(1, u32::MAX as i64, ""), ""),
+                    field(
+                        "thinking",
+                        "Thinking",
+                        Kind::Choice(&[("default", "Server default"), ("on", "On"), ("off", "Off")]),
+                    ),
+                    optional(
+                        "reasoning_effort",
+                        "Reasoning effort",
+                        Kind::Choice(&[("low", "Low"), ("medium", "Medium"), ("high", "High")]),
+                        "Not sent while thinking is off",
+                    ),
+                    helped("stop", "Stop sequences", Kind::Strings { max_items: 4 }, ""),
+                    optional(
+                        "chat_template_kwargs",
+                        "Chat template arguments",
+                        Kind::Json,
+                        "Thinking on/off overrides enable_thinking",
+                    ),
+                    optional(
+                        "extra_params",
+                        "Extra request fields",
+                        Kind::Json,
+                        "Merged into every request last, e.g. {\"top_k\": 20}",
+                    ),
+                    field(
+                        "timeout_s",
+                        "Server timeout",
+                        int(TimeoutSecs::MIN as i64, TimeoutSecs::MAX as i64, "s"),
+                    ),
+                    helped(
+                        "max_tool_rounds",
+                        "Tool rounds per turn",
+                        int(ToolRounds::MIN as i64, ToolRounds::MAX as i64, ""),
+                        "0 turns tools off",
+                    ),
+                ]),
+            ),
+        ]),
+    ),
+    field(
+        "display",
+        "Display",
+        Kind::Object(&[
+            field("brightness", "Brightness", int(0, 100, "%")),
+            field("theme", "Theme", Kind::Choice(&[("dark", "Dark"), ("light", "Light")])),
+            helped(
+                "sleep_after",
+                "Screen sleep",
+                int(0, SleepAfter::MAX_MINUTES as i64, "min"),
+                "0: never",
+            ),
+        ]),
+    ),
+    field("audio", "Audio", Kind::Object(&[field("volume", "Volume", int(0, 100, "%"))])),
+    field(
+        "time",
+        "Time",
+        Kind::Object(&[
+            helped(
+                "tz",
+                "Time zone",
+                Kind::Text { max: 64, multiline: false, suggestions: TIME_ZONES },
+                "A POSIX TZ string",
+            ),
+            helped("ntp_server", "Time server", text(253), "Used alongside the one your router announces"),
+            field("clock_24h", "24-hour clock", Kind::Bool),
+        ]),
+    ),
+    field(
+        "recording",
+        "Recording and notes",
+        Kind::Object(&[
+            field(
+                "wake_word",
+                "Wake word while recording",
+                Kind::Choice(&[
+                    ("answer", "Answer"),
+                    ("answer_unnoted", "Answer, leave it out of the notes"),
+                    ("ignore", "Ignore"),
+                ]),
+            ),
+            field(
+                "max_hours",
+                "Longest recording",
+                int(RecordingHours::MIN as i64, RecordingHours::MAX as i64, "h"),
+            ),
+            field(
+                "notes_every_s",
+                "Update notes every",
+                int(NotesInterval::MIN as i64, NotesInterval::MAX as i64, "s"),
+            ),
+        ]),
+    ),
+    field(
+        "wifi",
+        "Wi-Fi networks",
+        Kind::List {
+            max_items: WifiNetworks::MAX,
+            fields: &[
+                field("ssid", "Network name", text(32)),
+                helped("password", "Password", Kind::Secret, "Empty for an open network"),
+            ],
+        },
+    ),
+    field(
+        "mcp",
+        "MCP servers",
+        Kind::List {
+            max_items: 8,
+            fields: &[
+                helped("name", "Name", text(32), "a-z, 0-9, _ and -"),
+                field("url", "URL", text(256)),
+                optional("token", "Token", Kind::Secret, ""),
+                field("enabled", "Enabled", Kind::Bool),
+            ],
+        },
+    ),
+    field(
+        "web",
+        "Web page",
+        Kind::Object(&[helped(
+            "enabled",
+            "Serve this page",
+            Kind::Bool,
+            "Turning it off closes this page; turn it back on in Settings on the device",
+        )]),
+    ),
+];
+
+impl Field {
+    fn to_json(&self) -> Value {
+        let mut out = json!({ "key": self.key, "label": self.label });
+        if self.optional {
+            out["optional"] = true.into();
+        }
+        if !self.help.is_empty() {
+            out["help"] = self.help.into();
+        }
+        let pairs = |pairs: &[(&str, &str)], value_first: bool| -> Value {
+            pairs
+                .iter()
+                .map(|(a, b)| if value_first { json!({"value": a, "label": b}) } else { json!({"label": a, "value": b}) })
+                .collect()
+        };
+        match &self.kind {
+            Kind::Bool => out["type"] = "bool".into(),
+            Kind::Int { min, max, unit } => {
+                out["type"] = "int".into();
+                out["min"] = (*min).into();
+                out["max"] = (*max).into();
+                if !unit.is_empty() {
+                    out["unit"] = (*unit).into();
+                }
+            }
+            Kind::Number { min, max, step } => {
+                out["type"] = "number".into();
+                out["min"] = (*min).into();
+                out["max"] = (*max).into();
+                out["step"] = (*step).into();
+            }
+            Kind::Choice(options) => {
+                out["type"] = "choice".into();
+                out["options"] = pairs(options, true);
+            }
+            Kind::Text { max, multiline, suggestions } => {
+                out["type"] = if *multiline { "textarea" } else { "text" }.into();
+                out["max"] = (*max).into();
+                if !suggestions.is_empty() {
+                    out["suggestions"] = pairs(suggestions, false);
+                }
+            }
+            Kind::Secret => out["type"] = "secret".into(),
+            Kind::Strings { max_items } => {
+                out["type"] = "strings".into();
+                out["max_items"] = (*max_items).into();
+            }
+            Kind::Json => out["type"] = "json".into(),
+            Kind::Object(fields) => {
+                out["type"] = "object".into();
+                out["fields"] = fields.iter().map(Field::to_json).collect();
+            }
+            Kind::List { max_items, fields } => {
+                out["type"] = "list".into();
+                out["max_items"] = (*max_items).into();
+                out["fields"] = fields.iter().map(Field::to_json).collect();
+            }
+        }
+        out
+    }
+}
+
+/// The schema as JSON for the page: `{ "mask": "****", "sections": [field, ...] }`.
+pub fn schema() -> Value {
+    json!({ "mask": MASK, "sections": SCHEMA.iter().map(Field::to_json).collect::<Vec<_>>() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{McpServer, Secret, WifiNetwork};
+
+    fn sample() -> Settings {
+        let mut s = Settings::default();
+        s.wifi.add(WifiNetwork { ssid: "home".try_into().unwrap(), password: "correct horse".try_into().unwrap() });
+        s.wifi.add(WifiNetwork { ssid: "cafe".try_into().unwrap(), password: "".try_into().unwrap() });
+        s.assistant.api_key = Some(Secret::try_from("sk-123").unwrap());
+        s.mcp = vec![McpServer {
+            name: "home".try_into().unwrap(),
+            url: "http://h:1".try_into().unwrap(),
+            token: Some("tok".try_into().unwrap()),
+            enabled: true,
+        }]
+        .try_into()
+        .unwrap();
+        s
+    }
+
+    #[test]
+    fn redaction_hides_secrets_and_keeps_shape() {
+        let v = redacted(&sample());
+        let text = v.to_string();
+        assert!(!text.contains("correct horse") && !text.contains("sk-123") && !text.contains("\"tok\""));
+        assert_eq!(v["assistant"]["api_key"], MASK);
+        assert_eq!(v["wifi"][1]["password"], MASK);
+        assert_eq!(v["wifi"][0]["password"], "", "open network stays empty");
+        assert_eq!(v["mcp"][0]["token"], MASK);
+        // Round trip: posting the redacted document back changes nothing.
+        let mut posted = v.clone();
+        merge_secrets(&mut posted, &sample()).unwrap();
+        let back = Settings::from_json_strict(posted.to_string().as_bytes()).unwrap();
+        assert_eq!(back, sample());
+    }
+
+    #[test]
+    fn merge_replaces_clears_and_requires_new_passwords() {
+        let current = sample();
+        let mut v = redacted(&current);
+        v["assistant"]["api_key"] = "".into();
+        v["mcp"][0]["token"] = "new-token".into();
+        v["wifi"][1]["password"] = "a new password".into();
+        merge_secrets(&mut v, &current).unwrap();
+        let s = Settings::from_json_strict(v.to_string().as_bytes()).unwrap();
+        assert_eq!(s.assistant.api_key, None);
+        assert_eq!(s.mcp.iter().next().unwrap().token.as_ref().unwrap().as_str(), "new-token");
+        assert_eq!(s.wifi.iter().nth(1).unwrap().password.as_str(), "a new password");
+
+        let mut v = redacted(&current);
+        v["wifi"][1]["ssid"] = "elsewhere".into();
+        assert_eq!(merge_secrets(&mut v, &current).unwrap_err(), "wifi[1].password: enter the password for \"elsewhere\"");
+    }
+
+    #[test]
+    fn strict_parse_names_the_path() {
+        let err = Settings::from_json_strict(br#"{"assistant":{"base_url":"ftp://x"}}"#).unwrap_err();
+        assert_eq!(err, "assistant.base_url: a URL must start with http:// or https://");
+        let err = Settings::from_json_strict(br#"{"display":{"brightness":120}}"#).unwrap_err();
+        assert!(err.starts_with("display.brightness: "), "{err}");
+        let err = Settings::from_json_strict(br#"{"display":{"colour":1}}"#).unwrap_err();
+        assert!(err.starts_with("display.colour: unknown field `colour`"), "{err}");
+        assert!(Settings::from_json_strict(br#"{"version":99}"#).is_err());
+        assert!(merge_secrets(&mut json!([1]), &Settings::default()).is_err());
+        assert_eq!(Settings::from_json_strict(b"{}").unwrap(), Settings::default());
+    }
+
+    /// The schema describes exactly the fields `Settings` serialises.
+    #[test]
+    fn schema_covers_every_setting() {
+        fn check(path: &str, value: &Value, fields: &[Field]) {
+            let object = value.as_object().unwrap_or_else(|| panic!("{path} is not an object"));
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).filter(|k| *k != "version").collect();
+            let mut described: Vec<&str> = fields.iter().map(|f| f.key).collect();
+            keys.sort_unstable();
+            described.sort_unstable();
+            assert_eq!(keys, described, "fields of {path}");
+            for f in fields {
+                let child = &object[f.key];
+                match &f.kind {
+                    Kind::Object(inner) => check(&format!("{path}.{}", f.key), child, inner),
+                    Kind::List { fields: inner, .. } => {
+                        let items = child.as_array().unwrap();
+                        assert!(!items.is_empty(), "sample has no {path}.{}", f.key);
+                        for item in items {
+                            check(&format!("{path}.{}[]", f.key), item, inner);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let value: Value = serde_json::from_str(&sample().to_json()).unwrap();
+        check("settings", &value, SCHEMA);
+        assert_eq!(schema()["sections"].as_array().unwrap().len(), SCHEMA.len());
+    }
+}

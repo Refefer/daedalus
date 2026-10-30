@@ -9,5 +9,7 @@ pub mod portal;
 pub mod prompt;
 pub mod scene;
 pub mod settings;
+pub mod settings_web;
 pub mod sse;
 pub mod text;
+pub mod web;

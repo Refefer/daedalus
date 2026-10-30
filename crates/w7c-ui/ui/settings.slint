@@ -3,7 +3,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Clock, ItemData } from "canvas.slint";
-import { Button, IconButton, Segmented, Slider } from "controls.slint";
+import { Button, IconButton, Segmented, Slider, Switch } from "controls.slint";
 import { ListView } from "std-widgets.slint";
 
 export struct NetworkRow {
@@ -28,6 +28,16 @@ export global SettingsModel {
     in property <[NetworkRow]> networks;
     in property <[ItemData]> assistant;
     in property <[ItemData]> about;
+    // The web page: on/off, and while serving, its address and access token.
+    in-out property <bool> web-enabled: true;
+    in property <bool> web-serving;
+    in property <string> web-status;
+    in property <string> web-url;
+    in property <string> web-ip-url;
+    in property <string> web-token;
+    in property <string> web-fingerprint;
+    in property <image> web-qr;
+    in-out property <bool> web-revealed;
 
     callback brightness-changed(float);
     callback brightness-done(float);
@@ -38,6 +48,8 @@ export global SettingsModel {
     callback hour-format-chosen(int);
     callback forget-network(string);
     callback add-network();
+    callback web-enabled-changed(bool);
+    callback web-new-token();
     callback close();
 }
 
@@ -154,7 +166,7 @@ export component SettingsScreen inherits Rectangle {
                 width: 200px;
                 spacing: 4px;
                 alignment: start;
-                for name[i] in ["Display", "Sound", "Time", "Wi-Fi", "Assistant", "About"]: NavItem {
+                for name[i] in ["Display", "Sound", "Time", "Wi-Fi", "Assistant", "Web page", "About"]: NavItem {
                     text: name;
                     selected: SettingsModel.section == i;
                     clicked => {
@@ -375,7 +387,7 @@ export component SettingsScreen inherits Rectangle {
                     }
 
                     Text {
-                        text: "The assistant's endpoint and models are set from the LAN settings page.";
+                        text: "The assistant's endpoint and models are set from the web page (Settings → Web page).";
                         font-size: 14px;
                         color: Theme.text-dim;
                         wrap: word-wrap;
@@ -383,6 +395,104 @@ export component SettingsScreen inherits Rectangle {
                 }
 
                 if SettingsModel.section == 5: VerticalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Group {
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: "Serve the web page";
+                                font-size: 18px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Switch {
+                                on: SettingsModel.web-enabled;
+                                toggled(on) => {
+                                    SettingsModel.web-enabled = on;
+                                    SettingsModel.web-enabled-changed(on);
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: SettingsModel.web-status;
+                            font-size: 14px;
+                            color: Theme.text-dim;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if SettingsModel.web-serving: Group {
+                        HorizontalLayout {
+                            spacing: 16px;
+                            if SettingsModel.web-revealed: Rectangle {
+                                background: #ffffff;
+                                border-radius: 12px;
+                                width: web-qr-image.width + 24px;
+                                height: web-qr-image.height + 24px;
+                                web-qr-image := Image {
+                                    source: SettingsModel.web-qr;
+                                    image-rendering: pixelated;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                horizontal-stretch: 1;
+                                for row in [
+                                    { text: "Address", detail: SettingsModel.web-url + "  or  " + SettingsModel.web-ip-url },
+                                    { text: "Access code", detail: SettingsModel.web-revealed ? SettingsModel.web-token : "Hidden" },
+                                    { text: "Certificate fingerprint", detail: SettingsModel.web-fingerprint },
+                                ]: VerticalLayout {
+                                    Text {
+                                        text: row.text;
+                                        font-size: 14px;
+                                        color: Theme.text-dim;
+                                    }
+
+                                    Text {
+                                        text: row.detail;
+                                        font-size: 18px;
+                                        color: Theme.text;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                Text {
+                                    text: SettingsModel.web-revealed ? "Scan to open the page signed in. The browser warns about the certificate once." : "Show the access code to sign in a browser.";
+                                    font-size: 14px;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    Button {
+                                        text: SettingsModel.web-revealed ? "Hide" : "Show access code";
+                                        primary: false;
+                                        clicked => {
+                                            SettingsModel.web-revealed = !SettingsModel.web-revealed;
+                                        }
+                                    }
+
+                                    Button {
+                                        text: "New code";
+                                        primary: false;
+                                        clicked => {
+                                            SettingsModel.web-new-token();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if SettingsModel.section == 6: VerticalLayout {
                     alignment: start;
                     Group {
                         InfoRows {

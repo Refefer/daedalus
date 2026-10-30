@@ -50,6 +50,26 @@ pub enum SetupStatus {
     Closed,
 }
 
+/// The device's web page (settings, recordings, questions).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WebStatus {
+    /// Turned off in settings.
+    #[default]
+    Disabled,
+    /// On, waiting for Wi-Fi.
+    Offline,
+    Serving {
+        /// `https://w7c-xxxx.local`
+        url: String,
+        /// `https://192.168.1.23`
+        ip_url: String,
+        /// The access token, grouped for reading (`ABCD-EFGH-…`).
+        token: String,
+        /// The certificate's SHA-256 fingerprint, colon-separated hex.
+        fingerprint: String,
+    },
+}
+
 #[derive(Debug)]
 pub enum UiEvent {
     Assistant(AssistantState),
@@ -77,6 +97,7 @@ pub enum UiEvent {
     ClearScene,
     /// Rows for Settings → About.
     About(Vec<(String, String)>),
+    Web(WebStatus),
 }
 
 /// Sends [`UiEvent`]s to the UI thread from any thread.

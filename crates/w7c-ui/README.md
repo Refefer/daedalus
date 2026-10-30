@@ -3,7 +3,7 @@
 The 7C's user interface: Slint components (`ui/*.slint`) and the controller that fills them
 (`App`). The firmware and the desktop simulator (`../../sim`) both run it; they differ only in
 the Slint platform and the `Backend` (what the UI asks of the device: backlight, volume,
-settings storage, Wi-Fi setup, talk/stop).
+settings storage, Wi-Fi setup, the web page's access code, talk/stop).
 
 - Other threads send `UiEvent`s with `UiHandle::send`; everything else runs on the UI thread.
 - `ui/theme.slint` holds the colour tokens (dark and light) and the type scale. Glyphs are

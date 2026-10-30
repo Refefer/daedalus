@@ -70,6 +70,10 @@ impl Backend for FakeBackend {
         });
     }
 
+    fn new_web_token(&self) {
+        println!("new web access code");
+    }
+
     fn cancel_setup(&self) {
         println!("cancel Wi-Fi setup");
         self.later(Duration::ZERO, || UiEvent::Setup(SetupStatus::Closed));
