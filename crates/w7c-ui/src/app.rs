@@ -218,6 +218,10 @@ impl App {
                     .collect();
                 status.set_timers(ModelRc::new(VecModel::from(chips)));
             }
+            UiEvent::Wake => {
+                self.last_activity.set(Instant::now());
+                self.wake();
+            }
             UiEvent::ScreenOff => {
                 if !self.asleep.replace(true) {
                     self.window.set_transcript_open(false);

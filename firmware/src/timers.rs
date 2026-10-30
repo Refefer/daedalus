@@ -97,6 +97,7 @@ fn run() {
                 if let Some(player) = PLAYER.get() {
                     player.play(clips::alarm());
                 }
+                UiHandle.send(UiEvent::Wake);
                 UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: format!("Timer \"{}\" is done.", timer.label) });
             }
             UiHandle.send(UiEvent::Timers(list()));

@@ -89,7 +89,8 @@ pub fn definitions() -> Vec<Value> {
         function_tool("ui_clear", "Remove what the assistant showed, back to the home screen.", no_parameters()),
         function_tool(
             "timer_set",
-            "Start a countdown timer (an alarm sounds when it ends). Setting an existing label restarts it.",
+            "Start a countdown timer of up to 24 hours (an alarm sounds when it ends). Setting an existing label \
+             restarts it. For anything later, or a set day and time, use reminder_set.",
             json!({
                 "type": "object",
                 "properties": {
@@ -100,6 +101,31 @@ pub fn definitions() -> Vec<Value> {
             }),
         ),
         function_tool("timer_list", "Running timers and the time left on each.", no_parameters()),
+        function_tool(
+            "reminder_set",
+            "Set a reminder for a local date and time (\"remind me Monday at 9 to call Jessie\"), once or \
+             repeating; it survives restarts, sounds the alarm and shows on screen when due. Work out the date \
+             from the current date in your instructions. Setting an existing label replaces it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string", "description": "What to remind about, e.g. \"Call Jessie\"." },
+                    "at": { "type": "string", "description": "Local date and time, \"YYYY-MM-DD HH:MM\" (24-hour)." },
+                    "repeat": { "type": "string", "enum": ["once", "daily", "weekdays", "weekly"] }
+                },
+                "required": ["label", "at"],
+            }),
+        ),
+        function_tool("reminder_list", "The reminders that are set, soonest first.", no_parameters()),
+        function_tool(
+            "reminder_cancel",
+            "Cancel a reminder by its label.",
+            json!({
+                "type": "object",
+                "properties": { "label": { "type": "string" } },
+                "required": ["label"],
+            }),
+        ),
         function_tool(
             "timer_cancel",
             "Cancel a running timer.",
@@ -204,7 +230,7 @@ impl Agent {
             _ => return ToolResult::error("the arguments must be a JSON object"),
         };
         let result = self.run_tool(name, &args);
-        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "ui_update" | "notes_get" | "notes_list" | "notes_search") {
+        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "notes_get" | "notes_list" | "notes_search") {
             self.ui.send(UiEvent::Transcript { speaker: Speaker::Notice, text: activity(name, &args) });
         }
         result
@@ -300,6 +326,24 @@ impl Agent {
                     Err(e) => ToolResult::error(e),
                 }
             }
+            "reminder_set" => {
+                let (Some(label), Some(at)) = (text("label"), text("at")) else {
+                    return ToolResult::error("label and at are required");
+                };
+                match crate::reminders::set(label, at, text("repeat").unwrap_or("once")) {
+                    Ok(set) => ToolResult::ok(format!("reminder set: {set}")),
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "reminder_list" => match crate::reminders::describe() {
+                Ok(list) if list.is_empty() => ToolResult::ok("no reminders are set"),
+                Ok(list) => ToolResult::ok(list.join("\n")),
+                Err(e) => ToolResult::error(e),
+            },
+            "reminder_cancel" => match crate::reminders::cancel(text("label").unwrap_or("")) {
+                Ok(label) => ToolResult::ok(format!("cancelled the reminder \"{label}\"")),
+                Err(e) => ToolResult::error(e),
+            },
             "timer_list" => {
                 let timers = crate::timers::list();
                 if timers.is_empty() {
@@ -433,6 +477,9 @@ impl Agent {
                 if dropped_s > 0 { format!(" ({dropped_s} s of audio lost)") } else { String::new() }
             ));
         }
+        if let Some(next) = crate::reminders::next() {
+            parts.push(format!("next reminder {next}"));
+        }
         let timers = crate::timers::list();
         if timers.is_empty() {
             parts.push("no timers".into());
@@ -463,6 +510,8 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         "recording_start" => "Recording started".into(),
         "recording_stop" => "Recording stopped".into(),
         "notes_start" => "Note taking started".into(),
+        "reminder_set" => format!("Reminder \"{}\" set", get("label")),
+        "reminder_cancel" => format!("Reminder \"{}\" cancelled", get("label")),
         "notes_correct" => format!("Fixed \"{}\" → \"{}\"", get("heard"), get("correct")),
         "end_conversation" => "Conversation ended".into(),
         other => format!("Used {other}"),

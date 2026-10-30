@@ -107,3 +107,23 @@ pub fn write_replacing(target: &std::path::Path, bytes: &[u8]) -> std::io::Resul
     }
     std::fs::rename(&fresh, target)
 }
+
+/// Reads a file written by [`write_replacing`], also when a crash came between removing the old
+/// version and renaming the new one into place.
+pub fn read_replaced(target: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::read(target.with_extension("new")),
+        other => other,
+    }
+}
+
+/// The device's own files on the card (lists, reminders): `/sdcard/w7c/<name>`, the folder
+/// created when needed. An error without a card.
+pub fn data_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+    if !mounted() {
+        return Err(std::io::Error::other("there's no memory card"));
+    }
+    let dir = std::path::Path::new(MOUNT_POINT).join("w7c");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(name))
+}

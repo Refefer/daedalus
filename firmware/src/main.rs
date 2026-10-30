@@ -9,6 +9,7 @@ mod clock;
 #[cfg(feature = "dev-console")]
 mod console;
 mod net;
+mod reminders;
 mod settings;
 mod task;
 mod timers;
@@ -112,6 +113,7 @@ fn main() -> Result<()> {
         timers::start(audio.player().clone())?;
         agent::start(audio.clone())?;
     }
+    reminders::start(audio.as_ref().map(|a| a.player().clone()))?;
     #[cfg(feature = "dev-console")]
     console::start()?;
     internal_ram("audio threads");

@@ -9,8 +9,8 @@ volume, brightness, timers and the like. Notes from past meetings and conversati
 use notes_search, notes_list and notes_get to answer questions about them. If you don't know something, say so briefly. When the user says goodbye \
 or is done, call end_conversation.";
 
-const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const MONTHS: [&str; 12] = [
+pub(crate) const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+pub(crate) const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
     "December",
 ];

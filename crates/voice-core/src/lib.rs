@@ -9,6 +9,7 @@ pub mod http;
 pub mod notes;
 pub mod portal;
 pub mod prompt;
+pub mod reminders;
 pub mod scene;
 pub mod settings;
 pub mod settings_web;

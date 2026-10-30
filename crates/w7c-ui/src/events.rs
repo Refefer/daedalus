@@ -124,6 +124,8 @@ pub enum UiEvent {
     Timers(Vec<(String, u32)>),
     /// Turn the screen off now (the agent's `screen_off` tool).
     ScreenOff,
+    /// Turn the screen on (an alarm or reminder went off).
+    Wake,
     Wifi(WifiStatus),
     Battery(Option<BatteryLevel>),
     TimeSynced,
