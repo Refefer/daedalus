@@ -28,6 +28,11 @@ export global Status {
     in property <int> battery: -1;
     in property <bool> charging;
     in property <[TimerChip]> timers;
+    // A recording (1) or note taking (2) running since `capture-start-s` on Clock.now-s; 0: none.
+    in property <int> capture-kind;
+    in property <int> capture-start-s;
+    // Asking whether to stop it.
+    in-out property <bool> capture-confirm;
 
     // The conversation line.
     in property <Speaker> line-speaker: Speaker.notice;
@@ -35,6 +40,7 @@ export global Status {
     // Microphone level 0..1 while listening.
     in property <float> mic-level;
 
+    callback stop-capture();
     callback open-settings();
     callback talk();
     callback interrupt();
@@ -149,6 +155,44 @@ export component TopBar inherits Rectangle {
                         font-size: 14px;
                         color: Theme.text;
                         vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        if Status.capture-kind != 0: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: capture-touch.pressed ? Theme.line : Theme.surface-high;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: Theme.danger;
+                        }
+                    }
+
+                    property <int> held: max(0, Clock.now-s - Status.capture-start-s);
+                    Text {
+                        text: (Status.capture-kind == 2 ? "NOTES " : "REC ") + (held >= 3600 ? "\{floor(held / 3600)}:\{mod(floor(held / 60), 60) < 10 ? "0" : ""}\{mod(floor(held / 60), 60)}" : "\{floor(held / 60)}") + ":\{mod(held, 60) < 10 ? "0" : ""}\{mod(held, 60)}";
+                        font-size: 14px;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                }
+
+                capture-touch := TouchArea {
+                    clicked => {
+                        Status.capture-confirm = true;
                     }
                 }
             }

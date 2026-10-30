@@ -10,7 +10,7 @@ use voice_core::display_text::sanitize;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
-use crate::events::{SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::events::{CaptureKind, SetupStatus, UiEvent, WebStatus, WifiStatus};
 use crate::scene_view::{self, Shown};
 use crate::{
     AppWindow, AssistantState, CanvasActions, Clock, ItemData, NetworkRow, Screen, SettingsModel, Setup, Speaker, Status,
@@ -65,6 +65,8 @@ pub trait Backend {
     fn cancel_setup(&self);
     /// Replaces the web page's access code (signing out every browser).
     fn new_web_token(&self);
+    /// Stops the recording or note taking (the top bar's chip).
+    fn stop_capture(&self);
     /// The microphone button: start listening.
     fn talk(&self);
     /// Stop speaking or listening.
@@ -244,6 +246,21 @@ impl App {
                 }
             }
             UiEvent::Web(status) => self.apply_web(status),
+            UiEvent::Capture(capture) => {
+                match capture {
+                    Some(c) => {
+                        status.set_capture_kind(match c.kind {
+                            CaptureKind::Recording => 1,
+                            CaptureKind::Notes => 2,
+                        });
+                        status.set_capture_start_s(self.now_s().saturating_sub(c.elapsed_s as i32));
+                    }
+                    None => {
+                        status.set_capture_kind(0);
+                        status.set_capture_confirm(false);
+                    }
+                }
+            }
             UiEvent::About(rows) => {
                 let rows: Vec<ItemData> = rows
                     .into_iter()
@@ -344,6 +361,7 @@ impl App {
                 }
             }
         };
+        status.on_stop_capture(on(|app| app.backend.stop_capture()));
         status.on_open_settings(on(|app| {
             app.window.set_transcript_open(false);
             app.window.set_screen(Screen::Settings);

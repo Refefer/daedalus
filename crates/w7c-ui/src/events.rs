@@ -50,6 +50,23 @@ pub enum SetupStatus {
     Closed,
 }
 
+/// What a capture session is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// Audio to the memory card.
+    Recording,
+    /// Transcribing and keeping notes (and recording, unless turned off).
+    Notes,
+}
+
+/// A running capture session, for the top bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureStatus {
+    pub kind: CaptureKind,
+    /// How long it has run.
+    pub elapsed_s: u32,
+}
+
 /// The device's web page (settings, recordings, questions).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WebStatus {
@@ -98,6 +115,8 @@ pub enum UiEvent {
     /// Rows for Settings → About.
     About(Vec<(String, String)>),
     Web(WebStatus),
+    /// A recording or note taking started (or stopped: `None`).
+    Capture(Option<CaptureStatus>),
 }
 
 /// Sends [`UiEvent`]s to the UI thread from any thread.

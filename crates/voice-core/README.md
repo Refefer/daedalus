@@ -11,5 +11,6 @@ UI toolkit or network code, so everything is tested on the host: `cargo test -p 
 | `display_text` | `sanitize` keeps text within the glyphs the firmware embeds (`EXTRA_GLYPHS` plus printable ASCII), substituting look-alikes and dropping emoji. The UI build embeds the same constant. |
 | `chat`, `sse`, `text` | The agent's text pipeline: SSE parsing, streamed chat assembly (fragmented tool calls), request bodies with the chat options (sampling, thinking, extra parameters; the timeout and tool-round limit stay on the device), capped history; think filter, sentence splitter, speech cleanup (ported from xzl). |
 | `audio`, `http` | WAV and multipart bodies, the endpointer (utterances from VAD flags); HTTP/1.1 framing (request heads, response heads, chunked/length/close bodies, incremental). |
+| `capture` | Long recordings: `RecordingMeta` (`meta.json`), the WAV header rewritten as a recording grows, titles, and the `Segmenter` that cuts a continuous stream into 8–30 s pieces at pauses for the note taker (excluding the assistant's own conversations when asked). |
 | `prompt` | The default system prompt and the per-turn time line. |
 | `portal` | Parsing for the Wi-Fi setup hotspot, which faces untrusted clients: `dns_answer` (bounded, single-question standard queries only), `parse_form` (1 KB, 8 fields), `wifi_qr_payload`. |

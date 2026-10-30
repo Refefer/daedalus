@@ -2,6 +2,7 @@
 //! touches hardware, Slint or the network, so all of it is tested on the host.
 
 pub mod audio;
+pub mod capture;
 pub mod chat;
 pub mod display_text;
 pub mod http;

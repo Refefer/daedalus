@@ -12,7 +12,7 @@ mod qr;
 mod scene_view;
 
 pub use app::{App, Backend, Change, LocalTime, WidgetInput};
-pub use events::{BatteryLevel, SetupStatus, UiEvent, UiHandle, WebStatus, WifiStatus};
+pub use events::{BatteryLevel, CaptureKind, CaptureStatus, SetupStatus, UiEvent, UiHandle, WebStatus, WifiStatus};
 pub use slint;
 
 slint::include_modules!();

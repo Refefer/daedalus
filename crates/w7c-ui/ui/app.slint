@@ -8,6 +8,7 @@ import { Canvas, CanvasActions, CardData, Clock, ItemData, RowData, WidgetData, 
 import { AssistantState, ConversationLine, Speaker, Status, TimerChip, TopBar, TranscriptEntry, TranscriptSheet } from "chrome.slint";
 import { NetworkRow, SettingsModel, SettingsScreen, Setup, SetupScreen } from "settings.slint";
 import { GlyphCoverage } from "glyphs.slint";
+import { Button } from "controls.slint";
 
 export { Theme, Icons, CanvasActions, CardData, Clock, ItemData, RowData, WidgetData, WidgetKind }
 export { AssistantState, Speaker, Status, TimerChip, TranscriptEntry }
@@ -69,6 +70,68 @@ export component AppWindow inherits Window {
             root.transcript-open = false;
         }
         animate y { duration: 220ms; easing: ease-out; }
+    }
+
+    // Tapping the recording chip asks before stopping.
+    if Status.capture-confirm && !root.covered: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #000000a0;
+        TouchArea {
+            clicked => {
+                Status.capture-confirm = false;
+            }
+        }
+
+        Rectangle {
+            width: 440px;
+            height: 210px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius;
+            background: Theme.surface;
+            // Taps on the card don't dismiss it.
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: Status.capture-kind == 2 ? "Stop taking notes?" : "Stop recording?";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: "It's kept on the memory card. Download it from the web page.";
+                    font-size: 14px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                    vertical-stretch: 1;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 12px;
+                    Button {
+                        text: "Keep going";
+                        primary: false;
+                        clicked => {
+                            Status.capture-confirm = false;
+                        }
+                    }
+
+                    Button {
+                        text: "Stop";
+                        clicked => {
+                            Status.capture-confirm = false;
+                            Status.stop-capture();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if root.screen == Screen.settings: SettingsScreen {

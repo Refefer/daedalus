@@ -8,7 +8,7 @@ use voice_core::settings::{Settings, Theme, WifiNetwork};
 use w7c_ui::slint::{ComponentHandle, ModelRc, VecModel};
 use w7c_ui::{
     App, AssistantState, BatteryLevel, Screen, SettingsModel, SetupStatus, Speaker, Status, TimerChip, UiEvent,
-    WebStatus, WifiStatus,
+    CaptureKind, CaptureStatus, WebStatus, WifiStatus,
 };
 
 pub const SCREENSHOT_TIME: w7c_ui::LocalTime =
@@ -29,6 +29,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("settings-wifi", "settings: Wi-Fi"),
     ("settings-assistant", "settings: assistant"),
     ("settings-web", "settings: web page, access code shown"),
+    ("recording", "a recording running, a timer, and the stop dialog"),
     ("setup", "Wi-Fi setup hotspot"),
     ("setup-failed", "Wi-Fi setup after a wrong password"),
 ];
@@ -162,6 +163,11 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
         "settings-time" => settings_section(app, 2),
         "settings-wifi" => settings_section(app, 3),
         "settings-assistant" => settings_section(app, 4),
+        "recording" => {
+            app.handle(UiEvent::Timers(vec![("Tea".into(), 185)]));
+            app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
+            app.window().global::<Status>().set_capture_confirm(true);
+        }
         "settings-web" => {
             app.handle(UiEvent::Web(WebStatus::Serving {
                 url: "https://w7c-59ec.local".into(),

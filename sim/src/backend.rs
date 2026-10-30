@@ -70,6 +70,11 @@ impl Backend for FakeBackend {
         });
     }
 
+    fn stop_capture(&self) {
+        println!("stop recording");
+        self.later(Duration::ZERO, || UiEvent::Capture(None));
+    }
+
     fn new_web_token(&self) {
         println!("new web access code");
     }
