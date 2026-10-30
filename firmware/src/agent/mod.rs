@@ -311,7 +311,7 @@ impl Agent {
                 match result {
                     Ok(text) => {
                         log::info!(">> {text:?} (speech to text {} ms)", started.elapsed().as_millis());
-                        text
+                        settings.recording.corrections.apply(&text).into_owned()
                     }
                     Err(e) if cancelled() => {
                         log::info!("transcription cancelled: {e:#}");

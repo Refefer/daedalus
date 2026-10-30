@@ -715,12 +715,142 @@ bounded!(
     NotesInterval(u16), 30..=600, default 90, "notes must update every 30–600 seconds"
 );
 
+checked_string!(
+    /// A word or short phrase in a transcription correction: 1–40 characters, trimmed, with at
+    /// least one letter or digit.
+    Phrase,
+    |s| {
+        let t = s.trim();
+        if t.chars().count() > 40 || !t.chars().any(char::is_alphanumeric) {
+            invalid("a correction must be 1–40 characters with a letter or digit")
+        } else {
+            Ok(t.to_owned())
+        }
+    }
+);
+debug_plain!(Phrase);
+
+/// Speech-to-text heard `heard` where `correct` was said ("Desi" for "Jessie").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Correction {
+    pub heard: Phrase,
+    pub correct: Phrase,
+}
+
+/// Corrections applied to transcripts and notes: at most [`Corrections::MAX`], each `heard`
+/// listed once (case aside) and different from its `correct`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Correction>", into = "Vec<Correction>")]
+pub struct Corrections(Vec<Correction>);
+
+impl Corrections {
+    pub const MAX: usize = 50;
+
+    /// Adds `correction`, replacing one for the same `heard`; the oldest goes when full.
+    pub fn add(&mut self, correction: Correction) -> Result<(), Invalid> {
+        if correction.heard.as_str() == correction.correct.as_str() {
+            return invalid("a correction must change something");
+        }
+        self.0.retain(|c| !c.heard.as_str().eq_ignore_ascii_case(correction.heard.as_str()));
+        self.0.push(correction);
+        if self.0.len() > Self::MAX {
+            self.0.remove(0);
+        }
+        Ok(())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Correction> {
+        self.0.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `text` with every correction applied in turn, to whole words only ("Desi" isn't in
+    /// "Design"), ignoring ASCII case. Text already reading `correct` is left alone, so applying
+    /// twice changes nothing more.
+    pub fn apply<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        let mut out = std::borrow::Cow::Borrowed(text);
+        for c in &self.0 {
+            if let Some(changed) = replace_words(&out, c.heard.as_str(), c.correct.as_str()) {
+                out = std::borrow::Cow::Owned(changed);
+            }
+        }
+        out
+    }
+}
+
+/// `text` with whole-word `heard` replaced by `correct`; `None` if there was none.
+fn replace_words(text: &str, heard: &str, correct: &str) -> Option<String> {
+    let at_word_edge = |i: usize| {
+        text.is_char_boundary(i)
+            && !text[..i].chars().next_back().is_some_and(char::is_alphanumeric)
+    };
+    let word_ends = |end: usize| {
+        text.is_char_boundary(end) && !text[end..].chars().next().is_some_and(char::is_alphanumeric)
+    };
+    let matches_at = |i: usize, word: &str| {
+        let end = i + word.len();
+        end <= text.len() && text.as_bytes()[i..end].eq_ignore_ascii_case(word.as_bytes()) && word_ends(end)
+    };
+    let mut out = String::new();
+    let (mut i, mut copied) = (0, 0);
+    while i < text.len() {
+        if at_word_edge(i) {
+            if matches_at(i, correct) {
+                i += correct.len();
+                continue;
+            }
+            if matches_at(i, heard) {
+                out.push_str(&text[copied..i]);
+                out.push_str(correct);
+                i += heard.len();
+                copied = i;
+                continue;
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    (copied > 0).then(|| {
+        out.push_str(&text[copied..]);
+        out
+    })
+}
+
+impl TryFrom<Vec<Correction>> for Corrections {
+    type Error = Invalid;
+    fn try_from(list: Vec<Correction>) -> Result<Self, Invalid> {
+        if list.len() > Self::MAX {
+            return invalid(format!("at most {} corrections", Self::MAX));
+        }
+        for (i, c) in list.iter().enumerate() {
+            if c.heard.as_str() == c.correct.as_str() {
+                return invalid(format!("the correction for {:?} doesn't change it", c.heard.as_str()));
+            }
+            if list[..i].iter().any(|d| d.heard.as_str().eq_ignore_ascii_case(c.heard.as_str())) {
+                return invalid(format!("{:?} is corrected twice", c.heard.as_str()));
+            }
+        }
+        Ok(Self(list))
+    }
+}
+
+impl From<Corrections> for Vec<Correction> {
+    fn from(c: Corrections) -> Self {
+        c.0
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recording {
     pub wake_word: WakeWhileRecording,
     pub max_hours: RecordingHours,
     pub notes_every_s: NotesInterval,
+    /// Names and words speech-to-text gets wrong, fixed in transcripts and notes.
+    pub corrections: Corrections,
 }
 
 /// Named time zones offered on the device, as (name, POSIX TZ). Any other zone can be entered
@@ -1092,5 +1222,23 @@ mod tests {
         let (settings, warnings) = Settings::from_json(b"{}").unwrap();
         assert_eq!(settings, Settings::default());
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn corrections_fix_whole_words_once() {
+        let c = |heard: &str, correct: &str| Correction { heard: heard.try_into().unwrap(), correct: correct.try_into().unwrap() };
+        let list = Corrections::try_from(vec![c("Desi", "Jessie"), c("ann", "Ann Lee"), c("quen", "Qwen")]).unwrap();
+        assert_eq!(list.apply("Post this for desi. Design, Desi's call."), "Post this for Jessie. Design, Jessie's call.");
+        assert_eq!(list.apply("Ann and Ann Lee"), "Ann Lee and Ann Lee", "already right stays right");
+        assert_eq!(list.apply(&list.apply("ann")), "Ann Lee", "applying twice changes nothing more");
+        assert_eq!(list.apply("the Quen model"), "the Qwen model");
+        assert!(matches!(list.apply("nothing here"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(list.apply("café desi"), "café Jessie");
+        assert!(Corrections::try_from(vec![c("Desi", "Jessie"), c("desi", "Jess")]).is_err());
+        assert!(Corrections::try_from(vec![c("Jessie", "Jessie")]).is_err());
+        assert!(Phrase::try_from("  ").is_err());
+        let mut list = list;
+        list.add(c("DESI", "Jess")).unwrap();
+        assert_eq!(list.apply("desi"), "Jess", "replaced, not added twice");
     }
 }

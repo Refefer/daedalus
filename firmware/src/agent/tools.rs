@@ -162,6 +162,22 @@ pub fn definitions() -> Vec<Value> {
                 "required": ["query"],
             }),
         ),
+        function_tool(
+            "notes_correct",
+            "Fix a name or word that speech-to-text got wrong in a conversation's transcript and notes (e.g. heard \
+             \"Desi\" where \"Jessie\" was said). Fixes the notes being taken, or the given or most recent saved \
+             session, and by default remembers the fix for future transcripts.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "heard": { "type": "string", "description": "The wrong word or name as written, e.g. \"Desi\"." },
+                    "correct": { "type": "string", "description": "What was actually said, e.g. \"Jessie\"." },
+                    "id": { "type": "string", "description": "A saved session's id; default: the current or most recent one." },
+                    "remember": { "type": "boolean", "description": "Also fix it in future transcripts (default true)." }
+                },
+                "required": ["heard", "correct"],
+            }),
+        ),
         function_tool("recording_stop", "Stop the recording or note taking that is running.", no_parameters()),
         function_tool(
             "end_conversation",
@@ -338,6 +354,39 @@ impl Agent {
                 }
             }
             "notes_list" => ToolResult::ok(crate::capture::notes::list_saved()),
+            "notes_correct" => {
+                let correction = match (
+                    text("heard").map(voice_core::settings::Phrase::try_from),
+                    text("correct").map(voice_core::settings::Phrase::try_from),
+                ) {
+                    (Some(Ok(heard)), Some(Ok(correct))) => voice_core::settings::Correction { heard, correct },
+                    (Some(Err(e)), _) | (_, Some(Err(e))) => return ToolResult::error(e),
+                    _ => return ToolResult::error("give heard and correct"),
+                };
+                let id = text("id").map(str::trim).filter(|id| !id.is_empty());
+                let fixed = match crate::capture::notes::correct_session(id, &correction) {
+                    Ok((title, changed)) => format!("fixed {changed} places in \"{title}\""),
+                    Err(e) => return ToolResult::error(e),
+                };
+                if args.get("remember").and_then(Value::as_bool).unwrap_or(true) {
+                    let mut failed = None;
+                    let settings = crate::settings::update(|s| {
+                        if let Err(e) = s.recording.corrections.add(correction.clone()) {
+                            failed = Some(e);
+                        }
+                    });
+                    self.ui.send(UiEvent::Settings(Box::new(settings)));
+                    if let Some(e) = failed {
+                        return ToolResult::ok(format!("{fixed}, but it can't be remembered: {e}"));
+                    }
+                    return ToolResult::ok(format!(
+                        "{fixed}; future transcripts will write \"{}\" for \"{}\"",
+                        correction.correct.as_str(),
+                        correction.heard.as_str()
+                    ));
+                }
+                ToolResult::ok(fixed)
+            }
             "notes_search" => match crate::capture::notes::search_saved(
                 text("query").unwrap_or(""),
                 text("id").map(str::trim).filter(|id| !id.is_empty()),
@@ -414,6 +463,7 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         "recording_start" => "Recording started".into(),
         "recording_stop" => "Recording stopped".into(),
         "notes_start" => "Note taking started".into(),
+        "notes_correct" => format!("Fixed \"{}\" → \"{}\"", get("heard"), get("correct")),
         "end_conversation" => "Conversation ended".into(),
         other => format!("Used {other}"),
     }

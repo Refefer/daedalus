@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::settings::{
-    NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
+    Corrections, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
 };
 
 /// What a set secret looks like on the page; posting it back keeps the stored value.
@@ -245,6 +245,18 @@ pub const SCHEMA: &[Field] = &[
                 "Update notes every",
                 int(NotesInterval::MIN as i64, NotesInterval::MAX as i64, "s"),
             ),
+            helped(
+                "corrections",
+                "Transcription fixes",
+                Kind::List {
+                    max_items: Corrections::MAX,
+                    fields: &[
+                        helped("heard", "Heard as", text(40), "What speech-to-text writes, e.g. Desi"),
+                        helped("correct", "Should be", text(40), "e.g. Jessie"),
+                    ],
+                },
+                "Names and words to fix in transcripts and notes (also when you tell the assistant)",
+            ),
         ]),
     ),
     field(
@@ -365,6 +377,12 @@ mod tests {
             url: "http://h:1".try_into().unwrap(),
             token: Some("tok".try_into().unwrap()),
             enabled: true,
+        }]
+        .try_into()
+        .unwrap();
+        s.recording.corrections = vec![crate::settings::Correction {
+            heard: "Desi".try_into().unwrap(),
+            correct: "Jessie".try_into().unwrap(),
         }]
         .try_into()
         .unwrap();

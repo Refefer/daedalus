@@ -95,3 +95,15 @@ impl SdCard {
         Ok((Self { _mounted: mounted }, info))
     }
 }
+
+/// Writes beside, then swaps in, so a crash mid-write keeps the previous version. (FAT can't
+/// rename over a file, so the old one goes first.)
+pub fn write_replacing(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let fresh = target.with_extension("new");
+    std::fs::write(&fresh, bytes)?;
+    match std::fs::remove_file(target) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::rename(&fresh, target)
+}

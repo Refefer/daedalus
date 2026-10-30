@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use voice_core::capture::{RecordingMeta, Segment};
 use voice_core::chat::build_request_once;
 use voice_core::notes::{Notes, Query, Update, transcript_line};
+use voice_core::settings::{Correction, Corrections};
 use voice_core::text::{is_noise, normalize_transcript};
 use voice_core::web::RecordingId;
 use w7c_ui::{NoteSessionRow, NotesShown, Speaker, UiEvent, UiHandle};
@@ -44,9 +45,13 @@ pub struct Live {
     pub tail: VecDeque<String>,
     pub lines: usize,
     pub started: Instant,
+    /// Corrections for this session only (not remembered in settings).
+    pub extra: Corrections,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+/// Held while a transcript is appended to or rewritten (a correction while notes are taken).
+static TRANSCRIPT: Mutex<()> = Mutex::new(());
 
 /// Development console: typed lines stand in for the microphone, so the note taker can be tested
 /// silently (`/notes-text`, `/line`).
@@ -273,6 +278,70 @@ pub fn search_saved(query: &str, id: Option<&str>) -> Result<String, String> {
     })
 }
 
+/// Fixes a misheard word or name in a session's transcript and notes: `id`, or else the notes
+/// being taken, or else the most recent session. Returns the session's title and how many
+/// lines and notes changed. While the session is live, the note taker keeps applying it.
+pub fn correct_session(id: Option<&str>, correction: &Correction) -> Result<(String, usize), String> {
+    let mut fixes = Corrections::default();
+    fixes.add(correction.clone()).map_err(|e| e.to_string())?;
+    let all = saved();
+    let live_id = with_live(|l| l.id.clone());
+    let (id, meta) = match id.or(live_id.as_deref()) {
+        Some(id) => match all.iter().position(|(i, _)| i.as_str() == id) {
+            Some(at) => all.into_iter().nth(at).expect("found"),
+            None => return Err(unknown_id(id, &all)),
+        },
+        None => all.into_iter().next().ok_or("there are no saved notes on the memory card")?,
+    };
+    let mut changed = 0;
+    // The live copies, so the screen, questions and the next update see the fix.
+    if let Some(live) = LIVE.lock().expect("notes lock").as_mut().filter(|l| l.id == id.as_str()) {
+        live.extra.add(correction.clone()).ok();
+        live.notes.correct(&fixes);
+        for line in live.tail.iter_mut() {
+            if let std::borrow::Cow::Owned(fixed) = fixes.apply(line) {
+                *line = fixed;
+            }
+        }
+    }
+    {
+        let _transcript = TRANSCRIPT.lock().expect("transcript lock");
+        let file = path(&id, RecordingFile::Transcript);
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            let mut out = String::with_capacity(text.len());
+            for line in text.lines() {
+                let fixed = fixes.apply(line);
+                changed += usize::from(matches!(fixed, std::borrow::Cow::Owned(_)));
+                out.push_str(&fixed);
+                out.push('\n');
+            }
+            if changed > 0 {
+                crate::board::sdcard::write_replacing(&file, out.as_bytes()).map_err(|e| format!("writing the transcript: {e}"))?;
+            }
+        }
+    }
+    if let Ok(bytes) = std::fs::read(path(&id, RecordingFile::NotesData))
+        && let Ok(mut notes) = serde_json::from_slice::<Notes>(&bytes)
+    {
+        let fixed = notes.correct(&fixes);
+        if fixed > 0 {
+            changed += fixed;
+            let json = serde_json::to_vec_pretty(&notes).unwrap_or_default();
+            let markdown = notes.to_markdown(&title_of(&meta), meta.as_ref().and_then(|m| m.started.as_deref()));
+            for (file, bytes) in [(RecordingFile::NotesData, json), (RecordingFile::Notes, markdown.into_bytes())] {
+                crate::board::sdcard::write_replacing(&path(&id, file), &bytes)
+                    .map_err(|e| format!("writing {}: {e}", file.name()))?;
+            }
+        }
+    }
+    if live_id.as_deref() == Some(id.as_str())
+        && let Some(shown) = with_live(|l| live_shown(l))
+    {
+        UiHandle.send(UiEvent::Notes(Box::new(shown)));
+    }
+    Ok((title_of(&meta), changed))
+}
+
 /// The error for an id the model made up, with the real ones to pick from.
 fn unknown_id(id: &str, all: &[(RecordingId, Option<RecordingMeta>)]) -> String {
     let known: Vec<String> = all.iter().take(5).map(|(i, m)| format!("{} (\"{}\")", i.as_str(), title_of(m))).collect();
@@ -342,6 +411,7 @@ impl Worker {
                 tail: VecDeque::new(),
                 lines: 0,
                 started: Instant::now(),
+                extra: Corrections::default(),
             });
         let every = Duration::from_secs(u64::from(crate::settings::current().recording.notes_every_s.get()));
         let mut pending: Vec<String> = Vec::new();
@@ -374,7 +444,7 @@ impl Worker {
                 #[cfg(feature = "dev-console")]
                 for text in typed::take() {
                     let at = with_live(|l| l.started.elapsed().as_millis() as u64).unwrap_or(0);
-                    let line = transcript_line(at, &text);
+                    let line = transcript_line(at, &self.corrections().apply(&text));
                     self.append(&id, &line);
                     pending.push(line);
                 }
@@ -459,12 +529,23 @@ impl Worker {
         Api::new(&crate::settings::current().assistant).map(|api| api.with_cancel(never))
     }
 
+    /// The remembered corrections and this session's own.
+    fn corrections(&self) -> Corrections {
+        let mut fixes = crate::settings::current().recording.corrections.clone();
+        let extra = with_live(|l| (l.id == self.meta.id).then(|| l.extra.clone())).flatten().unwrap_or_default();
+        for c in extra.iter() {
+            fixes.add(c.clone()).ok();
+        }
+        fixes
+    }
+
     /// The segment's text as a transcript line, `None` for noise; an error if the server didn't
     /// answer (the piece is tried again).
     fn transcribe(&self, segment: &Segment) -> anyhow::Result<Option<String>> {
         let api = self.api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
         let started = Instant::now();
-        let text = api.transcribe(&segment.samples)?.trim().to_owned();
+        let heard = api.transcribe(&segment.samples)?;
+        let text = self.corrections().apply(heard.trim()).into_owned();
         log::info!(
             "notes: {} s of speech in {} ms: {text:?}",
             segment.samples.len() / super::RATE as usize,
@@ -479,6 +560,7 @@ impl Worker {
     }
 
     fn append(&self, id: &RecordingId, line: &str) {
+        let _transcript = TRANSCRIPT.lock().expect("transcript lock");
         let written = OpenOptions::new()
             .create(true)
             .append(true)
@@ -501,11 +583,19 @@ impl Worker {
     fn update(&self, notes: &mut Notes, lines: &[String], finished: bool) -> bool {
         let Some(api) = self.api() else { return false };
         let Some(model) = api.assistant().chat_model.clone() else { return false };
-        let request = build_request_once(model.as_str(), &notes.update_messages(lines, finished), &api.assistant().chat);
+        // Corrections made since (remembered or for this session) reach the notes and the lines.
+        let fixes = self.corrections();
+        notes.correct(&fixes);
+        let lines: Vec<String> = lines.iter().map(|l| fixes.apply(l).into_owned()).collect();
+        let mut vocabulary: Vec<&str> = fixes.iter().map(|c| c.correct.as_str()).collect();
+        vocabulary.dedup();
+        let messages = notes.update_messages(&lines, finished, &vocabulary);
+        let request = build_request_once(model.as_str(), &messages, &api.assistant().chat);
         let started = Instant::now();
         match api.chat_once(&request).map(|answer| Update::parse(&answer)) {
             Ok(Ok(update)) => {
                 notes.merge(update);
+                notes.correct(&fixes);
                 log::info!(
                     "notes {}: {} lines merged in {} ms ({} topics)",
                     self.meta.id,
@@ -534,7 +624,7 @@ impl Worker {
         let json = serde_json::to_vec_pretty(notes).unwrap_or_default();
         let markdown = notes.to_markdown(title, self.meta.started.as_deref());
         for (file, bytes) in [(RecordingFile::NotesData, json), (RecordingFile::Notes, markdown.into_bytes())] {
-            if let Err(e) = write_replacing(&path(id, file), &bytes) {
+            if let Err(e) = crate::board::sdcard::write_replacing(&path(id, file), &bytes) {
                 log::warn!("notes {}: writing {}: {e}", self.meta.id, file.name());
             }
         }
@@ -545,16 +635,4 @@ impl Worker {
             UiHandle.send(UiEvent::Notes(Box::new(shown)));
         }
     }
-}
-
-/// Writes beside, then swaps in, so a crash mid-write keeps the previous version. (FAT can't
-/// rename over a file, so the old one goes first.)
-fn write_replacing(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let fresh = target.with_extension("new");
-    std::fs::write(&fresh, bytes)?;
-    match std::fs::remove_file(target) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    std::fs::rename(&fresh, target)
 }

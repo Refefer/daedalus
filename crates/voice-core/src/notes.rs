@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::{Message, Role};
+use crate::settings::Corrections;
 
 const MAX_SUMMARY: usize = 2000;
 const MAX_TOPICS: usize = 60;
@@ -260,6 +261,55 @@ impl Notes {
         }
     }
 
+    /// Applies transcription corrections everywhere ("Desi" → "Jessie"); topics whose names
+    /// become the same are merged. Returns how many pieces of text changed.
+    pub fn correct(&mut self, corrections: &Corrections) -> usize {
+        if corrections.is_empty() {
+            return 0;
+        }
+        let mut changed = 0;
+        let mut fix = |text: &mut String| {
+            if let std::borrow::Cow::Owned(fixed) = corrections.apply(text) {
+                *text = fixed;
+                changed += 1;
+            }
+        };
+        fix(&mut self.summary);
+        for t in &mut self.topics {
+            fix(&mut t.title);
+            t.points.iter_mut().for_each(&mut fix);
+            t.decisions.iter_mut().for_each(&mut fix);
+            for a in &mut t.actions {
+                fix(&mut a.text);
+                if let Some(owner) = a.owner.as_mut() {
+                    fix(owner);
+                }
+            }
+            t.questions.iter_mut().for_each(|q| fix(&mut q.text));
+        }
+        // Topics that now share a name become one, the first keeping its place.
+        let mut i = 0;
+        while i < self.topics.len() {
+            let k = key(&self.topics[i].title);
+            if let Some(first) = self.topics[..i].iter().position(|t| key(&t.title) == k) {
+                let dup = self.topics.remove(i);
+                let topic = &mut self.topics[first];
+                add(&mut topic.points, dup.points, |s| s.as_str());
+                add(&mut topic.decisions, dup.decisions, |s| s.as_str());
+                add(&mut topic.actions, dup.actions, |a| a.text.as_str());
+                add(&mut topic.questions, dup.questions, |q| q.text.as_str());
+                topic.touched = topic.touched.max(dup.touched);
+                topic.at_ms = match (topic.at_ms, dup.at_ms) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            } else {
+                i += 1;
+            }
+        }
+        changed
+    }
+
     /// Every decision, with its topic.
     pub fn decisions(&self) -> impl Iterator<Item = (&Topic, &String)> {
         self.topics.iter().flat_map(|t| t.decisions.iter().map(move |d| (t, d)))
@@ -291,13 +341,21 @@ impl Notes {
         })
     }
 
-    /// The request for an update: the notes so far (bounded) and the new lines.
-    pub fn update_messages(&self, new_lines: &[String], finished: bool) -> Vec<Message> {
+    /// The request for an update: the notes so far (bounded) and the new lines. `vocabulary`
+    /// holds names and terms as they should be spelled (from the corrections).
+    pub fn update_messages(&self, new_lines: &[String], finished: bool, vocabulary: &[&str]) -> Vec<Message> {
+        let mut system = SYSTEM.to_owned();
+        if !vocabulary.is_empty() {
+            system.push_str(&format!(
+                "\n- Spell these names and terms this way (speech-to-text often gets them wrong): {}.",
+                vocabulary.join(", ")
+            ));
+        }
         let mut user = format!("Notes so far:\n{}\n\nNewest transcript lines:\n{}", self.context(), new_lines.join("\n"));
         if finished {
             user.push_str("\n\nThe conversation has ended: also write the final summary of the whole conversation.");
         }
-        vec![Message::new(Role::System, SYSTEM), Message::new(Role::User, user)]
+        vec![Message::new(Role::System, system), Message::new(Role::User, user)]
     }
 
     /// The notes as Markdown (`notes.md`): summary, every decision, action and open question,
@@ -546,9 +604,10 @@ mod tests {
         assert!(md.contains("### Launch date (00:00:10)\n\n- QA needs a week\n- **Decision:** Ship on the 19th\n"));
         let back: Notes = serde_json::from_str(&serde_json::to_string(&notes).unwrap()).unwrap();
         assert_eq!(back, notes);
-        let messages = notes.update_messages(&["[00:00:05] hello".into()], true);
+        let messages = notes.update_messages(&["[00:00:05] hello".into()], true, &["Jessie", "Qwen"]);
         let request = crate::chat::build_request("m", &messages, &[], &Default::default());
         assert!(request.contains("hello") && request.contains("final summary") && request.contains("Launch date"));
+        assert!(request.contains("this way (speech-to-text often gets them wrong): Jessie, Qwen."));
         assert_eq!(transcript_line(3_725_000, " hi "), "[01:02:05] hi");
     }
 
@@ -578,5 +637,27 @@ mod tests {
         let hits = notes.search(&Query::parse("launch dry run").unwrap());
         assert_eq!((hits[0].kind, hits[0].text.as_str(), hits[0].score), ("decision", "Dry run on Feb 24", 3));
         assert!(notes.search(&Query::parse("budget").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn corrections_reach_every_part_and_merge_topics() {
+        let mut notes = Notes::default();
+        notes.merge(update(json!({ "summary": "Desi posts the results.", "topics": [
+            { "topic": "Desi's model", "at": "00:01:00", "points": ["Quen moved to low thinking"], "questions": ["Will desi rerun it?"] },
+            { "topic": "Jessie's model", "at": "00:00:30", "points": ["Converges faster"],
+              "actions": [{ "text": "Post the ID for Desi", "owner": "desi" }] },
+        ]})));
+        let fixes: Corrections = serde_json::from_value(json!([
+            { "heard": "Desi", "correct": "Jessie" }, { "heard": "Quen", "correct": "Qwen" }
+        ])).unwrap();
+        assert_eq!(notes.correct(&fixes), 6);
+        assert_eq!(notes.summary, "Jessie posts the results.");
+        assert_eq!(notes.topics.len(), 1, "the two topics are now one");
+        let t = &notes.topics[0];
+        assert_eq!((t.title.as_str(), t.at_ms), ("Jessie's model", Some(30_000)));
+        assert_eq!(t.points, vec!["Qwen moved to low thinking", "Converges faster"]);
+        assert_eq!(t.actions[0], ActionItem { text: "Post the ID for Jessie".into(), owner: Some("Jessie".into()) });
+        assert_eq!(t.questions[0].text, "Will Jessie rerun it?");
+        assert_eq!(notes.correct(&fixes), 0, "nothing left to fix");
     }
 }
