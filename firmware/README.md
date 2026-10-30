@@ -59,7 +59,8 @@ boards may be attached. The speech models go to the `model` partition at `0x9100
 
 `firmware/local.env` (gitignored, `KEY=VALUE` lines) seeds the settings. The Wi-Fi network
 (`W7C_WIFI_SSID`, `W7C_WIFI_PASSWORD`) only on first boot; the assistant values fill whatever is
-still unset at every boot, so adding one and reflashing takes effect:
+still unset (or at its default) at every boot, so adding one and reflashing takes effect, while
+changing one the device already holds does not:
 
 | Variable | Setting |
 |---|---|
@@ -70,6 +71,7 @@ still unset at every boot, so adding one and reflashing takes effect:
 | `LLM_STOP` | stop sequences, `|`-separated |
 | `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` | JSON objects: template arguments, and fields merged into the request last (e.g. `{"top_k":20}`) |
 | `LLM_TIMEOUT_S` | how long to wait for the server, 5–300 s (default 60) |
+| `LLM_MAX_TOOL_ROUNDS` | model rounds per turn that may call tools, 0–16 (default 6; 0 turns tools off). One more round without tools makes the model answer in words |
 
 Unset options are left out of requests, so the server's defaults apply. Settings → Assistant shows
 them. Without Wi-Fi settings the device opens the setup hotspot.

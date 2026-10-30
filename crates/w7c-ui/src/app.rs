@@ -604,6 +604,11 @@ fn generation(options: &voice_core::settings::ChatOptions) -> String {
         parts.push("extra parameters".into());
     }
     parts.push(format!("timeout {} s", options.timeout_s.get()));
+    parts.push(match options.max_tool_rounds.get() {
+        0 => "no tools".into(),
+        1 => "1 tool round".into(),
+        n => format!("{n} tool rounds"),
+    });
     parts.join(", ")
 }
 

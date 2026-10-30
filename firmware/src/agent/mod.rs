@@ -54,8 +54,6 @@ pub enum Request {
 const IDLE: Duration = Duration::from_secs(30);
 /// After speaking, the microphone stays deaf this long (the room's echo).
 const GUARD: Duration = Duration::from_millis(300);
-/// Rounds that may call tools; one more, without tools, makes the model answer in words.
-const MAX_TOOL_ROUNDS: usize = 6;
 const HISTORY_EXCHANGES: usize = 20;
 const HISTORY_TTL: Duration = Duration::from_secs(10 * 60);
 /// Speech pushed to the player in pieces of about 100 ms.
@@ -330,17 +328,19 @@ impl Agent {
         messages.extend(self.history.snapshot(Instant::now()));
         let mut exchange = vec![Message::new(Role::User, user)];
         let tool_definitions = tools::definitions();
+        // Rounds that may call tools; one more, without tools, makes the model answer in words.
+        let tool_rounds = usize::from(settings.assistant.chat.max_tool_rounds.get());
 
         let mut outcome = Outcome::default();
         let mut llm_failed = false;
         let mut answered = false;
         let mut reply = String::new();
-        for round in 0..=MAX_TOOL_ROUNDS {
+        for round in 0..=tool_rounds {
             if cancelled() || self.speech_failed.is_some() {
                 break;
             }
             // The last round offers no tools, so the model has to answer.
-            let tools: &[serde_json::Value] = if round == MAX_TOOL_ROUNDS { &[] } else { &tool_definitions };
+            let tools: &[serde_json::Value] = if round == tool_rounds { &[] } else { &tool_definitions };
             let mut request = messages.clone();
             request.extend(exchange.iter().cloned());
             let body = build_request(model.as_str(), &request, tools, &settings.assistant.chat);
@@ -361,7 +361,7 @@ impl Agent {
                 }
                 reply.push_str(&round_text);
             }
-            if calls.is_empty() || round == MAX_TOOL_ROUNDS {
+            if calls.is_empty() || round == tool_rounds {
                 if !calls.is_empty() {
                     log::warn!("tool calls after the last round ignored");
                     if self.spoken.is_empty() {

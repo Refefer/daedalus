@@ -476,6 +476,39 @@ impl From<TimeoutSecs> for u16 {
     }
 }
 
+/// How many model rounds in one turn may call tools: 0–16 (default 6). One more round, offered
+/// no tools, makes the model answer in words; 0 turns tools off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct ToolRounds(u8);
+
+impl ToolRounds {
+    pub const MAX: u8 = 16;
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for ToolRounds {
+    fn default() -> Self {
+        Self(6)
+    }
+}
+
+impl TryFrom<u8> for ToolRounds {
+    type Error = Invalid;
+    fn try_from(value: u8) -> Result<Self, Invalid> {
+        if value <= Self::MAX { Ok(Self(value)) } else { invalid("tool rounds must be 0–16") }
+    }
+}
+
+impl From<ToolRounds> for u8 {
+    fn from(value: ToolRounds) -> u8 {
+        value.0
+    }
+}
+
 /// Request options for chat completions. Unset options are left out of the request, so the
 /// server's defaults apply.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,6 +526,7 @@ pub struct ChatOptions {
     /// Merged into the request last: a key here replaces the field the device would send.
     pub extra_params: Option<JsonObject>,
     pub timeout_s: TimeoutSecs,
+    pub max_tool_rounds: ToolRounds,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -894,17 +928,21 @@ mod tests {
     #[test]
     fn chat_options_validate_and_round_trip() {
         let json = r#"{"temperature":0.7,"top_p":1,"max_tokens":300,"thinking":"off","reasoning_effort":"low",
-            "stop":["\n\n"],"chat_template_kwargs":{"foo":true},"extra_params":{"seed":1},"timeout_s":90}"#;
+            "stop":["\n\n"],"chat_template_kwargs":{"foo":true},"extra_params":{"seed":1},"timeout_s":90,
+            "max_tool_rounds":0}"#;
         let options: ChatOptions = serde_json::from_str(json).unwrap();
         assert_eq!(options.temperature.unwrap().get(), 0.7);
         assert_eq!(options.thinking, Thinking::Off);
+        assert_eq!(options.max_tool_rounds.get(), 0);
         let back: ChatOptions = serde_json::from_str(&serde_json::to_string(&options).unwrap()).unwrap();
         assert_eq!(back, options);
         assert!(serde_json::from_str::<ChatOptions>(r#"{"temperature":2.5}"#).is_err());
         assert!(serde_json::from_str::<ChatOptions>(r#"{"timeout_s":1}"#).is_err());
         assert!(serde_json::from_str::<ChatOptions>(r#"{"stop":["a","b","c","d","e"]}"#).is_err());
         assert!(serde_json::from_str::<ChatOptions>(r#"{"extra_params":[1]}"#).is_err());
+        assert!(serde_json::from_str::<ChatOptions>(r#"{"max_tool_rounds":17}"#).is_err());
         assert_eq!(ChatOptions::default().timeout_s.get(), 60);
+        assert_eq!(ChatOptions::default().max_tool_rounds.get(), 6);
     }
 
     #[test]

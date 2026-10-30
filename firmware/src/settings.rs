@@ -179,8 +179,7 @@ fn fill_from_build_env(settings: &mut Settings) -> bool {
         a.api_key = option_env!("LLM_API_KEY").and_then(|v| Secret::try_from(v).ok());
     }
     let mut changed = before != (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some());
-    if a.chat == ChatOptions::default()
-        && let Some(options) = chat_options_from_build_env()
+    if let Some(options) = fill_chat_options(&a.chat)
         && options != a.chat
     {
         a.chat = options;
@@ -189,18 +188,22 @@ fn fill_from_build_env(settings: &mut Settings) -> bool {
     changed
 }
 
-/// Chat request options from `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_THINKING`
-/// (on/off), `LLM_REASONING_EFFORT` (low/medium/high), `LLM_STOP` (`|`-separated),
-/// `LLM_CHAT_TEMPLATE_KWARGS` and `LLM_EXTRA_PARAMS` (JSON objects) and `LLM_TIMEOUT_S`.
-fn chat_options_from_build_env() -> Option<ChatOptions> {
+/// `current` with each chat option that is still at its default replaced by the one from
+/// `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_THINKING` (on/off),
+/// `LLM_REASONING_EFFORT` (low/medium/high), `LLM_STOP` (`|`-separated),
+/// `LLM_CHAT_TEMPLATE_KWARGS` and `LLM_EXTRA_PARAMS` (JSON objects), `LLM_TIMEOUT_S` and
+/// `LLM_MAX_TOOL_ROUNDS`. `None` when none of them is set.
+fn fill_chat_options(current: &ChatOptions) -> Option<ChatOptions> {
     use serde_json::Value;
-    let mut object = serde_json::Map::new();
+    let defaults = serde_json::to_value(ChatOptions::default()).ok()?;
+    let Value::Object(mut object) = serde_json::to_value(current).ok()? else { return None };
+    let mut found = false;
     let number = |v: &str| v.trim().parse::<f64>().ok().map(Value::from);
     let integer = |v: &str| v.trim().parse::<u64>().ok().map(Value::from);
     let word = |v: &str| Some(Value::from(v.trim().to_lowercase()));
     let json = |v: &str| serde_json::from_str::<Value>(v).ok();
     let stops = |v: &str| Some(Value::from(v.split('|').map(str::to_owned).collect::<Vec<_>>()));
-    let fields: [(&str, Option<&str>, &dyn Fn(&str) -> Option<Value>); 9] = [
+    let fields: [(&str, Option<&str>, &dyn Fn(&str) -> Option<Value>); 10] = [
         ("temperature", option_env!("LLM_TEMPERATURE"), &number),
         ("top_p", option_env!("LLM_TOP_P"), &number),
         ("max_tokens", option_env!("LLM_MAX_TOKENS"), &integer),
@@ -210,9 +213,14 @@ fn chat_options_from_build_env() -> Option<ChatOptions> {
         ("chat_template_kwargs", option_env!("LLM_CHAT_TEMPLATE_KWARGS"), &json),
         ("extra_params", option_env!("LLM_EXTRA_PARAMS"), &json),
         ("timeout_s", option_env!("LLM_TIMEOUT_S"), &integer),
+        ("max_tool_rounds", option_env!("LLM_MAX_TOOL_ROUNDS"), &integer),
     ];
     for (key, raw, parse) in fields {
         let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { continue };
+        found = true;
+        if object.get(key) != defaults.get(key) {
+            continue; // set on the device
+        }
         match parse(raw) {
             Some(value) => {
                 object.insert(key.into(), value);
@@ -220,7 +228,7 @@ fn chat_options_from_build_env() -> Option<ChatOptions> {
             None => log::warn!("local.env: can't read the {key} chat option; ignored"),
         }
     }
-    if object.is_empty() {
+    if !found {
         return None;
     }
     serde_json::from_value(Value::Object(object)).map_err(|e| log::warn!("local.env chat options: {e}; ignored")).ok()
