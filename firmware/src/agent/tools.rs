@@ -204,6 +204,61 @@ pub fn definitions() -> Vec<Value> {
                 "required": ["heard", "correct"],
             }),
         ),
+        function_tool(
+            "lists_get",
+            "The user's lists (to-dos, groceries, …) saved on the device, with how much is left on each.",
+            no_parameters(),
+        ),
+        function_tool(
+            "list_show",
+            "One list's items with their #ids and whether each is done.",
+            json!({ "type": "object", "properties": { "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." } }, "required": ["name"] }),
+        ),
+        function_tool(
+            "list_add",
+            "Add items to a list, making the list if there isn't one by that name. Items already on it are skipped.",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." }, "items": { "type": "array", "items": { "type": "string" } } },
+                "required": ["name", "items"],
+            }),
+        ),
+        function_tool(
+            "list_check",
+            "Mark a list item done (or not done again with done=false).",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." }, "item": { "type": "string", "description": "The item: its #id from list_show, or its text or a few of its words." }, "done": { "type": "boolean" } },
+                "required": ["name", "item"],
+            }),
+        ),
+        function_tool(
+            "list_edit",
+            "Change a list item's text.",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." }, "item": { "type": "string", "description": "The item: its #id from list_show, or its text or a few of its words." }, "text": { "type": "string" } },
+                "required": ["name", "item", "text"],
+            }),
+        ),
+        function_tool(
+            "list_remove",
+            "Remove an item from a list, or with clear_done=true remove every done item.",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." }, "item": { "type": "string", "description": "The item: its #id from list_show, or its text or a few of its words." }, "clear_done": { "type": "boolean" } },
+                "required": ["name"],
+            }),
+        ),
+        function_tool(
+            "list_delete",
+            "Delete a whole list (only when the user asks to delete the list itself), or rename it with new_name.",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." }, "new_name": { "type": "string", "description": "Rename instead of deleting." } },
+                "required": ["name"],
+            }),
+        ),
         function_tool("recording_stop", "Stop the recording or note taking that is running.", no_parameters()),
         function_tool(
             "end_conversation",
@@ -230,7 +285,7 @@ impl Agent {
             _ => return ToolResult::error("the arguments must be a JSON object"),
         };
         let result = self.run_tool(name, &args);
-        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "notes_get" | "notes_list" | "notes_search") {
+        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "notes_get" | "notes_list" | "notes_search" | "lists_get" | "list_show") {
             self.ui.send(UiEvent::Transcript { speaker: Speaker::Notice, text: activity(name, &args) });
         }
         result
@@ -398,6 +453,68 @@ impl Agent {
                 }
             }
             "notes_list" => ToolResult::ok(crate::capture::notes::list_saved()),
+            "lists_get" => match crate::lists::read(|l| l.summary()) {
+                Ok(text) => ToolResult::ok(text),
+                Err(e) => ToolResult::error(e),
+            },
+            "list_show" => match crate::lists::read(|l| l.get(text("name").unwrap_or("")).map(|list| list.to_text())) {
+                Ok(Ok(text)) => ToolResult::ok(text),
+                Ok(Err(e)) | Err(e) => ToolResult::error(e),
+            },
+            "list_add" => {
+                let items: Vec<String> = match args.get("items") {
+                    Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+                    Some(Value::String(one)) => vec![one.clone()],
+                    _ => Vec::new(),
+                };
+                let name = text("name").unwrap_or("");
+                match crate::lists::change(|l| l.add_items(name, &items)) {
+                    Ok((list, added)) => ToolResult::ok(format!("added {added} items to \"{list}\"")),
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "list_check" => {
+                let done = args.get("done").and_then(Value::as_bool).unwrap_or(true);
+                let (name, item) = (text("name").unwrap_or(""), text("item").unwrap_or(""));
+                match crate::lists::change(|l| l.set_done(name, item, done)) {
+                    Ok(it) => ToolResult::ok(format!("\"{}\" is {}", it.text, if done { "done" } else { "not done" })),
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "list_edit" => {
+                let (name, item, new) = (text("name").unwrap_or(""), text("item").unwrap_or(""), text("text").unwrap_or(""));
+                match crate::lists::change(|l| l.edit(name, item, new)) {
+                    Ok(it) => ToolResult::ok(format!("item #{} now reads \"{}\"", it.id, it.text)),
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "list_remove" => {
+                let name = text("name").unwrap_or("");
+                if args.get("clear_done").and_then(Value::as_bool).unwrap_or(false) {
+                    return match crate::lists::change(|l| l.clear_done(name)) {
+                        Ok(n) => ToolResult::ok(format!("removed {n} done items")),
+                        Err(e) => ToolResult::error(e),
+                    };
+                }
+                let item = text("item").unwrap_or("");
+                match crate::lists::change(|l| l.remove(name, item)) {
+                    Ok(it) => ToolResult::ok(format!("removed \"{}\"", it.text)),
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "list_delete" => {
+                let name = text("name").unwrap_or("");
+                if let Some(new_name) = text("new_name") {
+                    return match crate::lists::change(|l| l.rename_list(name, new_name)) {
+                        Ok(new) => ToolResult::ok(format!("renamed the list to \"{new}\"")),
+                        Err(e) => ToolResult::error(e),
+                    };
+                }
+                match crate::lists::change(|l| l.delete_list(name)) {
+                    Ok(list) => ToolResult::ok(format!("deleted the list \"{}\" ({} items)", list.name, list.items.len())),
+                    Err(e) => ToolResult::error(e),
+                }
+            }
             "notes_correct" => {
                 let correction = match (
                     text("heard").map(voice_core::settings::Phrase::try_from),
@@ -511,6 +628,11 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         "recording_stop" => "Recording stopped".into(),
         "notes_start" => "Note taking started".into(),
         "reminder_set" => format!("Reminder \"{}\" set", get("label")),
+        "list_add" => format!("Added to {}", get("name")),
+        "list_check" => format!("Checked off on {}", get("name")),
+        "list_edit" => format!("Edited {}", get("name")),
+        "list_remove" => format!("Removed from {}", get("name")),
+        "list_delete" => format!("Changed the list {}", get("name")),
         "reminder_cancel" => format!("Reminder \"{}\" cancelled", get("label")),
         "notes_correct" => format!("Fixed \"{}\" → \"{}\"", get("heard"), get("correct")),
         "end_conversation" => "Conversation ended".into(),

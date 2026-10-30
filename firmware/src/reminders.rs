@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
 use voice_core::reminders::{LocalDateTime, Reminder, Reminders, Repeat};
-use w7c_ui::{Speaker, UiEvent, UiHandle};
+use w7c_ui::{ReminderRow, Speaker, UiEvent, UiHandle};
 
 use crate::audio::{Player, clips};
 use crate::board::sdcard;
@@ -56,9 +56,44 @@ fn with<R>(f: impl FnOnce(&mut Reminders) -> (R, bool)) -> Result<R, String> {
     let reminders = guard.as_mut().ok_or("reminders need the memory card")?;
     let (result, changed) = f(reminders);
     if changed {
+        notify(reminders);
         save(reminders)?;
     }
     Ok(result)
+}
+
+/// Shows the reminders on the lists screen.
+fn notify(reminders: &Reminders) {
+    let year = now().map_or(0, LocalDateTime::year);
+    let rows = reminders
+        .iter()
+        .map(|r| {
+            let mut when = r.at.describe(clock_24h(), year);
+            if r.repeat != Repeat::Once {
+                when.push_str(", ");
+                when.push_str(r.repeat.words());
+            }
+            ReminderRow { id: r.id, label: r.label.as_str().to_owned(), when }
+        })
+        .collect();
+    UiHandle.send(UiEvent::Reminders(rows));
+}
+
+/// Sends the reminders to the screen (when it opens).
+pub fn refresh() {
+    if let Some(reminders) = REMINDERS.lock().expect("reminders").as_ref() {
+        notify(reminders);
+    }
+}
+
+/// Cancels a reminder from the screen.
+pub fn cancel_id(id: u32) {
+    if let Err(e) = with(|r| {
+        let gone = r.cancel_id(id).is_some();
+        (gone, gone)
+    }) {
+        log::warn!("{e}");
+    }
 }
 
 fn save(reminders: &Reminders) -> Result<(), String> {

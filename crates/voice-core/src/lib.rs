@@ -6,6 +6,7 @@ pub mod capture;
 pub mod chat;
 pub mod display_text;
 pub mod http;
+pub mod lists;
 pub mod notes;
 pub mod portal;
 pub mod prompt;

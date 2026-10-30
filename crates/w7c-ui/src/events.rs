@@ -109,6 +109,15 @@ pub enum WebStatus {
     },
 }
 
+/// A reminder as the lists screen shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReminderRow {
+    pub id: u32,
+    pub label: String,
+    /// "Monday, November 2 at 9:00, every weekday".
+    pub when: String,
+}
+
 #[derive(Debug)]
 pub enum UiEvent {
     Assistant(AssistantState),
@@ -126,6 +135,10 @@ pub enum UiEvent {
     ScreenOff,
     /// Turn the screen on (an alarm or reminder went off).
     Wake,
+    /// The lists, after any change.
+    Lists(Box<voice_core::lists::Lists>),
+    /// The reminders, soonest first.
+    Reminders(Vec<ReminderRow>),
     Wifi(WifiStatus),
     Battery(Option<BatteryLevel>),
     TimeSynced,

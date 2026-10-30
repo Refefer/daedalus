@@ -8,6 +8,7 @@ mod capture;
 mod clock;
 #[cfg(feature = "dev-console")]
 mod console;
+mod lists;
 mod net;
 mod reminders;
 mod settings;
@@ -113,6 +114,7 @@ fn main() -> Result<()> {
         timers::start(audio.player().clone())?;
         agent::start(audio.clone())?;
     }
+    lists::load();
     reminders::start(audio.as_ref().map(|a| a.player().clone()))?;
     #[cfg(feature = "dev-console")]
     console::start()?;

@@ -10,7 +10,7 @@ use voice_core::display_text::sanitize;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
-use crate::events::{CaptureKind, NotesShown, SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::events::{CaptureKind, NotesShown, ReminderRow, SetupStatus, UiEvent, WebStatus, WifiStatus};
 use crate::notes_view;
 use crate::scene_view::{self, Shown};
 use crate::{
@@ -101,6 +101,8 @@ pub struct App {
     /// The notes on the notes screen, and whether the screen is open.
     notes: RefCell<Option<NotesShown>>,
     notes_open: Cell<bool>,
+    lists: RefCell<voice_core::lists::Lists>,
+    reminders: RefCell<Vec<ReminderRow>>,
     /// The section shown: `None` for the overview, else a topic's title (kept as notes grow).
     notes_section: RefCell<Option<String>>,
     shown: RefCell<Vec<Shown>>,
@@ -140,6 +142,8 @@ impl App {
             overlay: RefCell::new(None),
             notes: RefCell::new(None),
             notes_open: Cell::new(false),
+            lists: RefCell::default(),
+            reminders: RefCell::default(),
             notes_section: RefCell::new(None),
             shown: RefCell::new(Vec::new()),
             transcript,
@@ -218,6 +222,9 @@ impl App {
                     .collect();
                 status.set_timers(ModelRc::new(VecModel::from(chips)));
             }
+            // Shown by the lists screen (see `lists_view`).
+            UiEvent::Lists(lists) => *self.lists.borrow_mut() = *lists,
+            UiEvent::Reminders(rows) => *self.reminders.borrow_mut() = rows,
             UiEvent::Wake => {
                 self.last_activity.set(Instant::now());
                 self.wake();
