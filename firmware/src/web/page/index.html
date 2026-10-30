@@ -10,8 +10,9 @@
 <header>
   <h1 id="name">W7C</h1>
   <nav id="tabs" hidden>
+    <button data-tab="ask">Ask</button>
     <button data-tab="recordings">Recordings</button>
-    <button data-tab="settings" class="on">Settings</button>
+    <button data-tab="settings">Settings</button>
     <button data-tab="status">Status</button>
   </nav>
   <button id="signout" class="quiet" hidden>Sign out</button>
@@ -35,6 +36,23 @@
       <button id="reload" type="button" class="quiet">Discard changes</button>
       <button id="save" type="button">Save</button>
     </div>
+  </section>
+
+  <section id="ask" class="tab" hidden>
+    <div class="panel row">
+      <label class="unit" for="ask-context">About</label>
+      <select id="ask-context"></select>
+      <button id="ask-new" type="button" class="quiet">New conversation</button>
+    </div>
+    <div id="ask-log"></div>
+    <form id="ask-form" class="panel">
+      <textarea id="ask-question" rows="2" maxlength="2000" placeholder="Ask something; the answer appears here, nothing is spoken"></textarea>
+      <div class="row ask-controls">
+        <label class="unit"><input type="checkbox" id="ask-device"> Also show it on the device</label>
+        <button id="ask-stop" type="button" class="quiet" hidden>Stop</button>
+        <button id="ask-send" type="submit">Ask</button>
+      </div>
+    </form>
   </section>
 
   <section id="recordings" class="tab" hidden>

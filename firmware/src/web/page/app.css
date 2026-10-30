@@ -64,3 +64,13 @@ td:first-child { color: var(--dim); width: 35%; }
 .recording .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .recording .actions button { padding: 6px 14px; font-size: 14px; }
 .recording .actions .danger { color: var(--error); margin-left: auto; }
+#ask-log { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+.bubble { padding: 10px 14px; border-radius: 14px; max-width: 90%; white-space: normal; }
+.bubble.user { align-self: flex-end; background: var(--accent); color: var(--on-accent); }
+.bubble.assistant { align-self: flex-start; background: var(--surface); }
+.bubble.error { color: var(--error); }
+.bubble p { margin: 0 0 8px; } .bubble p:last-child { margin: 0; }
+.bubble ul { margin: 0 0 8px; padding-left: 20px; }
+#ask-question { min-height: 3em; font-family: inherit; font-size: 16px; }
+.ask-controls { margin-top: 8px; justify-content: flex-end; }
+.ask-controls label { margin-right: auto; }

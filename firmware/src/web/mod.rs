@@ -1,4 +1,5 @@
-//! The device's web page over HTTPS: settings, recordings (`recordings.rs`), (later) questions.
+//! The device's web page over HTTPS: settings, recordings (`recordings.rs`) and questions
+//! answered on the page (`ask.rs`).
 //!
 //! The certificate is self-signed and made on the device the first time the page starts (with
 //! the radio on, so the random numbers are true random); the browser warns once. Every `/api/`
@@ -6,6 +7,7 @@
 //! There are no cookies, so other sites can't make a browser act on the device. Port 80 only
 //! redirects to HTTPS. See docs/security.md.
 
+mod ask;
 mod httpd;
 mod recordings;
 
@@ -228,6 +230,7 @@ fn routes(server: &mut Server) -> Result<()> {
         }),
     )?;
     recordings::routes(server)?;
+    ask::routes(server)?;
     // Last: routes match in order.
     server.route(Method::Get, "/*", |req| req.json(404, &json!({ "error": "not found" })))?;
     Ok(())

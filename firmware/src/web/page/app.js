@@ -1,5 +1,6 @@
-// The device's web page: sign in with the access code, record and download, edit settings (a
-// form built from /api/schema), see status. No build step, no libraries.
+// The device's web page: sign in with the access code, ask questions (answered here, silently),
+// record and download, edit settings (a form built from /api/schema), see status. No build step,
+// no libraries.
 'use strict';
 
 const TOKEN_KEY = 'w7c.token';
@@ -72,7 +73,7 @@ async function signIn() {
     const { data } = await api('/api/status');
     $('name').textContent = data.name || 'W7C';
     document.title = data.name || 'W7C';
-    show('recordings');
+    show('ask');
   } catch (e) {
     if (!(e instanceof SignedOut)) signOut('The device did not answer: ' + e.message);
   }
@@ -86,7 +87,7 @@ $('signin-form').addEventListener('submit', (e) => {
 $('signout').addEventListener('click', () => signOut(''));
 for (const b of document.querySelectorAll('#tabs button')) b.addEventListener('click', () => show(b.dataset.tab));
 
-const loaders = { recordings: loadRecordings, settings: loadSettings, status: loadStatus };
+const loaders = { ask: loadAsk, recordings: loadRecordings, settings: loadSettings, status: loadStatus };
 
 function show(tab) {
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.tab === tab);
@@ -311,6 +312,119 @@ function mark(path) {
 }
 
 window.addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); });
+
+// ---- Ask ----
+
+let conversation = null;
+let asking = null; // { job, from, node, text }
+
+async function loadAsk() {
+  const [{ data: list }, { data: status }] = await Promise.all([api('/api/recordings'), api('/api/status')]);
+  const select = $('ask-context');
+  const previous = select.value;
+  const live = status.capture && status.capture.meta.kind === 'notes';
+  const options = [];
+  if (live) options.push(el('option', { value: 'live', text: `The notes being taken now (${status.capture.meta.title || 'untitled'})` }));
+  options.push(el('option', { value: 'none', text: 'Nothing in particular' }));
+  for (const r of list.recordings) {
+    if (!r.active && (r.files['notes.md'] != null || r.files['transcript.txt'] != null)) {
+      const m = r.meta || {};
+      options.push(el('option', { value: r.id, text: `${m.title || 'Notes'} (${m.started || r.id})` }));
+    }
+  }
+  select.replaceChildren(...options);
+  if ([...select.options].some((o) => o.value === previous)) select.value = previous;
+}
+
+/** **bold** spans as elements. */
+function inline(text) {
+  return text.split(/(\*\*[^*]+\*\*)/).filter(Boolean)
+    .map((part) => (/^\*\*[^*]+\*\*$/.test(part) ? el('b', { text: part.slice(2, -2) }) : part));
+}
+
+/** Plain text with "- " lists, **bold** and blank-line paragraphs, as elements (never HTML). */
+function formatted(text) {
+  const blocks = [];
+  const bullet = /^\s*[-*•]\s+/;
+  for (const para of text.split(/\n\s*\n/)) {
+    const lines = para.split('\n').filter((l) => l.trim());
+    let list = null;
+    let p = null;
+    for (const line of lines) {
+      if (bullet.test(line)) {
+        if (!list) { list = el('ul'); blocks.push(list); p = null; }
+        list.append(el('li', {}, inline(line.replace(bullet, ''))));
+      } else {
+        if (!p) { p = el('p'); blocks.push(p); list = null; } else p.append(el('br'));
+        p.append(...inline(line));
+      }
+    }
+  }
+  return blocks;
+}
+
+function bubble(kind, text) {
+  const node = el('div', { class: `bubble ${kind}` }, formatted(text));
+  $('ask-log').append(node);
+  node.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  return node;
+}
+
+$('ask-new').addEventListener('click', () => { conversation = null; $('ask-log').replaceChildren(); });
+$('ask-context').addEventListener('change', () => { conversation = null; });
+$('ask-question').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('ask-form').requestSubmit(); }
+});
+
+$('ask-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const question = $('ask-question').value.trim();
+  if (!question || asking) return;
+  bubble('user', question);
+  $('ask-question').value = '';
+  const { ok, data } = await api('/api/ask', { method: 'POST', json: {
+    question, conversation, context: $('ask-context').value, show_on_device: $('ask-device').checked,
+  } });
+  if (!ok) { bubble('assistant error', data.error || 'The device did not take the question.'); return; }
+  conversation = data.conversation;
+  asking = { job: data.job, from: 0, text: '', node: bubble('assistant', '…') };
+  $('ask-send').disabled = true;
+  $('ask-stop').hidden = false;
+  poll();
+});
+
+$('ask-stop').addEventListener('click', () => { if (asking) api(`/api/ask/${asking.job}`, { method: 'DELETE' }); });
+
+async function poll() {
+  if (!asking) return;
+  try {
+    const { ok, status, data } = await api(`/api/ask/${asking.job}?from=${asking.from}`);
+    if (!ok && status === 404) {
+      // Replaced by a question from another browser.
+      asking.node.append(el('p', { class: 'error', text: data.error || 'The answer is gone.' }));
+      asking = null;
+      $('ask-send').disabled = false;
+      $('ask-stop').hidden = true;
+      return;
+    }
+    if (ok) {
+      asking.text += data.text;
+      asking.from += [...data.text].length;
+      if (asking.text) asking.node.replaceChildren(...formatted(asking.text));
+      if (data.error) asking.node.append(el('p', { class: 'error', text: data.error }));
+      if (data.done) {
+        if (!asking.text && !data.error) asking.node.replaceChildren(el('p', { text: '(No answer.)' }));
+        asking = null;
+        $('ask-send').disabled = false;
+        $('ask-stop').hidden = true;
+        return;
+      }
+    }
+  } catch (e) {
+    if (e instanceof SignedOut) { asking = null; return; }
+  }
+  setTimeout(poll, 300);
+}
 
 // ---- Recordings ----
 

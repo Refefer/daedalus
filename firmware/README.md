@@ -4,8 +4,8 @@ Firmware for the Waveshare ESP32-S3-Touch-LCD-7C: a local voice assistant agains
 OpenAI-compatible endpoint. Rust on ESP-IDF 5.5 (std), with Espressif's C components (RGB panel,
 audio codecs, speech front end) through FFI and the UI in Slint's software renderer.
 
-Status: milestone 2 (voice agent) plus the web page (settings, recordings), recording to the
-memory card and the note taker. Questions from the web page come next, then MCP. The xiaozhi
+Status: milestone 2 (voice agent) plus the web page (questions, recordings, settings), recording
+to the memory card and the note taker. MCP comes next. The xiaozhi
 firmware in `../xiaozhi-esp32` stays as a fallback.
 
 ## Layout
@@ -43,6 +43,7 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 | `timers` | 0 | 3 | PSRAM 4 KB | timer deadlines and alarms |
 | `recorder` | 1 | 3 | PSRAM 8 KB | writes a recording to the card (one per session) |
 | `notes` | 1 | 3 | PSRAM 16 KB | the note taker: transcribes pieces, updates the notes (one per session) |
+| `ask` | 1 | 3 | PSRAM 16 KB | answers questions typed on the web page (started with the first one) |
 | `net` | 0 | 4 | PSRAM 12 KB | Wi-Fi state machine, setup hotspot |
 | `dns` | 0 | 3 | PSRAM 4 KB | captive-portal DNS (only during Wi-Fi setup) |
 | `httpd` (HTTPS) | 1 | 4 | PSRAM 12 KB | the web page (while Wi-Fi is up) |
@@ -122,6 +123,11 @@ speak the text for its own microphone to hear, which tests recordings and the no
   them), and are saved as `notes.md`; when it stops, a final pass finishes them. Ask "what did we
   decide?" during the meeting and the assistant reads the notes (`notes_get`). Only the notes
   and the newest lines go to the model each time, so long meetings don't grow the prompt.
+- **Questions on the web page (Ask):** type a question on the page and the answer streams in
+  there: nothing is spoken and the device carries on (a conversation, a recording, the note
+  taker). Ask about the notes being taken now, a past recording's notes and transcript, or
+  anything. Follow-ups keep the context (10 exchanges, 30 minutes); "Also show it on the device"
+  puts the answer on the screen too, silently. One question at a time.
 - **Web page:** `https://w7c-xxxx.local` (or the device's IP). Settings → Web page shows the
   address, the access code and a QR code that opens the page signed in. The browser warns about
   the certificate once (it's made by the device; compare the fingerprint shown). The page edits
@@ -130,8 +136,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
   downloads and deletes recordings. "New code" signs every browser out. API (each with
   `Authorization: Bearer <code>`): `GET /api/status`, `GET /api/schema`, `GET`/`POST
   /api/settings`, `POST /api/token`, `GET /api/recordings`, `POST /api/recordings/<id>/ticket`,
-  `DELETE /api/recordings/<id>`, `POST /api/capture` (`{"action":"start"|"stop", ...}`); downloads
-  are `GET /dl/<ticket>/<file>` (tickets last 10 minutes; `Range` works).
+  `DELETE /api/recordings/<id>`, `POST /api/capture` (`{"action":"start"|"stop", ...}`),
+  `POST /api/ask` (`{"question", "context": "live"|"none"|<recording id>, "conversation"?}`) then
+  `GET /api/ask/<job>?from=<chars>` until `done`; downloads are `GET /dl/<ticket>/<file>`
+  (tickets last 10 minutes; `Range` works).
 - **Wi-Fi setup:** the screen shows a hotspot name and password with a QR code to join, and a
   second QR code for the setup page; pick a network and enter its password there. It closes on
   success or after 10 minutes.

@@ -28,8 +28,9 @@ host-tested with malformed input:
 
 ## Web page
 
-The page lets anyone with the access code read and change every setting (and, later, download
-recordings and ask the assistant questions). Its protections:
+The page lets anyone with the access code read and change every setting, start, download and
+delete recordings, and ask the assistant questions (including about the notes and transcripts on
+the card). Its protections:
 
 - **Transport:** HTTPS. The device makes an ECDSA P-256 key and a self-signed certificate (CN and
   DNS name `w7c-xxxx.local`) the first time the page starts, with the radio on so the random
@@ -59,9 +60,15 @@ recordings and ask the assistant questions). Its protections:
 
 ## Recordings
 
-Recordings (audio, and later transcripts and notes) are kept unencrypted on the memory card:
+Recordings (audio, transcripts and notes) are kept unencrypted on the memory card:
 anyone holding the card can read them. Recording shows a red chip in the top bar for as long as
-it runs. Delete recordings from the web page when they're no longer needed.
+it runs. The note taker writes down whatever the microphone hears, people in the room who
+aren't part of the meeting included. Transcribing and note-taking send the audio and transcript
+to the configured endpoint, like the assistant's own conversations. Delete recordings from the
+web page when they're no longer needed.
+
+Answers on the web page are rendered as text (lists and bold are built as elements; nothing the
+model writes is inserted as HTML).
 
 ## Secrets at rest
 
