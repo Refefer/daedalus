@@ -1,4 +1,4 @@
-//! The device's web page over HTTPS: settings, (later) recordings and questions.
+//! The device's web page over HTTPS: settings, recordings (`recordings.rs`), (later) questions.
 //!
 //! The certificate is self-signed and made on the device the first time the page starts (with
 //! the radio on, so the random numbers are true random); the browser warns once. Every `/api/`
@@ -7,6 +7,7 @@
 //! redirects to HTTPS. See docs/security.md.
 
 mod httpd;
+mod recordings;
 
 use std::ffi::{CStr, CString};
 use std::sync::{Mutex, OnceLock};
@@ -67,7 +68,7 @@ pub fn start(ip: &str) -> Result<Web> {
         ctrl_port: 32768,
         stack_size: 12 * 1024,
         max_sockets: 4,
-        max_handlers: 16,
+        max_handlers: 24,
         priority: 4,
         core: 1,
     })
@@ -193,7 +194,7 @@ fn advertise() {
 }
 
 /// Wraps an `/api/` handler with the token check.
-fn authed(
+pub(crate) fn authed(
     handler: impl Fn(&mut Request) -> Result<()> + Send + Sync + 'static,
 ) -> impl Fn(&mut Request) -> Result<()> + Send + Sync + 'static {
     move |req| {
@@ -226,6 +227,8 @@ fn routes(server: &mut Server) -> Result<()> {
             req.json(200, &json!({ "ok": true }))
         }),
     )?;
+    recordings::routes(server)?;
+    // Last: routes match in order.
     server.route(Method::Get, "/*", |req| req.json(404, &json!({ "error": "not found" })))?;
     Ok(())
 }
@@ -293,5 +296,8 @@ fn status() -> Value {
         "volume": settings.audio.volume.get(),
         "brightness": settings.display.brightness.get(),
         "memory": { "internal_free": internal, "psram_free": psram },
+        "capture": crate::capture::status().map(|(meta, running_s, dropped_s)| json!({
+            "meta": meta, "running_s": running_s, "dropped_s": dropped_s,
+        })),
     })
 }

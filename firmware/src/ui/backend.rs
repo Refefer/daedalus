@@ -93,6 +93,10 @@ impl Backend for FirmwareBackend {
         crate::net::start_setup();
     }
 
+    fn stop_capture(&self) {
+        crate::capture::request_stop();
+    }
+
     fn new_web_token(&self) {
         crate::web::new_token();
     }

@@ -22,6 +22,11 @@ pub fn set_time_zone(tz: &TzString) {
 
 /// Local time, or `None` while the clock is unset.
 pub fn local_time() -> Option<LocalTime> {
+    local_timestamp().map(|(t, _, _)| t)
+}
+
+/// Local time with seconds, and the Unix time, or `None` until the clock has been set.
+pub fn local_timestamp() -> Option<(LocalTime, u8, i64)> {
     // SAFETY: `time` and `localtime_r` only write the provided out-parameters.
     unsafe {
         let now = sys::time(std::ptr::null_mut());
@@ -32,13 +37,14 @@ pub fn local_time() -> Option<LocalTime> {
         if sys::localtime_r(&now, &mut tm).is_null() {
             return None;
         }
-        Some(LocalTime {
+        let time = LocalTime {
             year: tm.tm_year + 1900,
             month: (tm.tm_mon + 1) as u8,
             day: tm.tm_mday as u8,
             weekday: tm.tm_wday as u8,
             hour: tm.tm_hour as u8,
             minute: tm.tm_min as u8,
-        })
+        };
+        Some((time, tm.tm_sec as u8, now as i64))
     }
 }

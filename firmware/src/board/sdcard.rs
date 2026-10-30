@@ -2,6 +2,8 @@
 //! expander, which is too slow to toggle per transfer, so it is held low (the card is the only
 //! device on this bus) and the SPI driver gets no CS pin. Same as Waveshare's own demo.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use esp_idf_svc::fs::fatfs::Fatfs;
 use esp_idf_svc::hal::gpio::{AnyIOPin, Gpio11, Gpio12, Gpio13};
@@ -16,6 +18,25 @@ use esp_idf_svc::io::vfs::MountedFatfs;
 use super::expander::{Expander, PIN_SD_CS};
 
 pub const MOUNT_POINT: &str = "/sdcard";
+
+/// A card is mounted at [`MOUNT_POINT`].
+static MOUNTED: AtomicBool = AtomicBool::new(false);
+
+pub fn mounted() -> bool {
+    MOUNTED.load(Ordering::Relaxed)
+}
+
+/// The card's size and free space in bytes.
+pub fn space() -> Option<(u64, u64)> {
+    if !mounted() {
+        return None;
+    }
+    let (mut total, mut free) = (0u64, 0u64);
+    let path = c"/sdcard";
+    // SAFETY: a NUL-terminated mount point and two out-parameters.
+    let rc = unsafe { sys::esp_vfs_fat_info(path.as_ptr(), &mut total, &mut free) };
+    (rc == sys::ESP_OK).then_some((total, free))
+}
 
 type Card = SdCardDriver<SdSpiHostDriver<'static, SpiDriver<'static>>>;
 
@@ -68,7 +89,9 @@ impl SdCard {
             speed_khz: raw.real_freq_khz as u32,
         };
 
-        let mounted = MountedFatfs::mount(Fatfs::new_sdcard(0, card)?, MOUNT_POINT, 4).context("mounting FAT")?;
+        // Open files: a recording's audio and transcript, the web page's downloads, spare.
+        let mounted = MountedFatfs::mount(Fatfs::new_sdcard(0, card)?, MOUNT_POINT, 8).context("mounting FAT")?;
+        MOUNTED.store(true, Ordering::Relaxed);
         Ok((Self { _mounted: mounted }, info))
     }
 }

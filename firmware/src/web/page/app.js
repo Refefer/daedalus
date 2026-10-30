@@ -1,5 +1,5 @@
-// The device's web page: sign in with the access code, edit settings (a form built from
-// /api/schema), see status. No build step, no libraries.
+// The device's web page: sign in with the access code, record and download, edit settings (a
+// form built from /api/schema), see status. No build step, no libraries.
 'use strict';
 
 const TOKEN_KEY = 'w7c.token';
@@ -72,7 +72,7 @@ async function signIn() {
     const { data } = await api('/api/status');
     $('name').textContent = data.name || 'W7C';
     document.title = data.name || 'W7C';
-    show('settings');
+    show('recordings');
   } catch (e) {
     if (!(e instanceof SignedOut)) signOut('The device did not answer: ' + e.message);
   }
@@ -86,7 +86,7 @@ $('signin-form').addEventListener('submit', (e) => {
 $('signout').addEventListener('click', () => signOut(''));
 for (const b of document.querySelectorAll('#tabs button')) b.addEventListener('click', () => show(b.dataset.tab));
 
-const loaders = { settings: loadSettings, status: loadStatus };
+const loaders = { recordings: loadRecordings, settings: loadSettings, status: loadStatus };
 
 function show(tab) {
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.tab === tab);
@@ -311,6 +311,86 @@ function mark(path) {
 }
 
 window.addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); });
+
+// ---- Recordings ----
+
+let refreshTimer = null;
+
+const size = (n) => (n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(1)} GB`
+  : n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`);
+const duration = (ms) => {
+  const s = Math.round(ms / 1000), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  return h ? `${h} h ${m} min` : m ? `${m} min ${s % 60} s` : `${s} s`;
+};
+const KIND = { recording: 'Recording', notes: 'Note taking' };
+const FILES = [['audio.wav', 'Audio'], ['transcript.txt', 'Transcript'], ['notes.md', 'Notes']];
+
+async function loadRecordings() {
+  clearTimeout(refreshTimer);
+  const [{ data: list }, { data: status }] = await Promise.all([api('/api/recordings'), api('/api/status')]);
+  const running = status.capture;
+  $('capture-running').hidden = !running;
+  $('capture-start').hidden = !!running || !list.card;
+  if (running) {
+    $('capture-what').textContent = `${KIND[running.meta.kind]}${running.meta.title ? ': ' + running.meta.title : ''}`;
+    $('capture-time').textContent = `for ${duration(running.running_s * 1000)}` +
+      (running.dropped_s ? ` (${running.dropped_s} s lost)` : '');
+  }
+  $('card').textContent = list.card
+    ? `Memory card: ${size(list.free_bytes)} free of ${size(list.total_bytes)} (about ${Math.floor(list.free_bytes / 115e6)} hours of audio).`
+    : 'No memory card. Insert a FAT32-formatted microSD card and restart the device.';
+  const items = list.recordings.map((r) => {
+    const m = r.meta || {};
+    const facts = [m.started || 'Time unknown', m.duration_ms != null && !r.active ? duration(m.duration_ms) : null,
+      r.files['audio.wav'] ? size(r.files['audio.wav']) : null,
+      m.dropped_ms ? `${Math.round(m.dropped_ms / 1000)} s lost` : null,
+      r.active ? 'running' : m.finished === false ? 'interrupted' : null].filter(Boolean);
+    return el('div', { class: 'recording' },
+      el('h3', { text: m.title || KIND[m.kind] || r.id }),
+      el('div', { class: 'meta', text: facts.join(' · ') }),
+      el('div', { class: 'actions' },
+        FILES.filter(([f]) => r.files[f] != null && !(r.active && f === 'audio.wav')).map(([f, label]) =>
+          el('button', { type: 'button', class: 'quiet', text: label, onclick: () => download(r.id, f) })),
+        r.active ? null : el('button', {
+          type: 'button', class: 'quiet danger', text: 'Delete',
+          onclick: async () => {
+            if (!confirm(`Delete "${m.title || r.id}" from the card?`)) return;
+            const res = await api(`/api/recordings/${r.id}`, { method: 'DELETE' });
+            if (!res.ok) alert(res.data.error || 'Not deleted');
+            loadRecordings();
+          },
+        })));
+  });
+  $('recording-list').replaceChildren(...(items.length ? items : [el('p', { class: 'help', text: 'No recordings yet.' })]));
+  if (running && !$('recordings').hidden) refreshTimer = setTimeout(() => loadRecordings().catch(() => {}), 5000);
+}
+
+async function download(id, file) {
+  const { ok, data } = await api(`/api/recordings/${id}/ticket`, { method: 'POST' });
+  if (!ok) { alert(data.error || 'Not available'); return; }
+  // A plain link: the browser shows its own progress and can resume.
+  const a = el('a', { href: `/dl/${data.ticket}/${file}`, download: `${id}-${file}` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+$('capture-start').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const kind = e.submitter?.dataset.kind || 'recording';
+  const { ok, data } = await api('/api/capture', { method: 'POST', json: { action: 'start', kind, title: $('capture-title').value } });
+  $('capture-message').textContent = ok ? '' : data.error;
+  $('capture-title').value = '';
+  loadRecordings();
+});
+
+$('capture-stop').addEventListener('click', async () => {
+  $('capture-stop').disabled = true;
+  const { ok, data } = await api('/api/capture', { method: 'POST', json: { action: 'stop' } });
+  $('capture-stop').disabled = false;
+  $('capture-message').textContent = ok ? '' : data.error;
+  loadRecordings();
+});
 
 // ---- Status ----
 

@@ -10,6 +10,7 @@
 <header>
   <h1 id="name">W7C</h1>
   <nav id="tabs" hidden>
+    <button data-tab="recordings">Recordings</button>
     <button data-tab="settings" class="on">Settings</button>
     <button data-tab="status">Status</button>
   </nav>
@@ -34,6 +35,22 @@
       <button id="reload" type="button" class="quiet">Discard changes</button>
       <button id="save" type="button">Save</button>
     </div>
+  </section>
+
+  <section id="recordings" class="tab" hidden>
+    <div class="panel">
+      <div id="capture-running" hidden>
+        <p><span class="dot"></span> <b id="capture-what"></b> <span id="capture-time"></span></p>
+        <button id="capture-stop" type="button">Stop</button>
+      </div>
+      <form id="capture-start" class="row">
+        <input id="capture-title" maxlength="80" placeholder="Title (optional)">
+        <button type="submit" data-kind="recording">Start recording</button>
+      </form>
+      <p id="capture-message" class="help"></p>
+      <p id="card" class="help"></p>
+    </div>
+    <div id="recording-list"></div>
   </section>
 
   <section id="status" class="tab" hidden>

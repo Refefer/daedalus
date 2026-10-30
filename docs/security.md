@@ -49,8 +49,19 @@ recordings and ask the assistant questions). Its protections:
 - **Input:** a settings document is at most 16 KB, parsed strictly (`Settings::from_json_strict`:
   the same validation as stored settings, unknown fields rejected) and applied whole or not at
   all. Saves from a stale copy are refused (409).
+- **Downloads:** the page asks for a ticket (with the code), then fetches
+  `/dl/<ticket>/<file>` as a plain link so the browser can show progress and resume. A ticket is
+  128 random bits, names one recording, and expires after 10 minutes. File names come from a
+  fixed list and recording ids allow only `0-9 A-Z a-z -`, so no path outside the recording's
+  folder can be named.
 - **Anyone with the code is the owner.** There are no user accounts or roles; the device trusts
   its LAN plus the code. Turn the page off in Settings → Web page if that's too much.
+
+## Recordings
+
+Recordings (audio, and later transcripts and notes) are kept unencrypted on the memory card:
+anyone holding the card can read them. Recording shows a red chip in the top bar for as long as
+it runs. Delete recordings from the web page when they're no longer needed.
 
 ## Secrets at rest
 

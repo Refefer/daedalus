@@ -1,5 +1,6 @@
-//! The speech thread: fetches processed 16 kHz frames from the AFE, reports wake words to the
-//! agent, and while a conversation listens, finds utterances (`voice_core::audio::Endpointer`).
+//! The speech thread: fetches processed 16 kHz frames from the AFE, hands them to a running
+//! recording (`crate::capture::tap`), reports wake words to the agent, and while a conversation
+//! listens, finds utterances (`voice_core::audio::Endpointer`).
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -31,7 +32,8 @@ pub fn run(afe: &Afe) {
         let wanted = if forced != NOT_FORCED {
             forced
         } else if mode == Capture::Off {
-            0
+            // The note taker cuts its transcript at pauses.
+            if crate::capture::wants_vad() { STAGE_VAD } else { 0 }
         } else {
             STAGE_VAD | STAGE_AEC
         };
@@ -57,7 +59,12 @@ pub fn run(afe: &Afe) {
             ));
             ring_free_min = 1.0;
         }
+        crate::capture::tap(frame.audio, frame.speech && stages & STAGE_VAD != 0, mode != Capture::Off);
         if frame.wake_word {
+            if crate::capture::ignores_wake_word() {
+                log::info!("wake word ignored while recording (Settings → Recording)");
+                continue;
+            }
             log::info!("wake word");
             agent::send(Request::Wake);
             continue;

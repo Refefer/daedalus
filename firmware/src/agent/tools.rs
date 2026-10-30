@@ -1,6 +1,7 @@
 //! The device's own tools, offered to the model as OpenAI functions.
 
 use serde_json::{Map, Value, json};
+use voice_core::capture::SessionKind;
 use voice_core::chat::function_tool;
 use voice_core::scene::{self, Keep, Scene};
 use voice_core::settings::{Percent, Theme};
@@ -52,7 +53,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         function_tool(
             "get_device_status",
-            "The device's time, Wi-Fi, battery, volume, brightness, theme and running timers.",
+            "The device's time, Wi-Fi, battery, volume, brightness, theme, running timers and any recording.",
             no_parameters(),
         ),
         function_tool("set_volume", "Set the speaker volume.", level("Percent, 0-100.")),
@@ -108,6 +109,17 @@ pub fn definitions() -> Vec<Value> {
                 "required": ["label"],
             }),
         ),
+        function_tool(
+            "recording_start",
+            "Start recording audio to the memory card, for a meeting or a long conversation. It keeps \
+             recording, while you go on answering, until recording_stop (or the limit in settings). The \
+             recording can be downloaded from the device's web page.",
+            json!({
+                "type": "object",
+                "properties": { "title": { "type": "string", "description": "A short name, e.g. \"Team sync\"." } },
+            }),
+        ),
+        function_tool("recording_stop", "Stop the recording (or note taking) that is running.", no_parameters()),
         function_tool(
             "end_conversation",
             "End the conversation after your reply has been spoken, returning to wake-word standby. Use it when \
@@ -247,6 +259,22 @@ impl Agent {
                     ToolResult::error(format!("no timer named \"{label}\""))
                 }
             }
+            "recording_start" => match crate::capture::start(SessionKind::Recording, text("title"), true) {
+                Ok(meta) => ToolResult::ok(format!(
+                    "recording started; it will be saved as {} on the memory card (download it from the web page)",
+                    meta.id
+                )),
+                Err(e) => ToolResult::error(e),
+            },
+            "recording_stop" => match crate::capture::stop() {
+                Ok(meta) => ToolResult::ok(format!(
+                    "stopped {} after {}; saved as {}",
+                    crate::capture::describe_kind(meta.kind),
+                    crate::capture::duration_words(meta.duration_ms / 1000),
+                    meta.id
+                )),
+                Err(e) => ToolResult::error(e),
+            },
             "end_conversation" => {
                 ToolResult { content: "The conversation will end after your reply.".into(), end_conversation: true }
             }
@@ -268,6 +296,14 @@ impl Agent {
         parts.push(format!("volume {}%", settings.audio.volume.get()));
         parts.push(format!("brightness {}%", settings.display.brightness.get()));
         parts.push(format!("theme {}", if settings.display.theme == Theme::Dark { "dark" } else { "light" }));
+        if let Some((meta, running_s, dropped_s)) = crate::capture::status() {
+            parts.push(format!(
+                "{} running for {}{}",
+                crate::capture::describe_kind(meta.kind),
+                crate::capture::duration_words(running_s),
+                if dropped_s > 0 { format!(" ({dropped_s} s of audio lost)") } else { String::new() }
+            ));
+        }
         let timers = crate::timers::list();
         if timers.is_empty() {
             parts.push("no timers".into());
@@ -295,6 +331,8 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         "ui_clear" => "Cleared the screen".into(),
         "timer_set" => format!("Timer \"{}\" set", get("label")),
         "timer_cancel" => format!("Timer \"{}\" cancelled", get("label")),
+        "recording_start" => "Recording started".into(),
+        "recording_stop" => "Recording stopped".into(),
         "end_conversation" => "Conversation ended".into(),
         other => format!("Used {other}"),
     }

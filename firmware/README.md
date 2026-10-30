@@ -4,8 +4,8 @@ Firmware for the Waveshare ESP32-S3-Touch-LCD-7C: a local voice assistant agains
 OpenAI-compatible endpoint. Rust on ESP-IDF 5.5 (std), with Espressif's C components (RGB panel,
 audio codecs, speech front end) through FFI and the UI in Slint's software renderer.
 
-Status: milestone 2 (voice agent) plus the web page (settings). Recording, the note taker and
-questions from the web page come next, then MCP. The xiaozhi
+Status: milestone 2 (voice agent) plus the web page (settings, recordings) and recording to the
+memory card. The note taker and questions from the web page come next, then MCP. The xiaozhi
 firmware in `../xiaozhi-esp32` stays as a fallback.
 
 ## Layout
@@ -16,6 +16,7 @@ firmware in `../xiaozhi-esp32` stays as a fallback.
 | `src/audio/` | Capture (×3 mic gain, 24→16 kHz) → esp-sr AFE (WakeNet "Computer", VAD, AEC) → endpointing (`speech.rs`); the `Player` (bounded queue, sentence markers, flush) |
 | `src/agent/` | The conversation agent: session, turns (transcribe → streamed chat with tools → sentence-by-sentence speech), native tools (`tools.rs`), the OpenAI-compatible API (`api.rs`) over a small HTTP/1.1 client (`http.rs`) |
 | `src/timers.rs` | Countdown timers set by the agent |
+| `src/capture/` | Recording to the memory card: the audio tap, the recorder thread, the recordings folder |
 | `src/alloc.rs` | Global allocator: tasks that opt in (UI, agent, network) allocate from PSRAM |
 | `src/net/` | Wi-Fi over saved networks, SNTP, the Wi-Fi setup hotspot (`setup.rs`) |
 | `src/settings.rs` | Settings in NVS (see `voice_core::settings`), the home scene, the web page's credentials |
@@ -40,6 +41,7 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 | `agent` | 0 | 4 | PSRAM 16 KB | conversation turns, HTTP, tools |
 | `http-pump` | 1 | 4 | PSRAM 8 KB | reads the chat stream as it arrives (see below) |
 | `timers` | 0 | 3 | PSRAM 4 KB | timer deadlines and alarms |
+| `recorder` | 1 | 3 | PSRAM 8 KB | writes a recording to the card (one per session) |
 | `net` | 0 | 4 | PSRAM 12 KB | Wi-Fi state machine, setup hotspot |
 | `dns` | 0 | 3 | PSRAM 4 KB | captive-portal DNS (only during Wi-Fi setup) |
 | `httpd` (HTTPS) | 1 | 4 | PSRAM 12 KB | the web page (while Wi-Fi is up) |
@@ -103,13 +105,23 @@ prints the web page's access code, for scripted tests of the API).
 - **Settings:** brightness, theme, screen sleep, volume, time zone and 12/24-hour clock, Wi-Fi
   networks (forget, or add one through the setup hotspot), assistant endpoint (read-only), the
   web page, about.
+- **Recording:** "Computer, record this meeting" (the `recording_start` tool) or Start on the web
+  page. Audio goes to `/sdcard/recordings/<date-time>/audio.wav` (16 kHz mono, about 115 MB per
+  hour) while the assistant keeps working; a red chip in the top bar shows the time, and tapping
+  it asks whether to stop. It stops by itself at the limit in settings (4 hours by default) or
+  when the card is nearly full. What the wake word does meanwhile is a setting: answer, answer but
+  leave the exchange out of the notes, or ignore it (tap the microphone instead). Download or
+  delete recordings on the web page. The card must be FAT32 (exFAT isn't supported).
 - **Web page:** `https://w7c-xxxx.local` (or the device's IP). Settings → Web page shows the
   address, the access code and a QR code that opens the page signed in. The browser warns about
   the certificate once (it's made by the device; compare the fingerprint shown). The page edits
   every setting, including the assistant's endpoint, models and chat options, Wi-Fi networks
-  and MCP servers; secrets show as "saved" and are kept unless replaced. "New code" signs every
-  browser out. API: `GET /api/status`, `GET /api/schema`, `GET`/`POST /api/settings`,
-  `POST /api/token`, each with `Authorization: Bearer <code>`.
+  and MCP servers; secrets show as "saved" and are kept unless replaced. It also starts, stops,
+  downloads and deletes recordings. "New code" signs every browser out. API (each with
+  `Authorization: Bearer <code>`): `GET /api/status`, `GET /api/schema`, `GET`/`POST
+  /api/settings`, `POST /api/token`, `GET /api/recordings`, `POST /api/recordings/<id>/ticket`,
+  `DELETE /api/recordings/<id>`, `POST /api/capture` (`{"action":"start"|"stop", ...}`); downloads
+  are `GET /dl/<ticket>/<file>` (tickets last 10 minutes; `Range` works).
 - **Wi-Fi setup:** the screen shows a hotspot name and password with a QR code to join, and a
   second QR code for the setup page; pick a network and enter its password there. It closes on
   success or after 10 minutes.
@@ -142,6 +154,13 @@ Carried over from the xiaozhi board code and confirmed here:
   80 KB stays free during conversations, with no change in render speed.
 - Code and read-only data execute from PSRAM, so the embedded fonts (six sizes, Latin-1) cost
   about 2 MB of PSRAM as well as flash.
+- Recording: the speech thread copies each AFE frame into one of ten preallocated one-second
+  blocks and never waits; if the card stalls longer than that, audio is dropped and counted
+  (`dropped_ms`). The WAV header and `meta.json` are rewritten and synced every 10 s.
+- Downloads run at about 540 KB/s (an hour of audio in under 4 minutes). Two things limited them:
+  lwIP's 5.7 KB TCP send buffer (now 16 KB, in PSRAM) and reading the card into a PSRAM buffer,
+  which makes the SD driver fetch one 512-byte sector per transfer (downloads read through an
+  8 KB DMA-capable buffer instead). A download slows the assistant's speech while it runs.
 - The web page costs about 7 KB of internal RAM while serving (sockets and task control blocks;
   stacks, TLS buffers and mDNS are in PSRAM).
 - `esp_idf_svc::http::server` always answers with chunked bodies (it drops `Content-Length`) and

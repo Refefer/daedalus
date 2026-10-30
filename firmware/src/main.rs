@@ -4,6 +4,7 @@ mod agent;
 mod alloc;
 mod audio;
 mod board;
+mod capture;
 mod clock;
 #[cfg(feature = "dev-console")]
 mod console;
