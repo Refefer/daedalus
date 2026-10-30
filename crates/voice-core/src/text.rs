@@ -64,8 +64,12 @@ pub struct TextToolCalls {
     pub unparsed: Vec<String>,
 }
 
-/// Openers and their closers. A `<function=…>` outside a `<tool_call>` counts too.
-const CALL_TAGS: [(&str, &str); 2] = [("<tool_call>", "</tool_call>"), ("<function=", "</function>")];
+/// Openers and their closers. A `<function=…>` outside a `<tool_call>` counts too, and so does
+/// a lone `<parameter=…>` (a piece of a call the server half parsed: dropped, as it won't parse).
+const CALL_TAGS: [(&str, &str); 3] =
+    [("<tool_call>", "</tool_call>"), ("<function=", "</function>"), ("<parameter=", "</parameter>")];
+/// Closers left over from calls the server parsed (or half parsed): never text.
+const STRAY_TAGS: [&str; 3] = ["</tool_call>", "</function>", "</parameter>"];
 /// A call longer than this is given up on (its text is dropped, not spoken).
 const MAX_CALL_TEXT: usize = 16 * 1024;
 
@@ -104,12 +108,22 @@ impl TextToolCalls {
                         self.inside = Some(close);
                         continue;
                     }
-                    let keep = CALL_TAGS.iter().map(|(open, _)| partial_suffix_len(&self.pending, open)).max().unwrap_or(0);
+                    let keep = CALL_TAGS
+                        .iter()
+                        .map(|(open, _)| *open)
+                        .chain(STRAY_TAGS)
+                        .map(|tag| partial_suffix_len(&self.pending, tag))
+                        .max()
+                        .unwrap_or(0);
                     let cut = self.pending.len() - keep;
                     out.push_str(&self.pending[..cut]);
                     self.pending.drain(..cut);
-                    // A stray closer left by a `<function=…>` inside a `<tool_call>` isn't text either.
-                    return out.replace("</tool_call>", "");
+                    for tag in STRAY_TAGS {
+                        if out.contains(tag) {
+                            out = out.replace(tag, "");
+                        }
+                    }
+                    return out;
                 }
             }
         }
@@ -117,7 +131,10 @@ impl TextToolCalls {
 
     /// The rest of the text, and the calls found. An unfinished call is still tried.
     pub fn finish(&mut self) -> (String, Vec<ToolCall>) {
-        let rest = std::mem::take(&mut self.pending);
+        let mut rest = std::mem::take(&mut self.pending);
+        for tag in STRAY_TAGS {
+            rest = rest.replace(tag, "");
+        }
         let text = if self.inside.take().is_some() {
             self.call.push_str(&rest);
             self.end_call();
@@ -402,6 +419,13 @@ mod tests {
         // Garbage is dropped from the text and reported; ordinary text with "<" passes.
         let (text, calls, unparsed) = text_calls("a <tool_call>oops</tool_call> b < c", 2);
         assert_eq!((text.as_str(), calls.len(), unparsed), ("a  b < c", 0, vec!["oops".to_owned()]));
+        // Leftovers of a call the server took: stray closers and lone parameters are never text.
+        for step in [1, 2, 5, 100] {
+            let (text, calls, unparsed) =
+                text_calls("Here you go.\n</parameter>\n</function>\n</tool_call> <parameter=cards>\n[{}]\n</parameter> Done.</", step);
+            assert_eq!((text.as_str(), calls.len()), ("Here you go.\n\n\n  Done.</", 0));
+            assert_eq!(unparsed.len(), 1);
+        }
     }
 
     fn think(chunks: &[&str]) -> String {

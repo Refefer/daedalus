@@ -199,7 +199,10 @@ pub fn list_saved() -> String {
 pub fn read_saved(id: Option<&str>) -> Result<String, String> {
     let all = saved();
     let (id, meta) = match id {
-        Some(id) => all.into_iter().find(|(i, _)| i.as_str() == id).ok_or_else(|| format!("no saved notes with id {id}"))?,
+        Some(id) => match all.iter().position(|(i, _)| i.as_str() == id) {
+            Some(at) => all.into_iter().nth(at).expect("found"),
+            None => return Err(unknown_id(id, &all)),
+        },
         None => all.into_iter().next().ok_or("there are no saved notes on the memory card")?,
     };
     let lines = std::fs::read_to_string(path(&id, RecordingFile::Transcript)).map(|t| t.lines().count()).unwrap_or(0);
@@ -218,7 +221,7 @@ pub fn search_saved(query: &str, id: Option<&str>) -> Result<String, String> {
     let all: Vec<_> = saved().into_iter().filter(|(i, _)| id.is_none_or(|id| i.as_str() == id)).take(SEARCH_SESSIONS).collect();
     if all.is_empty() {
         return Err(match id {
-            Some(id) => format!("no saved notes with id {id}"),
+            Some(id) => unknown_id(id, &saved()),
             None => "there are no saved notes on the memory card".into(),
         });
     }
@@ -268,6 +271,15 @@ pub fn search_saved(query: &str, id: Option<&str>) -> Result<String, String> {
     } else {
         format!("Matches in {found} of {} saved sessions, newest first:\n{out}", all.len())
     })
+}
+
+/// The error for an id the model made up, with the real ones to pick from.
+fn unknown_id(id: &str, all: &[(RecordingId, Option<RecordingMeta>)]) -> String {
+    let known: Vec<String> = all.iter().take(5).map(|(i, m)| format!("{} (\"{}\")", i.as_str(), title_of(m))).collect();
+    if known.is_empty() {
+        return "there are no saved notes on the memory card".into();
+    }
+    format!("no saved notes with id {id}; the newest are: {} (notes_list has them all)", known.join(", "))
 }
 
 fn clip(text: &mut String, max: usize) {

@@ -320,15 +320,16 @@ impl Agent {
                 }
             }
             "notes_get" => {
-                let live = match text("id") {
+                let id = text("id").map(str::trim).filter(|id| !id.is_empty());
+                let live = match id {
                     None => crate::capture::notes::describe(40),
                     Some(id) if crate::capture::active_id().as_deref() == Some(id) => crate::capture::notes::describe(40),
                     Some(_) => None,
                 };
                 match live {
                     Some(text) => ToolResult::ok(text),
-                    None => match crate::capture::notes::read_saved(text("id")) {
-                        Ok(notes) if text("id").is_none() => {
+                    None => match crate::capture::notes::read_saved(id) {
+                        Ok(notes) if id.is_none() => {
                             ToolResult::ok(format!("No notes are being taken now. The most recent saved notes:\n\n{notes}"))
                         }
                         Ok(notes) => ToolResult::ok(notes),
@@ -337,7 +338,10 @@ impl Agent {
                 }
             }
             "notes_list" => ToolResult::ok(crate::capture::notes::list_saved()),
-            "notes_search" => match crate::capture::notes::search_saved(text("query").unwrap_or(""), text("id")) {
+            "notes_search" => match crate::capture::notes::search_saved(
+                text("query").unwrap_or(""),
+                text("id").map(str::trim).filter(|id| !id.is_empty()),
+            ) {
                 Ok(found) => ToolResult::ok(found),
                 Err(e) => ToolResult::error(e),
             },

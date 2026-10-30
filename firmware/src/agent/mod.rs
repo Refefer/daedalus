@@ -435,6 +435,8 @@ impl Agent {
         let mut chat = ChatStream::default();
         let mut think = ThinkFilter::default();
         let mut text_calls = TextToolCalls::default();
+        // The reply as sent (logged when it has tool-call markup in it).
+        let mut raw = String::new();
         let mut splitter = SentenceSplitter::default();
         let mut text = String::new();
         let mut stream_error: Option<String> = None;
@@ -452,6 +454,9 @@ impl Agent {
             sse.feed(&buf[..n], &mut |data| match chat.feed(data) {
                 Ok(delta) => {
                     if !delta.content.is_empty() {
+                        if raw.len() < 8 * 1024 {
+                            raw.push_str(&delta.content);
+                        }
                         sentences.extend(splitter.push(&text_calls.push(&think.push(&delta.content))));
                     }
                 }
@@ -478,6 +483,9 @@ impl Agent {
         let (ending_rest, written_calls) = text_calls.finish();
         for call in &text_calls.unparsed {
             log::warn!("a tool call written as text didn't parse: {call}");
+        }
+        if ["<tool_call", "<function", "<parameter", "</"].iter().any(|tag| raw.contains(tag)) {
+            log::warn!("reply with tool-call markup: {:.3000}", raw.escape_debug());
         }
         if !cancelled() && self.speech_failed.is_none() {
             let mut rest = splitter.push(&(ending + &ending_rest));
