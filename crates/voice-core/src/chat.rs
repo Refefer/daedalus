@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::settings::{ChatOptions, ReasoningEffort, Thinking};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     System,
@@ -86,8 +88,8 @@ impl Message {
 }
 
 /// The body of `POST /chat/completions` (streamed). `tools` is an array of OpenAI tool
-/// definitions; an empty array sends none.
-pub fn build_request(model: &str, messages: &[Message], tools: &[Value]) -> String {
+/// definitions; an empty array sends none. Unset options are left out.
+pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options: &ChatOptions) -> String {
     let mut body = json!({
         "model": model,
         "stream": true,
@@ -95,6 +97,46 @@ pub fn build_request(model: &str, messages: &[Message], tools: &[Value]) -> Stri
     });
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
+    }
+    if let Some(t) = options.temperature {
+        body["temperature"] = t.get().into();
+    }
+    if let Some(p) = options.top_p {
+        body["top_p"] = p.get().into();
+    }
+    if let Some(n) = options.max_tokens {
+        body["max_tokens"] = n.get().into();
+    }
+    if !options.stop.get().is_empty() {
+        body["stop"] = options.stop.get().into();
+    }
+    if options.thinking != Thinking::Off
+        && let Some(effort) = options.reasoning_effort
+    {
+        body["reasoning_effort"] = match effort {
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        }
+        .into();
+    }
+    let mut kwargs = options.chat_template_kwargs.as_ref().map(|k| k.get().clone()).unwrap_or_default();
+    match options.thinking {
+        Thinking::On => {
+            kwargs.insert("enable_thinking".into(), true.into());
+        }
+        Thinking::Off => {
+            kwargs.insert("enable_thinking".into(), false.into());
+        }
+        Thinking::Default => {}
+    }
+    if !kwargs.is_empty() {
+        body["chat_template_kwargs"] = Value::Object(kwargs);
+    }
+    if let Some(extra) = &options.extra_params {
+        for (key, value) in extra.get() {
+            body[key.as_str()] = value.clone();
+        }
     }
     body.to_string()
 }
@@ -300,7 +342,7 @@ mod tests {
             Message::tool_result("c1", "ok"),
         ];
         let tools = [function_tool("set_volume", "Sets it.", json!({"type": "object"}))];
-        let body: Value = serde_json::from_str(&build_request("m", &messages, &tools)).unwrap();
+        let body: Value = serde_json::from_str(&build_request("m", &messages, &tools, &ChatOptions::default())).unwrap();
         assert_eq!(
             body,
             json!({
@@ -319,8 +361,30 @@ mod tests {
                 }}],
             })
         );
-        let plain: Value = serde_json::from_str(&build_request("m", &messages[..1], &[])).unwrap();
+        let plain: Value = serde_json::from_str(&build_request("m", &messages[..1], &[], &ChatOptions::default())).unwrap();
         assert!(plain.get("tools").is_none());
+    }
+
+    #[test]
+    fn applies_chat_options() {
+        let options: ChatOptions = serde_json::from_str(
+            r#"{"temperature":0.7,"max_tokens":300,"thinking":"off","reasoning_effort":"low","stop":["END"],
+                "chat_template_kwargs":{"enable_thinking":true,"x":1},"extra_params":{"temperature":0.2,"seed":7}}"#,
+        )
+        .unwrap();
+        let body: Value =
+            serde_json::from_str(&build_request("m", &[Message::new(Role::User, "hi")], &[], &options)).unwrap();
+        assert_eq!(body["max_tokens"], 300);
+        assert_eq!(body["stop"], json!(["END"]));
+        // Thinking wins over the raw kwargs; effort is dropped when thinking is off.
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false, "x": 1}));
+        assert!(body.get("reasoning_effort").is_none());
+        // Extra parameters are merged last.
+        assert_eq!(body["temperature"], 0.2);
+        assert_eq!(body["seed"], 7);
+        let default: Value =
+            serde_json::from_str(&build_request("m", &[], &[], &ChatOptions::default())).unwrap();
+        assert!(default.get("chat_template_kwargs").is_none() && default.get("temperature").is_none());
     }
 
     #[test]

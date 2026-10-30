@@ -336,6 +336,163 @@ pub struct Assistant {
     pub tts_model: Option<Identifier>,
     pub voice: Option<Identifier>,
     pub system_prompt: Option<LongText>,
+    /// How chat requests are made (the same knobs as ai-town's endpoints).
+    pub chat: ChatOptions,
+}
+
+/// A value in hundredths, 0..=`MAX` (stored and written as a decimal: 0.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Hundredths<const MAX: u16>(u16);
+
+impl<const MAX: u16> Hundredths<MAX> {
+    pub fn get(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+}
+
+impl<const MAX: u16> TryFrom<f64> for Hundredths<MAX> {
+    type Error = Invalid;
+    fn try_from(value: f64) -> Result<Self, Invalid> {
+        let hundredths = (value * 100.0).round();
+        if value.is_finite() && (0.0..=f64::from(MAX)).contains(&hundredths) {
+            Ok(Self(hundredths as u16))
+        } else {
+            invalid(format!("must be between 0 and {}", f64::from(MAX) / 100.0))
+        }
+    }
+}
+
+impl<const MAX: u16> From<Hundredths<MAX>> for f64 {
+    fn from(value: Hundredths<MAX>) -> f64 {
+        value.get()
+    }
+}
+
+/// Whether the model reasons before answering (`chat_template_kwargs.enable_thinking`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Thinking {
+    /// Not sent: the server decides.
+    #[default]
+    Default,
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+/// A JSON object of at most 1 KB, passed through to the server as is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Map<String, serde_json::Value>", into = "serde_json::Map<String, serde_json::Value>")]
+pub struct JsonObject(serde_json::Map<String, serde_json::Value>);
+
+impl JsonObject {
+    pub const MAX_BYTES: usize = 1024;
+
+    pub fn get(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.0
+    }
+}
+
+impl TryFrom<serde_json::Map<String, serde_json::Value>> for JsonObject {
+    type Error = Invalid;
+    fn try_from(map: serde_json::Map<String, serde_json::Value>) -> Result<Self, Invalid> {
+        if serde_json::to_string(&map).map_or(usize::MAX, |s| s.len()) > Self::MAX_BYTES {
+            invalid(format!("at most {} bytes of JSON", Self::MAX_BYTES))
+        } else {
+            Ok(Self(map))
+        }
+    }
+}
+
+impl From<JsonObject> for serde_json::Map<String, serde_json::Value> {
+    fn from(value: JsonObject) -> Self {
+        value.0
+    }
+}
+
+/// Up to 4 stop sequences of 1–32 bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct StopList(Vec<String>);
+
+impl StopList {
+    pub fn get(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<String>> for StopList {
+    type Error = Invalid;
+    fn try_from(stops: Vec<String>) -> Result<Self, Invalid> {
+        if stops.len() > 4 || stops.iter().any(|s| s.is_empty() || s.len() > 32) {
+            invalid("at most 4 stop sequences of 1–32 bytes")
+        } else {
+            Ok(Self(stops))
+        }
+    }
+}
+
+impl From<StopList> for Vec<String> {
+    fn from(value: StopList) -> Self {
+        value.0
+    }
+}
+
+/// Seconds to wait for the chat server (connect, first token, between chunks): 5–300.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct TimeoutSecs(u16);
+
+impl TimeoutSecs {
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl Default for TimeoutSecs {
+    fn default() -> Self {
+        Self(60)
+    }
+}
+
+impl TryFrom<u16> for TimeoutSecs {
+    type Error = Invalid;
+    fn try_from(value: u16) -> Result<Self, Invalid> {
+        if (5..=300).contains(&value) { Ok(Self(value)) } else { invalid("a timeout must be 5–300 seconds") }
+    }
+}
+
+impl From<TimeoutSecs> for u16 {
+    fn from(value: TimeoutSecs) -> u16 {
+        value.0
+    }
+}
+
+/// Request options for chat completions. Unset options are left out of the request, so the
+/// server's defaults apply.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatOptions {
+    pub temperature: Option<Hundredths<200>>,
+    pub top_p: Option<Hundredths<100>>,
+    pub max_tokens: Option<std::num::NonZeroU32>,
+    pub thinking: Thinking,
+    /// Sent unless thinking is off.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub stop: StopList,
+    /// Members are copied into `chat_template_kwargs` (`thinking` wins over `enable_thinking`).
+    pub chat_template_kwargs: Option<JsonObject>,
+    /// Merged into the request last: a key here replaces the field the device would send.
+    pub extra_params: Option<JsonObject>,
+    pub timeout_s: TimeoutSecs,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -732,6 +889,22 @@ mod tests {
         assert!(!networks.remove(&"net5".try_into().unwrap()));
         let duplicate = r#"[{"ssid":"a","password":""},{"ssid":"a","password":""}]"#;
         assert!(serde_json::from_str::<WifiNetworks>(duplicate).is_err());
+    }
+
+    #[test]
+    fn chat_options_validate_and_round_trip() {
+        let json = r#"{"temperature":0.7,"top_p":1,"max_tokens":300,"thinking":"off","reasoning_effort":"low",
+            "stop":["\n\n"],"chat_template_kwargs":{"foo":true},"extra_params":{"seed":1},"timeout_s":90}"#;
+        let options: ChatOptions = serde_json::from_str(json).unwrap();
+        assert_eq!(options.temperature.unwrap().get(), 0.7);
+        assert_eq!(options.thinking, Thinking::Off);
+        let back: ChatOptions = serde_json::from_str(&serde_json::to_string(&options).unwrap()).unwrap();
+        assert_eq!(back, options);
+        assert!(serde_json::from_str::<ChatOptions>(r#"{"temperature":2.5}"#).is_err());
+        assert!(serde_json::from_str::<ChatOptions>(r#"{"timeout_s":1}"#).is_err());
+        assert!(serde_json::from_str::<ChatOptions>(r#"{"stop":["a","b","c","d","e"]}"#).is_err());
+        assert!(serde_json::from_str::<ChatOptions>(r#"{"extra_params":[1]}"#).is_err());
+        assert_eq!(ChatOptions::default().timeout_s.get(), 60);
     }
 
     #[test]

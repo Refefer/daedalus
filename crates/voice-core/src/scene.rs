@@ -258,8 +258,10 @@ fn yes() -> bool {
     true
 }
 
+/// Fields a widget kind doesn't use are ignored: models whose tool arguments are constrained
+/// to the schema (which lists every kind's fields) tend to fill in extra ones.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Widget {
     /// The current time (and date).
     Clock {
@@ -280,6 +282,7 @@ pub enum Widget {
         #[serde(default)]
         id: Option<WidgetId>,
         label: String,
+        #[serde(deserialize_with = "string_or_number")]
         value: String,
         #[serde(default)]
         unit: Option<String>,
@@ -669,9 +672,72 @@ impl Scene {
     }
 }
 
+/// JSON Schema for one widget: every field any widget kind takes, so servers that constrain
+/// tool arguments to the schema still let the model write them.
+fn widget_schema() -> serde_json::Value {
+    use serde_json::json;
+    let icons: Vec<serde_json::Value> = IconName::ALL.iter().map(|n| serde_json::to_value(n).expect("icon names")).collect();
+    let action = json!({
+        "type": "object",
+        "description": "{\"say\": text} acts as if the user said it; {\"tool\": name, \"args\": {...}, \"value_arg\": name} calls a tool, passing a toggle or slider value as value_arg.",
+        "properties": {
+            "say": { "type": "string" },
+            "tool": { "type": "string" },
+            "args": { "type": "object" },
+            "value_arg": { "type": "string" }
+        }
+    });
+    json!({
+        "type": "object",
+        "description": "Fields by type: clock {date?}; text {text, size?}; stat {label, value, unit?, trend?}; \
+            list {items, checkable?}; table {rows}; progress {label?, value, max?}; chart {label?, style?, points}; \
+            countdown {label?, seconds}; icon {name, label?}; qr {payload, label?}; button {label, action}; \
+            toggle {label, on, action?}; slider {label, value, min?, max?, action?}.",
+        "properties": {
+            "type": {
+                "type": "string",
+                "enum": ["clock", "text", "stat", "list", "table", "progress", "chart", "countdown", "icon", "qr", "button", "toggle", "slider"]
+            },
+            "id": { "type": "string", "description": "a-z, 0-9, _ and -; lets ui_update change this widget later." },
+            "text": { "type": "string" },
+            "size": { "type": "string", "enum": ["small", "body", "large", "huge"] },
+            "label": { "type": "string" },
+            "value": { "type": ["number", "string"], "description": "stat: the figure; progress: 0..max; slider: min..max." },
+            "unit": { "type": "string" },
+            "trend": { "type": "string", "enum": ["up", "down", "flat"] },
+            "items": {
+                "type": "array",
+                "maxItems": MAX_LIST_ITEMS,
+                "items": { "type": "string" },
+                "description": "list: the entries, e.g. [\"milk\", \"eggs\"]."
+            },
+            "checkable": { "type": "boolean" },
+            "rows": {
+                "type": "array",
+                "maxItems": MAX_TABLE_ROWS,
+                "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
+                "description": "[[key, value], ...]"
+            },
+            "max": { "type": "number" },
+            "min": { "type": "number" },
+            "style": { "type": "string", "enum": ["line", "bars"] },
+            "points": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": MAX_CHART_POINTS },
+            "seconds": { "type": "integer", "minimum": 1, "maximum": MAX_COUNTDOWN_SECONDS },
+            "name": { "type": "string", "enum": icons },
+            "payload": { "type": "string", "description": "QR code content, e.g. a URL." },
+            "on": { "type": "boolean" },
+            "date": { "type": "boolean" },
+            "action": action
+        },
+        "required": ["type"]
+    })
+}
+
+/// Appended to `ui_show` errors so the model's next try has a pattern to follow.
+pub const EXAMPLES: &str = r#"Examples: {"type":"list","id":"shopping","items":["milk","eggs"],"checkable":true}; {"type":"stat","label":"High","value":"16","unit":"°C"}; {"type":"text","text":"Rain after 6 pm."}; {"type":"countdown","label":"Tea","seconds":300}."#;
+
 /// JSON Schema for the scene the agent passes to its `ui_show` tool.
 pub fn schema() -> serde_json::Value {
-    let icons: Vec<serde_json::Value> = IconName::ALL.iter().map(|n| serde_json::to_value(n).expect("icon names")).collect();
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -691,23 +757,7 @@ pub fn schema() -> serde_json::Value {
                     "properties": {
                         "span": { "type": "integer", "minimum": 1, "maximum": COLUMNS, "description": "Columns, default 4." },
                         "title": { "type": "string" },
-                        "widgets": {
-                            "type": "array",
-                            "minItems": 1,
-                            "items": {
-                                "type": "object",
-                                "description": "Fields by type: clock {date?}; text {text, size?: small|body|large|huge};                                     stat {label, value, unit?, trend?: up|down|flat}; list {items: [string or {text, detail?, checked?}], checkable?};                                     table {rows: [[key, value]]}; progress {label?, value, max? (default 1)};                                     chart {label?, style?: line|bars, points: [2-64 numbers]}; countdown {label?, seconds};                                     icon {name, label?}; qr {payload, label?}; button {label, action}; toggle {label, on, action?};                                     slider {label, value, min?, max?, action?}. Optional id (a-z, 0-9, _ -) for ui_update.                                     action: {say: text} acts as if the user said it; {tool, args?, value_arg?} calls a tool,                                     passing a toggle or slider value as value_arg.",
-                                "properties": {
-                                    "type": {
-                                        "type": "string",
-                                        "enum": ["clock", "text", "stat", "list", "table", "progress", "chart", "countdown", "icon", "qr", "button", "toggle", "slider"]
-                                    },
-                                    "id": { "type": "string" },
-                                    "name": { "type": "string", "enum": icons }
-                                },
-                                "required": ["type"]
-                            }
-                        }
+                        "widgets": { "type": "array", "minItems": 1, "items": widget_schema() }
                     },
                     "required": ["widgets"]
                 }
@@ -715,6 +765,15 @@ pub fn schema() -> serde_json::Value {
         },
         "required": ["cards"]
     })
+}
+
+/// A stat's figure: models write numbers as often as strings.
+fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        other => Err(serde::de::Error::custom(format!("expected a string or number, got {other}"))),
+    }
 }
 
 #[cfg(test)]
@@ -768,11 +827,9 @@ mod tests {
             "{e}"
         );
         let typo = r#"{"cards":[{"widgets":[{"type":"stat","lable":"x","value":"1"}]}]}"#;
-        assert!(
-            Scene::parse(typo)
-                .unwrap_err()
-                .contains("unknown field `lable`")
-        );
+        assert!(Scene::parse(typo).unwrap_err().contains("missing field `label`"));
+        let extra = r#"{"cards":[{"widgets":[{"type":"list","items":["a"],"value":"junk"}]}]}"#;
+        assert!(Scene::parse(extra).is_ok());
         let range =
             r#"{"cards":[{"widgets":[{"type":"text","text":"a"},{"type":"progress","value":2}]}]}"#;
         assert_eq!(
@@ -817,6 +874,21 @@ mod tests {
         assert!(e.contains("1–20"), "{e}");
         let e = scene.update("items", &patch(serde_json::json!({"items": 5}))).unwrap_err();
         assert!(e.starts_with("fields") && e.contains("invalid type"), "{e}");
+    }
+
+    #[test]
+    fn stat_values_may_be_numbers() {
+        let scene = Scene::parse(r#"{"cards":[{"widgets":[{"type":"stat","label":"High","value":16.5}]}]}"#).unwrap();
+        let Widget::Stat { value, .. } = &scene.cards()[0].widgets[0] else { panic!() };
+        assert_eq!(value, "16.5");
+    }
+
+    #[test]
+    fn the_schema_names_every_field_the_parser_reads() {
+        let props = schema()["properties"]["cards"]["items"]["properties"]["widgets"]["items"]["properties"].clone();
+        for field in ["items", "rows", "points", "seconds", "payload", "action", "label", "value", "text"] {
+            assert!(props.get(field).is_some(), "{field}");
+        }
     }
 
     #[test]

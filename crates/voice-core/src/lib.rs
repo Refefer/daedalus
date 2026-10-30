@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod chat;
 pub mod display_text;
+pub mod http;
 pub mod portal;
 pub mod prompt;
 pub mod scene;
