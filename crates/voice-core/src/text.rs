@@ -2,6 +2,10 @@
 //! sentences (the first one early, so speech starts sooner), and clean each for speech.
 //! Ported from xzl's `text.rs` (same rules and test cases), without its emoji-to-emotion mapping.
 
+use serde_json::{Map, Value};
+
+use crate::chat::ToolCall;
+
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
@@ -42,6 +46,142 @@ impl ThinkFilter {
         let rest = std::mem::take(&mut self.pending);
         if self.inside { String::new() } else { rest }
     }
+}
+
+/// Tool calls the model wrote into its reply as text instead of as structured calls (some
+/// models do this when the server's tool-call parser misses them): Qwen's
+/// `<tool_call>{"name": …, "arguments": {…}}</tool_call>` and
+/// `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`.
+/// They're taken out of the text (so they're never spoken) and returned as calls.
+#[derive(Debug, Default)]
+pub struct TextToolCalls {
+    pending: String,
+    /// The closing tag of the call being collected.
+    inside: Option<&'static str>,
+    call: String,
+    calls: Vec<ToolCall>,
+    /// Calls that didn't parse (the start of each), for the log.
+    pub unparsed: Vec<String>,
+}
+
+/// Openers and their closers. A `<function=…>` outside a `<tool_call>` counts too.
+const CALL_TAGS: [(&str, &str); 2] = [("<tool_call>", "</tool_call>"), ("<function=", "</function>")];
+/// A call longer than this is given up on (its text is dropped, not spoken).
+const MAX_CALL_TEXT: usize = 16 * 1024;
+
+impl TextToolCalls {
+    /// The text with any tool calls taken out.
+    pub fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+        loop {
+            match self.inside {
+                Some(close) => {
+                    if let Some(i) = self.pending.find(close) {
+                        self.call.push_str(&self.pending[..i + close.len()]);
+                        self.pending.drain(..i + close.len());
+                        self.inside = None;
+                        self.end_call();
+                        continue;
+                    }
+                    let keep = partial_suffix_len(&self.pending, close);
+                    let cut = self.pending.len() - keep;
+                    if self.call.len() < MAX_CALL_TEXT {
+                        self.call.push_str(&self.pending[..cut]);
+                    }
+                    self.pending.drain(..cut);
+                    return out;
+                }
+                None => {
+                    let next = CALL_TAGS.iter().filter_map(|&(open, close)| self.pending.find(open).map(|i| (i, open, close))).min();
+                    if let Some((i, open, close)) = next {
+                        out.push_str(&self.pending[..i]);
+                        self.pending.drain(..i);
+                        // `<function=` is part of the call; `<tool_call>` is only its wrapper.
+                        if open == "<tool_call>" {
+                            self.pending.drain(..open.len());
+                        }
+                        self.inside = Some(close);
+                        continue;
+                    }
+                    let keep = CALL_TAGS.iter().map(|(open, _)| partial_suffix_len(&self.pending, open)).max().unwrap_or(0);
+                    let cut = self.pending.len() - keep;
+                    out.push_str(&self.pending[..cut]);
+                    self.pending.drain(..cut);
+                    // A stray closer left by a `<function=…>` inside a `<tool_call>` isn't text either.
+                    return out.replace("</tool_call>", "");
+                }
+            }
+        }
+    }
+
+    /// The rest of the text, and the calls found. An unfinished call is still tried.
+    pub fn finish(&mut self) -> (String, Vec<ToolCall>) {
+        let rest = std::mem::take(&mut self.pending);
+        let text = if self.inside.take().is_some() {
+            self.call.push_str(&rest);
+            self.end_call();
+            String::new()
+        } else {
+            rest
+        };
+        (text, std::mem::take(&mut self.calls))
+    }
+
+    fn end_call(&mut self) {
+        let call = std::mem::take(&mut self.call);
+        let body = call.trim().trim_end_matches("</tool_call>").trim();
+        match parse_text_call(body) {
+            Some((name, arguments)) => {
+                let id = format!("text_call_{}", self.calls.len());
+                self.calls.push(ToolCall { id, name, arguments });
+            }
+            None => self.unparsed.push(body.chars().take(200).collect()),
+        }
+    }
+}
+
+/// `(name, arguments as JSON text)` from a call's text, in either format.
+fn parse_text_call(body: &str) -> Option<(String, String)> {
+    if body.starts_with('{') {
+        let value: Value = serde_json::from_str(body).ok()?;
+        let name = value.get("name")?.as_str()?.trim().to_owned();
+        let arguments = match value.get("arguments").or_else(|| value.get("parameters")) {
+            Some(Value::String(s)) => s.clone(),
+            Some(v @ Value::Object(_)) => v.to_string(),
+            _ => "{}".into(),
+        };
+        return (!name.is_empty()).then_some((name, arguments));
+    }
+    let rest = body.strip_prefix("<function=")?;
+    let end = rest.find('>')?;
+    let name = rest[..end].trim().to_owned();
+    let mut rest = &rest[end + 1..];
+    let mut arguments = Map::new();
+    while let Some(start) = rest.find("<parameter=") {
+        rest = &rest[start + "<parameter=".len()..];
+        let Some(end) = rest.find('>') else { break };
+        let key = rest[..end].trim().to_owned();
+        rest = &rest[end + 1..];
+        let (raw, after) = match rest.find("</parameter>") {
+            Some(close) => (&rest[..close], &rest[close + "</parameter>".len()..]),
+            // Unclosed: up to the next parameter or the end of the function.
+            None => {
+                let stop = rest.find("<parameter=").or_else(|| rest.find("</function>")).unwrap_or(rest.len());
+                (&rest[..stop], &rest[stop..])
+            }
+        };
+        let raw = raw.strip_prefix('\n').unwrap_or(raw);
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        // Numbers, booleans, lists and objects as JSON; anything else is a string.
+        let value = match serde_json::from_str::<Value>(raw.trim()) {
+            Ok(v) if !v.is_string() => v,
+            _ => Value::String(raw.to_owned()),
+        };
+        arguments.insert(key, value);
+        rest = after;
+    }
+    (!name.is_empty()).then(|| (name, Value::Object(arguments).to_string()))
 }
 
 /// Length of the longest suffix of `s` that is a proper prefix of `tag`.
@@ -227,6 +367,42 @@ pub fn is_noise(transcript: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feeds `reply` a few characters at a time (tags split across chunks).
+    fn text_calls(reply: &str, step: usize) -> (String, Vec<ToolCall>, Vec<String>) {
+        let mut f = TextToolCalls::default();
+        let chars: Vec<char> = reply.chars().collect();
+        let mut text: String = chars.chunks(step).map(|c| f.push(&c.iter().collect::<String>())).collect();
+        let (rest, calls) = f.finish();
+        text.push_str(&rest);
+        (text, calls, f.unparsed)
+    }
+
+    #[test]
+    fn tool_calls_written_as_text_become_calls() {
+        for step in [1, 3, 7, 1000] {
+            let reply = "Let me check.\n<tool_call>\n{\"name\": \"notes_search\", \"arguments\": {\"query\": \"launch\"}}\n</tool_call>";
+            let (text, calls, _) = text_calls(reply, step);
+            assert_eq!(text, "Let me check.\n");
+            assert_eq!((calls[0].name.as_str(), calls[0].arguments.as_str()), ("notes_search", r#"{"query":"launch"}"#));
+
+            let reply = "Sure. <tool_call>\n<function=timer_set>\n<parameter=label>\ntea\n</parameter>\n<parameter=seconds>\n180\n</parameter>\n\
+                         </function>\n</tool_call> Done";
+            let (text, calls, _) = text_calls(reply, step);
+            assert_eq!(text, "Sure.  Done");
+            assert_eq!(calls[0].name, "timer_set");
+            assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).unwrap(), serde_json::json!({ "label": "tea", "seconds": 180 }));
+            assert_eq!(calls[0].id, "text_call_0");
+        }
+        // Without the wrapper, unclosed, and two in a row.
+        let (text, calls, _) = text_calls("<function=notes_list></function><function=notes_get><parameter=id>2026", 4);
+        assert_eq!(text, "");
+        assert_eq!(calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["notes_list", "notes_get"]);
+        assert_eq!(calls[1].arguments, r#"{"id":2026}"#);
+        // Garbage is dropped from the text and reported; ordinary text with "<" passes.
+        let (text, calls, unparsed) = text_calls("a <tool_call>oops</tool_call> b < c", 2);
+        assert_eq!((text.as_str(), calls.len(), unparsed), ("a  b < c", 0, vec!["oops".to_owned()]));
+    }
 
     fn think(chunks: &[&str]) -> String {
         let mut f = ThinkFilter::default();

@@ -25,7 +25,7 @@ use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, time_line};
 use voice_core::scene::{Keep, Scene, ToolAction};
 use voice_core::settings::Settings;
 use voice_core::sse::SseParser;
-use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise};
+use voice_core::text::{SentenceSplitter, TextToolCalls, ThinkFilter, clean_for_speech, is_noise};
 use w7c_ui::{AssistantState, Speaker, UiEvent, UiHandle};
 
 use crate::audio::{Audio, Capture, Player, clips, set_capture};
@@ -434,6 +434,7 @@ impl Agent {
         let mut sse = SseParser::default();
         let mut chat = ChatStream::default();
         let mut think = ThinkFilter::default();
+        let mut text_calls = TextToolCalls::default();
         let mut splitter = SentenceSplitter::default();
         let mut text = String::new();
         let mut stream_error: Option<String> = None;
@@ -451,7 +452,7 @@ impl Agent {
             sse.feed(&buf[..n], &mut |data| match chat.feed(data) {
                 Ok(delta) => {
                     if !delta.content.is_empty() {
-                        sentences.extend(splitter.push(&think.push(&delta.content)));
+                        sentences.extend(splitter.push(&text_calls.push(&think.push(&delta.content))));
                     }
                 }
                 Err(e) => stream_error = Some(e),
@@ -473,8 +474,13 @@ impl Agent {
         if let Some(e) = stream_error {
             anyhow::bail!(e);
         }
+        let ending = text_calls.push(&think.finish());
+        let (ending_rest, written_calls) = text_calls.finish();
+        for call in &text_calls.unparsed {
+            log::warn!("a tool call written as text didn't parse: {call}");
+        }
         if !cancelled() && self.speech_failed.is_none() {
-            let mut rest = splitter.push(&think.finish());
+            let mut rest = splitter.push(&(ending + &ending_rest));
             rest.extend(splitter.finish());
             for sentence in rest {
                 append(&mut text, &sentence);
@@ -483,7 +489,12 @@ impl Agent {
                 }
             }
         }
-        Ok((text, chat.take_tool_calls()))
+        let mut calls = chat.take_tool_calls();
+        if !written_calls.is_empty() {
+            log::info!("{} tool calls were written as text", written_calls.len());
+            calls.extend(written_calls);
+        }
+        Ok((text, calls))
     }
 
     /// Records why speech failed, unless the turn was interrupted (which also stops requests).
