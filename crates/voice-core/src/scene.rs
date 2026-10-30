@@ -617,6 +617,41 @@ impl Scene {
         rows
     }
 
+    /// Changes the widget with `id`: the fields in `patch` replace its own (its `type` and `id`
+    /// can't change), and the result is validated like a new scene.
+    pub fn update(&mut self, id: &str, patch: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        if patch.contains_key("type") || patch.contains_key("id") {
+            return Err("fields: a widget's type and id can't be changed".into());
+        }
+        let (c, w) = self
+            .cards
+            .iter()
+            .enumerate()
+            .find_map(|(c, card)| card.widgets.iter().position(|w| w.id().is_some_and(|i| i.as_str() == id)).map(|w| (c, w)))
+            .ok_or_else(|| format!("id: no widget with id {id:?} on screen"))?;
+        let mut value = serde_json::to_value(&self.cards[c].widgets[w]).map_err(|e| e.to_string())?;
+        let object = value.as_object_mut().expect("widgets serialise as objects");
+        for (key, field) in patch {
+            object.insert(key.clone(), field.clone());
+        }
+        let widget: Widget = serde_path_to_error::deserialize(value).map_err(|e| {
+            let message = e.inner().to_string();
+            let message = message.rsplit_once(" at line ").map_or(message.as_str(), |(m, _)| m).to_owned();
+            // serde loses the field path inside a tagged enum; the message names the field.
+            let path = e.path().to_string();
+            if path == "." { format!("fields: {message}") } else { format!("fields.{path}: {message}") }
+        })?;
+        let mut cards = self.cards.clone();
+        cards[c].widgets[w] = widget;
+        *self = Scene::new(self.title.clone(), self.keep, cards)?;
+        Ok(())
+    }
+
+    /// JSON for storage; [`Scene::parse`] reads it back.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("scenes serialise")
+    }
+
     /// The default idle screen: a large clock.
     pub fn default_home() -> Scene {
         Scene {
@@ -632,6 +667,54 @@ impl Scene {
             }],
         }
     }
+}
+
+/// JSON Schema for the scene the agent passes to its `ui_show` tool.
+pub fn schema() -> serde_json::Value {
+    let icons: Vec<serde_json::Value> = IconName::ALL.iter().map(|n| serde_json::to_value(n).expect("icon names")).collect();
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string", "description": "Short name, shown in the transcript." },
+            "keep": {
+                "type": "string",
+                "enum": ["turn", "session", "home"],
+                "description": "turn (default): until the next question; session: until the conversation ends; home: pin as the idle screen."
+            },
+            "cards": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_CARDS,
+                "description": "Cards fill rows of 4 columns, in order.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "span": { "type": "integer", "minimum": 1, "maximum": COLUMNS, "description": "Columns, default 4." },
+                        "title": { "type": "string" },
+                        "widgets": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "description": "Fields by type: clock {date?}; text {text, size?: small|body|large|huge};                                     stat {label, value, unit?, trend?: up|down|flat}; list {items: [string or {text, detail?, checked?}], checkable?};                                     table {rows: [[key, value]]}; progress {label?, value, max? (default 1)};                                     chart {label?, style?: line|bars, points: [2-64 numbers]}; countdown {label?, seconds};                                     icon {name, label?}; qr {payload, label?}; button {label, action}; toggle {label, on, action?};                                     slider {label, value, min?, max?, action?}. Optional id (a-z, 0-9, _ -) for ui_update.                                     action: {say: text} acts as if the user said it; {tool, args?, value_arg?} calls a tool,                                     passing a toggle or slider value as value_arg.",
+                                "properties": {
+                                    "type": {
+                                        "type": "string",
+                                        "enum": ["clock", "text", "stat", "list", "table", "progress", "chart", "countdown", "icon", "qr", "button", "toggle", "slider"]
+                                    },
+                                    "id": { "type": "string" },
+                                    "name": { "type": "string", "enum": icons }
+                                },
+                                "required": ["type"]
+                            }
+                        }
+                    },
+                    "required": ["widgets"]
+                }
+            }
+        },
+        "required": ["cards"]
+    })
 }
 
 #[cfg(test)]
@@ -719,6 +802,28 @@ mod tests {
         );
         let nan_chart = r#"{"cards":[{"widgets":[{"type":"chart","points":[1]}]}]}"#;
         assert!(Scene::parse(nan_chart).unwrap_err().contains("2–64"));
+    }
+
+    #[test]
+    fn updates_a_widget_by_id() {
+        let mut scene = Scene::parse(SHOPPING).unwrap();
+        let patch = |v: serde_json::Value| v.as_object().unwrap().clone();
+        scene.update("items", &patch(serde_json::json!({"items": ["milk", "bread"]}))).unwrap();
+        let Widget::List { items, .. } = &scene.cards()[0].widgets[0] else { panic!() };
+        assert_eq!(items.len(), 2);
+        assert!(scene.update("nope", &patch(serde_json::json!({}))).unwrap_err().contains("no widget"));
+        assert!(scene.update("items", &patch(serde_json::json!({"type": "text"}))).is_err());
+        let e = scene.update("items", &patch(serde_json::json!({"items": []}))).unwrap_err();
+        assert!(e.contains("1–20"), "{e}");
+        let e = scene.update("items", &patch(serde_json::json!({"items": 5}))).unwrap_err();
+        assert!(e.starts_with("fields") && e.contains("invalid type"), "{e}");
+    }
+
+    #[test]
+    fn round_trips_through_json() {
+        let scene = Scene::parse(SHOPPING).unwrap();
+        assert_eq!(Scene::parse(&scene.to_json()).unwrap(), scene);
+        assert_eq!(schema()["properties"]["cards"]["maxItems"], 8);
     }
 
     #[test]

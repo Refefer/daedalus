@@ -1,7 +1,12 @@
 //! Pure logic shared by the 7C firmware, its desktop simulator and the xzl gateway. Nothing here
 //! touches hardware, Slint or the network, so all of it is tested on the host.
 
+pub mod audio;
+pub mod chat;
 pub mod display_text;
 pub mod portal;
+pub mod prompt;
 pub mod scene;
 pub mod settings;
+pub mod sse;
+pub mod text;

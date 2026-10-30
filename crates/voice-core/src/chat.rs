@@ -1,0 +1,340 @@
+//! OpenAI-compatible chat: messages, the streamed-response assembler, the request body and the
+//! conversation history.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    /// The function name, as the model produced it.
+    pub name: String,
+    /// JSON text as produced by the model (may be invalid).
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+    /// Assistant messages that request tools.
+    pub tool_calls: Vec<ToolCall>,
+    /// Tool results: the call they answer.
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    pub fn new(role: Role, content: impl Into<String>) -> Self {
+        Self { role, content: content.into(), tool_calls: Vec::new(), tool_call_id: None }
+    }
+
+    pub fn assistant_calls(content: impl Into<String>, calls: Vec<ToolCall>) -> Self {
+        Self { tool_calls: calls, ..Self::new(Role::Assistant, content) }
+    }
+
+    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self { tool_call_id: Some(call_id.into()), ..Self::new(Role::Tool, content) }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut m = json!({ "role": self.role.name() });
+        if self.role == Role::Assistant && !self.tool_calls.is_empty() {
+            m["content"] = if self.content.is_empty() { Value::Null } else { self.content.clone().into() };
+            m["tool_calls"] = self
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": if c.arguments.is_empty() { "{}" } else { c.arguments.as_str() },
+                        },
+                    })
+                })
+                .collect();
+        } else {
+            m["content"] = self.content.clone().into();
+        }
+        if let Some(id) = &self.tool_call_id {
+            m["tool_call_id"] = id.clone().into();
+        }
+        m
+    }
+}
+
+/// The body of `POST /chat/completions` (streamed). `tools` is an array of OpenAI tool
+/// definitions; an empty array sends none.
+pub fn build_request(model: &str, messages: &[Message], tools: &[Value]) -> String {
+    let mut body = json!({
+        "model": model,
+        "stream": true,
+        "messages": messages.iter().map(Message::to_json).collect::<Vec<_>>(),
+    });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+    }
+    body.to_string()
+}
+
+/// One OpenAI function tool definition.
+pub fn function_tool(name: &str, description: &str, parameters: Value) -> Value {
+    json!({
+        "type": "function",
+        "function": { "name": name, "description": description, "parameters": parameters },
+    })
+}
+
+/// What one streamed chunk contributed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatDelta {
+    /// Visible text in this chunk (may be empty).
+    pub content: String,
+    pub finish_reason: Option<String>,
+}
+
+/// Highest tool-call index accepted from a stream.
+const MAX_TOOL_INDEX: u64 = 15;
+
+/// Assembles a streamed chat completion: content deltas, and tool calls whose id, name and
+/// arguments arrive in fragments.
+#[derive(Debug, Default)]
+pub struct ChatStream {
+    done: bool,
+    finish_reason: Option<String>,
+    tool_calls: Vec<ToolCall>,
+}
+
+impl ChatStream {
+    /// Feeds one SSE data payload. `[DONE]` marks the end; an error object becomes an error.
+    pub fn feed(&mut self, data: &str) -> Result<ChatDelta, String> {
+        let mut delta = ChatDelta::default();
+        if data == "[DONE]" {
+            self.done = true;
+            return Ok(delta);
+        }
+        let root: Value = serde_json::from_str(data).map_err(|_| "the model server sent invalid JSON".to_string())?;
+        if let Some(error) = root.get("error") {
+            let message = error.get("message").and_then(Value::as_str).unwrap_or("unknown");
+            return Err(format!("model server error: {message}"));
+        }
+        let Some(choice) = root.get("choices").and_then(|c| c.get(0)) else {
+            return Ok(delta); // usage-only or keep-alive chunk
+        };
+        let d = &choice["delta"];
+        if let Some(content) = d.get("content").and_then(Value::as_str) {
+            delta.content = content.to_string();
+        }
+        if let Some(calls) = d.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if index > MAX_TOOL_INDEX {
+                    return Err("tool call index out of range".into());
+                }
+                let index = index as usize;
+                if index >= self.tool_calls.len() {
+                    self.tool_calls.resize(index + 1, ToolCall::default());
+                }
+                let tc = &mut self.tool_calls[index];
+                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    tc.id = id.to_string();
+                }
+                let function = &call["function"];
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    tc.name.push_str(name);
+                }
+                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                    tc.arguments.push_str(arguments);
+                }
+            }
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            delta.finish_reason = Some(reason.to_string());
+            self.finish_reason = Some(reason.to_string());
+        }
+        Ok(delta)
+    }
+
+    pub fn done(&self) -> bool {
+        self.done
+    }
+
+    pub fn finish_reason(&self) -> Option<&str> {
+        self.finish_reason.as_deref()
+    }
+
+    /// The tool calls in index order. Calls without an id get `call_<index>`; nameless ones are
+    /// dropped.
+    pub fn take_tool_calls(&mut self) -> Vec<ToolCall> {
+        let mut calls = std::mem::take(&mut self.tool_calls);
+        for (i, call) in calls.iter_mut().enumerate() {
+            if call.id.is_empty() {
+                call.id = format!("call_{i}");
+            }
+        }
+        calls.retain(|c| !c.name.is_empty());
+        calls
+    }
+}
+
+/// Recent exchanges (a user message, any tool round trips, the final reply), capped and
+/// forgotten after a period without use.
+#[derive(Debug)]
+pub struct History {
+    max_exchanges: usize,
+    ttl: Duration,
+    exchanges: VecDeque<Vec<Message>>,
+    last_used: Option<Instant>,
+}
+
+impl History {
+    pub fn new(max_exchanges: usize, ttl: Duration) -> Self {
+        Self { max_exchanges, ttl, exchanges: VecDeque::new(), last_used: None }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.last_used.is_some_and(|t| now.saturating_duration_since(t) > self.ttl) {
+            self.exchanges.clear();
+        }
+    }
+
+    /// The remembered messages, oldest first.
+    pub fn snapshot(&mut self, now: Instant) -> Vec<Message> {
+        self.expire(now);
+        self.exchanges.iter().flatten().cloned().collect()
+    }
+
+    pub fn record(&mut self, exchange: Vec<Message>, now: Instant) {
+        if self.max_exchanges == 0 || exchange.is_empty() {
+            return;
+        }
+        self.expire(now);
+        self.exchanges.push_back(exchange);
+        while self.exchanges.len() > self.max_exchanges {
+            self.exchanges.pop_front();
+        }
+        self.last_used = Some(now);
+    }
+
+    pub fn clear(&mut self) {
+        self.exchanges.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.exchanges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exchanges.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembles_content_and_fragmented_tool_calls() {
+        let mut s = ChatStream::default();
+        let d = s.feed(r#"{"choices":[{"delta":{"content":"Hel"}}]}"#).unwrap();
+        assert_eq!(d.content, "Hel");
+        s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"set_","arguments":"{\"le"}}]}}]}"#)
+            .unwrap();
+        s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"volume","arguments":"vel\":3}"}}]}}]}"#)
+            .unwrap();
+        s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"ui_clear"}}]}}]}"#).unwrap();
+        let d = s.feed(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#).unwrap();
+        assert_eq!(d.finish_reason.as_deref(), Some("tool_calls"));
+        s.feed("[DONE]").unwrap();
+        assert!(s.done());
+        let calls = s.take_tool_calls();
+        assert_eq!(
+            calls,
+            [
+                ToolCall { id: "c1".into(), name: "set_volume".into(), arguments: "{\"level\":3}".into() },
+                ToolCall { id: "call_1".into(), name: "ui_clear".into(), arguments: String::new() },
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_errors_and_skips_empty_chunks() {
+        let mut s = ChatStream::default();
+        assert_eq!(s.feed(r#"{"error":{"message":"overloaded"}}"#), Err("model server error: overloaded".into()));
+        assert!(s.feed("not json").is_err());
+        assert_eq!(s.feed(r#"{"usage":{"total_tokens":5},"choices":[]}"#).unwrap(), ChatDelta::default());
+        assert!(s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":99}]}}]}"#).is_err());
+    }
+
+    #[test]
+    fn builds_requests() {
+        let messages = [
+            Message::new(Role::System, "Be brief."),
+            Message::new(Role::User, "Volume to 3"),
+            Message::assistant_calls(
+                "",
+                vec![ToolCall { id: "c1".into(), name: "set_volume".into(), arguments: String::new() }],
+            ),
+            Message::tool_result("c1", "ok"),
+        ];
+        let tools = [function_tool("set_volume", "Sets it.", json!({"type": "object"}))];
+        let body: Value = serde_json::from_str(&build_request("m", &messages, &tools)).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": "m",
+                "stream": true,
+                "messages": [
+                    {"role": "system", "content": "Be brief."},
+                    {"role": "user", "content": "Volume to 3"},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "set_volume", "arguments": "{}"}}
+                    ]},
+                    {"role": "tool", "content": "ok", "tool_call_id": "c1"},
+                ],
+                "tools": [{"type": "function", "function": {
+                    "name": "set_volume", "description": "Sets it.", "parameters": {"type": "object"}
+                }}],
+            })
+        );
+        let plain: Value = serde_json::from_str(&build_request("m", &messages[..1], &[])).unwrap();
+        assert!(plain.get("tools").is_none());
+    }
+
+    #[test]
+    fn history_caps_and_expires() {
+        let t0 = Instant::now();
+        let mut h = History::new(2, Duration::from_secs(600));
+        for i in 0..3 {
+            h.record(vec![Message::new(Role::User, format!("q{i}")), Message::new(Role::Assistant, "a")], t0);
+        }
+        let snap = h.snapshot(t0 + Duration::from_secs(10));
+        assert_eq!(snap.len(), 4);
+        assert_eq!(snap[0].content, "q1");
+        assert!(h.snapshot(t0 + Duration::from_secs(601)).is_empty());
+        h.record(Vec::new(), t0);
+        assert!(h.is_empty());
+    }
+}
