@@ -48,6 +48,44 @@ pub struct Live {
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
+/// Development console: typed lines stand in for the microphone, so the note taker can be tested
+/// silently (`/notes-text`, `/line`).
+#[cfg(feature = "dev-console")]
+pub mod typed {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Starts note taking that ignores the microphone and takes typed lines instead.
+    pub fn start(title: &str) -> anyhow::Result<()> {
+        ON.store(true, Ordering::Relaxed);
+        let started = super::super::start(voice_core::capture::SessionKind::Notes, Some(title), false);
+        if started.is_err() {
+            ON.store(false, Ordering::Relaxed);
+        }
+        started.map(|_| ())
+    }
+
+    pub fn line(text: &str) {
+        LINES.lock().expect("typed lock").push(text.to_owned());
+    }
+
+    pub(super) fn on() -> bool {
+        ON.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn take() -> Vec<String> {
+        std::mem::take(&mut *LINES.lock().expect("typed lock"))
+    }
+
+    pub(super) fn end() {
+        ON.store(false, Ordering::Relaxed);
+        LINES.lock().expect("typed lock").clear();
+    }
+}
+
 /// Calls `f` with the live notes, if note taking is running.
 pub fn with_live<R>(f: impl FnOnce(&Live) -> R) -> Option<R> {
     LIVE.lock().expect("notes lock").as_ref().map(f)
@@ -179,12 +217,25 @@ impl Worker {
             if !ended {
                 let wait = if queue.is_empty() { Duration::from_secs(1) } else { Duration::ZERO };
                 match self.segments.recv_timeout(wait) {
+                    #[cfg(feature = "dev-console")]
+                    Ok(_) if typed::on() => {}
                     Ok(segment) => queue.push_back(segment),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => ended = true,
                 }
                 while let Ok(segment) = self.segments.try_recv() {
+                    #[cfg(feature = "dev-console")]
+                    if typed::on() {
+                        continue;
+                    }
                     queue.push_back(segment);
+                }
+                #[cfg(feature = "dev-console")]
+                for text in typed::take() {
+                    let at = with_live(|l| l.started.elapsed().as_millis() as u64).unwrap_or(0);
+                    let line = transcript_line(at, &text);
+                    self.append(&id, &line);
+                    pending.push(line);
                 }
                 while queue.len() > MAX_QUEUED {
                     let lost = queue.pop_front().expect("not empty");
@@ -257,6 +308,8 @@ impl Worker {
         let line = if had_lines { "The final notes are ready." } else { "Nothing was said, so there are no notes." };
         UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line.into() });
         log::info!("notes {}: done", self.meta.id);
+        #[cfg(feature = "dev-console")]
+        typed::end();
         // SAFETY: plain query of the running task, which is about to end.
         crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
     }
