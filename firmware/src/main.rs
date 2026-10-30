@@ -29,11 +29,22 @@ pub fn internal_ram(step: &str) {
             sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL),
         )
     };
+    // SAFETY: plain heap queries.
+    let (psram, psram_min, psram_largest) = unsafe {
+        (
+            sys::heap_caps_get_free_size(sys::MALLOC_CAP_SPIRAM),
+            sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_SPIRAM),
+            sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_SPIRAM),
+        )
+    };
     log::info!(
-        "internal RAM after {step}: {} KB free (min {} KB), largest block {} KB",
+        "internal RAM after {step}: {} KB free (min {} KB), largest block {} KB | PSRAM {} KB free (min {} KB), largest {} KB",
         free / 1024,
         min / 1024,
-        largest / 1024
+        largest / 1024,
+        psram / 1024,
+        psram_min / 1024,
+        psram_largest / 1024
     );
 }
 
