@@ -7,6 +7,8 @@
 //! `/sdcard/recordings/<id>/audio.wav`, rewriting the WAV header and syncing every 10 s so a
 //! crash or power cut loses at most that much.
 
+pub mod notes;
+
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -19,7 +21,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys;
 use serde_json::{Value, json};
-use voice_core::capture::{RecordingMeta, SessionKind, clean_title, wav_header};
+use voice_core::capture::{RecordingMeta, Segment, Segmenter, SegmenterConfig, SessionKind, clean_title, wav_header};
 use voice_core::settings::WakeWhileRecording;
 use voice_core::web::RecordingId;
 use w7c_ui::{CaptureKind, CaptureStatus, Speaker, UiEvent, UiHandle};
@@ -40,6 +42,8 @@ const SPACE_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Free space needed to start, and below which a recording stops.
 const MIN_FREE_TO_START: u64 = 200 << 20;
 const MIN_FREE: u64 = 50 << 20;
+/// Pieces of conversation waiting for the note taker (at most 30 s each).
+const NOTES_QUEUE: usize = 64;
 
 /// The files a recording may have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +239,15 @@ pub fn start(kind: SessionKind, title: Option<&str>, keep_audio: bool) -> Result
         free_tx.send(Block::new()).ok();
     }
     let (done_tx, done_rx) = mpsc::channel();
-    let recorder = Recorder { meta: meta.clone(), wav, full: full_rx, free: free_tx, done: done_tx };
+    let notes = if kind == SessionKind::Notes {
+        let (tx, rx) = mpsc::sync_channel(NOTES_QUEUE);
+        let worker = notes::Worker { meta: meta.clone(), segments: rx };
+        spawn(c"notes", Core::Core1, 3, Stack::Psram(16 * 1024), move || worker.run())?;
+        Some((Segmenter::new(SegmenterConfig::default(), RATE), tx))
+    } else {
+        None
+    };
+    let recorder = Recorder { meta: meta.clone(), wav, full: full_rx, free: free_tx, done: done_tx, notes };
     DROPPED.store(0, Ordering::Relaxed);
     WANTS_VAD.store(kind == SessionKind::Notes, Ordering::Relaxed);
     let wake_word = crate::settings::current().recording.wake_word;
@@ -318,6 +330,8 @@ struct Recorder {
     full: Receiver<Block>,
     free: SyncSender<Block>,
     done: mpsc::Sender<RecordingMeta>,
+    /// For note taking: cuts the stream into pieces for the note taker's thread.
+    notes: Option<(Segmenter, SyncSender<Segment>)>,
 }
 
 impl Recorder {
@@ -340,6 +354,7 @@ impl Recorder {
                         request_stop();
                     }
                     samples += block.samples.len() as u64;
+                    self.segment(&block);
                     block.samples.clear();
                     block.frames.clear();
                     self.free.try_send(block).ok();
@@ -364,6 +379,12 @@ impl Recorder {
             }
         }
         self.checkpoint(samples, true);
+        if let Some((mut segmenter, tx)) = self.notes.take()
+            && let Some(last) = segmenter.finish()
+        {
+            tx.send(last).ok();
+            // Dropping `tx` tells the note taker the session is over.
+        }
         let meta = self.meta.clone();
         *RUNNING.lock().expect("capture lock") = None;
         UiHandle.send(UiEvent::Capture(None));
@@ -378,6 +399,21 @@ impl Recorder {
         drop(self);
         // SAFETY: plain query of the running task, which is about to end.
         crate::alloc::release_task(unsafe { sys::xTaskGetCurrentTaskHandle() }.cast());
+    }
+
+    /// Feeds a block to the note taker's segmenter.
+    fn segment(&mut self, block: &Block) {
+        let Some((segmenter, tx)) = self.notes.as_mut() else { return };
+        let mut offset = 0;
+        for f in &block.frames {
+            let frame = &block.samples[offset..offset + usize::from(f.len)];
+            offset += usize::from(f.len);
+            if let Some(segment) = segmenter.push(frame, f.speech, f.excluded)
+                && tx.try_send(segment).is_err()
+            {
+                log::warn!("recording {}: the note taker is behind; a piece was skipped", self.meta.id);
+            }
+        }
     }
 
     /// Makes the files consistent up to now.

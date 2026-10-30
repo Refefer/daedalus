@@ -4,8 +4,8 @@ Firmware for the Waveshare ESP32-S3-Touch-LCD-7C: a local voice assistant agains
 OpenAI-compatible endpoint. Rust on ESP-IDF 5.5 (std), with Espressif's C components (RGB panel,
 audio codecs, speech front end) through FFI and the UI in Slint's software renderer.
 
-Status: milestone 2 (voice agent) plus the web page (settings, recordings) and recording to the
-memory card. The note taker and questions from the web page come next, then MCP. The xiaozhi
+Status: milestone 2 (voice agent) plus the web page (settings, recordings), recording to the
+memory card and the note taker. Questions from the web page come next, then MCP. The xiaozhi
 firmware in `../xiaozhi-esp32` stays as a fallback.
 
 ## Layout
@@ -16,7 +16,7 @@ firmware in `../xiaozhi-esp32` stays as a fallback.
 | `src/audio/` | Capture (×3 mic gain, 24→16 kHz) → esp-sr AFE (WakeNet "Computer", VAD, AEC) → endpointing (`speech.rs`); the `Player` (bounded queue, sentence markers, flush) |
 | `src/agent/` | The conversation agent: session, turns (transcribe → streamed chat with tools → sentence-by-sentence speech), native tools (`tools.rs`), the OpenAI-compatible API (`api.rs`) over a small HTTP/1.1 client (`http.rs`) |
 | `src/timers.rs` | Countdown timers set by the agent |
-| `src/capture/` | Recording to the memory card: the audio tap, the recorder thread, the recordings folder |
+| `src/capture/` | Recording to the memory card (the audio tap, the recorder thread, the recordings folder) and the note taker (`notes.rs`) |
 | `src/alloc.rs` | Global allocator: tasks that opt in (UI, agent, network) allocate from PSRAM |
 | `src/net/` | Wi-Fi over saved networks, SNTP, the Wi-Fi setup hotspot (`setup.rs`) |
 | `src/settings.rs` | Settings in NVS (see `voice_core::settings`), the home scene, the web page's credentials |
@@ -42,6 +42,7 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 | `http-pump` | 1 | 4 | PSRAM 8 KB | reads the chat stream as it arrives (see below) |
 | `timers` | 0 | 3 | PSRAM 4 KB | timer deadlines and alarms |
 | `recorder` | 1 | 3 | PSRAM 8 KB | writes a recording to the card (one per session) |
+| `notes` | 1 | 3 | PSRAM 16 KB | the note taker: transcribes pieces, updates the notes (one per session) |
 | `net` | 0 | 4 | PSRAM 12 KB | Wi-Fi state machine, setup hotspot |
 | `dns` | 0 | 3 | PSRAM 4 KB | captive-portal DNS (only during Wi-Fi setup) |
 | `httpd` (HTTPS) | 1 | 4 | PSRAM 12 KB | the web page (while Wi-Fi is up) |
@@ -88,7 +89,8 @@ them. Without Wi-Fi settings the device opens the setup hotspot.
 
 `scripts/build.sh --features dev-console` makes each line typed on the USB serial console a
 question to the agent (`/wake` and `/stop` act like the wake word and the stop button; `/token`
-prints the web page's access code, for scripted tests of the API).
+prints the web page's access code, for scripted tests of the API; `/say <text>` makes the device
+speak the text for its own microphone to hear, which tests recordings and the note taker).
 
 ## Using it
 
@@ -112,6 +114,14 @@ prints the web page's access code, for scripted tests of the API).
   when the card is nearly full. What the wake word does meanwhile is a setting: answer, answer but
   leave the exchange out of the notes, or ignore it (tap the microphone instead). Download or
   delete recordings on the web page. The card must be FAT32 (exFAT isn't supported).
+- **Note taker:** "Computer, take notes on this meeting" (`notes_start`) or Take notes on the web
+  page. Besides the audio, the device transcribes each stretch of conversation (cut at pauses,
+  8–30 s) into `transcript.txt` and, every 90 s of new conversation (a setting), asks the model
+  to update the notes: summary, topics, decisions, action items with owners, open questions.
+  The live notes replace the home screen while it runs (the assistant's own cards still go over
+  them), and are saved as `notes.md`; when it stops, a final pass finishes them. Ask "what did we
+  decide?" during the meeting and the assistant reads the notes (`notes_get`). Only the notes
+  and the newest lines go to the model each time, so long meetings don't grow the prompt.
 - **Web page:** `https://w7c-xxxx.local` (or the device's IP). Settings → Web page shows the
   address, the access code and a QR code that opens the page signed in. The browser warns about
   the certificate once (it's made by the device; compare the fingerprint shown). The page edits

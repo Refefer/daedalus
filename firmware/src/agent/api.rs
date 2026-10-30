@@ -19,6 +19,8 @@ pub struct Api {
     base: String,
     authorization: Option<String>,
     assistant: Assistant,
+    /// Requests give up when this returns true (the agent's turn was interrupted).
+    cancel: fn() -> bool,
 }
 
 /// A response body being read.
@@ -30,7 +32,13 @@ impl Api {
         let base = assistant.base_url.as_ref()?.as_str().to_owned();
         let url = Url::parse(&base).map_err(|e| log::warn!("assistant URL: {e}")).ok()?;
         let authorization = assistant.api_key.as_ref().map(|k| format!("Bearer {}", k.as_str()));
-        Some(Self { url, base, authorization, assistant: assistant.clone() })
+        Some(Self { url, base, authorization, assistant: assistant.clone(), cancel: super::cancelled })
+    }
+
+    /// For callers other than the agent's turns: stop when `cancel` says so.
+    pub fn with_cancel(mut self, cancel: fn() -> bool) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     pub fn base(&self) -> &str {
@@ -48,9 +56,9 @@ impl Api {
         if let Some(auth) = &self.authorization {
             headers.push(("Authorization", auth.as_str()));
         }
-        let mut response = http::post(&self.url, path, &headers, body, timeout, &super::cancelled)?;
+        let mut response = http::post(&self.url, path, &headers, body, timeout, &self.cancel)?;
         if !(200..300).contains(&response.status) {
-            let detail = response.text(300, &super::cancelled).unwrap_or_default();
+            let detail = response.text(300, &self.cancel).unwrap_or_default();
             bail!("{}{path} returned {}: {detail}", self.base, response.status);
         }
         Ok(response)
@@ -77,13 +85,24 @@ impl Api {
             &format!("multipart/form-data; boundary={boundary}"),
             &body,
         )?;
-        let text = response.text(64 * 1024, &super::cancelled)?;
+        let text = response.text(64 * 1024, &self.cancel)?;
         let json: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("transcription response isn't JSON: {text:.200}"))?;
         json.get("text")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("transcription response has no text: {text:.200}"))
+    }
+
+    /// A non-streamed chat completion (`voice_core::chat::build_request_once`): the answer's text.
+    pub fn chat_once(&self, request: &str) -> Result<String> {
+        let mut response = self.post("/chat/completions", "application/json", request.as_bytes())?;
+        let body = response.text(256 * 1024, &self.cancel)?;
+        voice_core::chat::completion_text(&body).map_err(|e| anyhow!(e))
+    }
+
+    pub fn assistant(&self) -> &Assistant {
+        &self.assistant
     }
 
     /// Starts a streamed chat completion; the body is an event stream.

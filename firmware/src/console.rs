@@ -1,7 +1,8 @@
 //! Development console (`--features dev-console`): each line typed on the USB serial port
 //! becomes a question to the agent, so the conversation pipeline can be tested without speaking.
 //! `/wake` and `/stop` act like the wake word and the stop button; `/token` prints the web
-//! page's access code (for scripted tests).
+//! page's access code (for scripted tests); `/say <text>` makes the device speak, for its own
+//! microphone to hear (testing recordings and notes).
 
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
@@ -44,6 +45,7 @@ fn run() {
                             Some(keys) => println!("web token {}", keys.token.as_str()),
                             None => println!("no web token yet"),
                         },
+                        _ if text.starts_with("/say ") => agent::send(Request::Say(text[5..].to_owned())),
                         _ => agent::send(Request::Text(text)),
                     }
                 }

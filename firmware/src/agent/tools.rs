@@ -119,7 +119,25 @@ pub fn definitions() -> Vec<Value> {
                 "properties": { "title": { "type": "string", "description": "A short name, e.g. \"Team sync\"." } },
             }),
         ),
-        function_tool("recording_stop", "Stop the recording (or note taking) that is running.", no_parameters()),
+        function_tool(
+            "notes_start",
+            "Start taking notes on a conversation or meeting: the device transcribes what it hears and keeps \
+             notes (summary, decisions, action items, open questions) on screen and on the memory card, \
+             recording the audio too unless keep_audio is false. Runs until recording_stop.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "A short name, e.g. \"Budget meeting\"." },
+                    "keep_audio": { "type": "boolean", "description": "Also keep the audio (default true)." }
+                },
+            }),
+        ),
+        function_tool(
+            "notes_get",
+            "The notes being taken and the latest transcript lines, to answer questions about the conversation.",
+            no_parameters(),
+        ),
+        function_tool("recording_stop", "Stop the recording or note taking that is running.", no_parameters()),
         function_tool(
             "end_conversation",
             "End the conversation after your reply has been spoken, returning to wake-word standby. Use it when \
@@ -145,7 +163,7 @@ impl Agent {
             _ => return ToolResult::error("the arguments must be a JSON object"),
         };
         let result = self.run_tool(name, &args);
-        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "ui_update") {
+        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "ui_update" | "notes_get") {
             self.ui.send(UiEvent::Transcript { speaker: Speaker::Notice, text: activity(name, &args) });
         }
         result
@@ -266,12 +284,27 @@ impl Agent {
                 )),
                 Err(e) => ToolResult::error(e),
             },
+            "notes_start" => {
+                let keep_audio = args.get("keep_audio").and_then(Value::as_bool).unwrap_or(true);
+                match crate::capture::start(SessionKind::Notes, text("title"), keep_audio) {
+                    Ok(meta) => ToolResult::ok(format!(
+                        "note taking started (saved as {}); notes appear on screen as the conversation goes on",
+                        meta.id
+                    )),
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "notes_get" => match crate::capture::notes::describe(40) {
+                Some(text) => ToolResult::ok(text),
+                None => ToolResult::error("no notes are being taken"),
+            },
             "recording_stop" => match crate::capture::stop() {
                 Ok(meta) => ToolResult::ok(format!(
-                    "stopped {} after {}; saved as {}",
+                    "stopped {} after {}; saved as {}{}",
                     crate::capture::describe_kind(meta.kind),
                     crate::capture::duration_words(meta.duration_ms / 1000),
-                    meta.id
+                    meta.id,
+                    if meta.kind == SessionKind::Notes { "; the final notes are being written and will show on screen" } else { "" }
                 )),
                 Err(e) => ToolResult::error(e),
             },
@@ -333,6 +366,7 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         "timer_cancel" => format!("Timer \"{}\" cancelled", get("label")),
         "recording_start" => "Recording started".into(),
         "recording_stop" => "Recording stopped".into(),
+        "notes_start" => "Note taking started".into(),
         "end_conversation" => "Conversation ended".into(),
         other => format!("Used {other}"),
     }

@@ -9,8 +9,8 @@
 //! Interrupting doesn't wait for the agent thread: [`send`] cancels the running turn and
 //! flushes playback itself, so a wake word or a tap stops the voice at once.
 
-mod api;
-mod http;
+pub(crate) mod api;
+pub(crate) mod http;
 mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +48,10 @@ pub enum Request {
     WidgetTool(ToolAction, Option<serde_json::Value>),
     /// Something the user did on screen, told to the model with the next message.
     Note(String),
+    /// Speak this text outside any conversation (the dev console's `/say`: the microphone hears
+    /// it, which tests recording and the note taker without a person talking).
+    #[cfg_attr(not(feature = "dev-console"), allow(dead_code))]
+    Say(String),
 }
 
 /// How long a session listens without hearing speech.
@@ -194,6 +198,17 @@ impl Agent {
                 Ok(Request::Note(note)) => {
                     if self.notes.len() < MAX_NOTES {
                         self.notes.push(note);
+                    }
+                }
+                Ok(Request::Say(text)) => {
+                    if let Some(api) = Api::new(&crate::settings::current().assistant) {
+                        let mut splitter = SentenceSplitter::default();
+                        let mut sentences = splitter.push(&text);
+                        sentences.extend(splitter.finish());
+                        for sentence in sentences {
+                            self.say(&api, &sentence);
+                        }
+                        self.player().wait_idle(Duration::from_secs(120));
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -593,6 +608,18 @@ fn system_prompt(settings: &Settings) -> String {
     if let Some(t) = crate::clock::local_time() {
         prompt.push_str("\n\n");
         prompt.push_str(&time_line(t.year, t.month, t.day, t.weekday, t.hour, t.minute));
+    }
+    if let Some((meta, running_s, _)) = crate::capture::status() {
+        prompt.push_str(&format!(
+            "\n\n{} has been running for {}{}.",
+            crate::capture::describe_kind(meta.kind),
+            crate::capture::duration_words(running_s),
+            if meta.kind == voice_core::capture::SessionKind::Notes {
+                "; use notes_get to answer questions about the conversation"
+            } else {
+                ""
+            }
+        ));
     }
     prompt
 }
