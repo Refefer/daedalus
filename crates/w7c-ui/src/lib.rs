@@ -13,7 +13,7 @@ mod notes_view;
 mod qr;
 mod scene_view;
 
-pub use app::{App, Backend, Change, LocalTime, WidgetInput};
+pub use app::{App, Backend, Change, LocalTime, ScreenPower, WidgetInput};
 pub use events::{
     BatteryLevel, CaptureKind, CaptureStatus, Dictation, ListAction, NoteSessionRow, NotesShown, ReminderRow, SetupStatus, UiEvent, UiHandle, WebStatus, WifiStatus,
 };

@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use voice_core::scene::{Action, Widget};
 use voice_core::settings::{Percent, Settings};
 use voice_core::capture::SessionKind;
-use w7c_ui::{Backend, CaptureKind, Change, Dictation, ListAction, LocalTime, Speaker, UiEvent, UiHandle, WidgetInput};
+use w7c_ui::{Backend, CaptureKind, Change, Dictation, ListAction, LocalTime, ScreenPower, Speaker, UiEvent, UiHandle, WidgetInput};
 
 use crate::agent::{self, Request};
 use crate::audio::Audio;
@@ -67,7 +67,12 @@ impl Backend for FirmwareBackend {
                 *self.tz.borrow_mut() = settings.time.tz.as_str().to_owned();
                 crate::clock::set_time_zone(&settings.time.tz);
             }
-            Change::Theme | Change::SleepAfter | Change::HourFormat | Change::ForgetNetwork(_) | Change::WebEnabled => {}
+            Change::Theme
+            | Change::SleepAfter
+            | Change::NightMode
+            | Change::HourFormat
+            | Change::ForgetNetwork(_)
+            | Change::WebEnabled => {}
         }
         // Apply just this change to the shared settings: another thread (Wi-Fi setup) may have
         // changed something else since the UI's copy was made.
@@ -76,6 +81,7 @@ impl Backend for FirmwareBackend {
             Change::Volume => stored.audio.volume = settings.audio.volume,
             Change::Theme => stored.display.theme = settings.display.theme,
             Change::SleepAfter => stored.display.sleep_after = settings.display.sleep_after,
+            Change::NightMode => stored.display.night.enabled = settings.display.night.enabled,
             Change::TimeZone => stored.time.tz = settings.time.tz.clone(),
             Change::HourFormat => stored.time.clock_24h = settings.time.clock_24h,
             Change::ForgetNetwork(ssid) => {
@@ -176,14 +182,16 @@ impl Backend for FirmwareBackend {
         agent::send(Request::Stop);
     }
 
-    fn screen_power(&self, on: bool) {
-        log::info!("screen {}", if on { "on" } else { "off" });
-        // PWM 0 alone leaves the panel faintly lit: switch the backlight itself too.
-        if on && let Err(e) = self.expander.borrow_mut().set_backlight_enabled(true) {
+    fn screen_power(&self, power: ScreenPower) {
+        log::info!("screen {power:?}");
+        // PWM 0 leaves the panel faintly lit (dimmed, still readable); off also switches the
+        // backlight itself.
+        let enabled = power != ScreenPower::Off;
+        if enabled && let Err(e) = self.expander.borrow_mut().set_backlight_enabled(true) {
             log::warn!("switching the backlight on: {e:#}");
         }
-        self.set_backlight(if on { self.brightness.get() } else { Percent::saturating(0) });
-        if !on && let Err(e) = self.expander.borrow_mut().set_backlight_enabled(false) {
+        self.set_backlight(if power == ScreenPower::On { self.brightness.get() } else { Percent::saturating(0) });
+        if !enabled && let Err(e) = self.expander.borrow_mut().set_backlight_enabled(false) {
             log::warn!("switching the backlight off: {e:#}");
         }
     }

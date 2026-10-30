@@ -43,6 +43,16 @@ pub enum Change {
     HourFormat,
     ForgetNetwork(Ssid),
     WebEnabled,
+    NightMode,
+}
+
+/// The backlight: on, dimmed when idle (the pinned home scene stays readable), or off (the
+/// agent's `screen_off`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenPower {
+    On,
+    Dim,
+    Off,
 }
 
 /// What happened to a widget the agent put on screen.
@@ -87,7 +97,7 @@ pub trait Backend {
     /// Stop speaking or listening.
     fn interrupt(&self);
     /// Turns the backlight on or off (screen sleep).
-    fn screen_power(&self, on: bool);
+    fn screen_power(&self, power: ScreenPower);
     /// Settings changed elsewhere (the agent, Wi-Fi setup): apply what affects the hardware.
     fn settings_applied(&self, settings: &Settings);
     fn widget_input(&self, widget: &Widget, input: WidgetInput);
@@ -127,6 +137,10 @@ pub struct App {
     shown_minute: Cell<Option<(LocalTime, bool)>>,
     last_activity: Cell<Instant>,
     asleep: Cell<bool>,
+    /// The backlight now: on, dimmed, or off (night mode, or the agent's `screen_off`).
+    power: Cell<ScreenPower>,
+    /// The agent turned the screen off: it stays off until touched, night or not.
+    off_by_agent: Cell<bool>,
     ticker: slint::Timer,
 }
 
@@ -169,6 +183,8 @@ impl App {
             shown_minute: Cell::new(None),
             last_activity: Cell::new(Instant::now()),
             asleep: Cell::new(false),
+            power: Cell::new(ScreenPower::On),
+            off_by_agent: Cell::new(false),
             ticker: slint::Timer::default(),
         });
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
@@ -263,10 +279,10 @@ impl App {
                 self.wake();
             }
             UiEvent::ScreenOff => {
-                if !self.asleep.replace(true) {
-                    self.window.set_transcript_open(false);
-                    self.backend.screen_power(false);
-                }
+                self.asleep.set(true);
+                self.off_by_agent.set(true);
+                self.window.set_transcript_open(false);
+                self.set_power(ScreenPower::Off);
             }
             UiEvent::Wifi(wifi) => {
                 status.set_wifi_bars(wifi.bars().map_or(-1, i32::from));
@@ -330,6 +346,11 @@ impl App {
             UiEvent::Capture(capture) => {
                 match capture {
                     Some(c) => {
+                        if c.kind == CaptureKind::Notes && status.get_capture_kind() != 2 {
+                            // Notes keep the screen awake (see `tick`).
+                            self.last_activity.set(Instant::now());
+                            self.wake();
+                        }
                         status.set_capture_kind(match c.kind {
                             CaptureKind::Recording => 1,
                             CaptureKind::Notes => 2,
@@ -371,19 +392,18 @@ impl App {
 
     fn wake(&self) {
         if self.asleep.replace(false) {
-            self.backend.screen_power(true);
+            self.off_by_agent.set(false);
+            self.set_power(ScreenPower::On);
             self.shown_minute.set(None);
             self.tick();
         }
     }
 
-    /// Once a second: the clocks, and screen sleep. The clocks keep going while the screen
-    /// sleeps (at most a redraw a minute), so waking never shows a stale time.
+    /// Once a second: the clocks, and screen sleep. The clocks keep going while the screen is
+    /// dimmed (it's still readable) or off.
     fn tick(&self) {
         let asleep = self.asleep.get();
-        if !asleep {
-            self.window.global::<Clock>().set_now_s(self.now_s());
-        }
+        self.window.global::<Clock>().set_now_s(self.now_s());
         let clock_24h = self.settings.borrow().time.clock_24h;
         let now = self.backend.local_time();
         let key = now.map(|t| (t, clock_24h));
@@ -401,19 +421,40 @@ impl App {
                 }
             }
         }
+        let night = now.is_some_and(|t| self.settings.borrow().display.night.covers(t.hour, t.minute));
         if asleep {
+            // Night falls or ends while the screen sleeps.
+            if !self.off_by_agent.get() {
+                self.set_power(if night { ScreenPower::Off } else { ScreenPower::Dim });
+            }
             return;
         }
-        let sleep_after = self.settings.borrow().display.sleep_after;
-        let idle = self.window.global::<Status>().get_assistant() == AssistantState::Idle;
-        if let Some(minutes) = sleep_after.minutes()
+        // At night an idle screen goes off after the sleep time, or after a minute if it never
+        // dims otherwise.
+        let sleep_after = match self.settings.borrow().display.sleep_after.minutes() {
+            None if night => Some(1),
+            minutes => minutes,
+        };
+        let status = self.window.global::<Status>();
+        let idle = status.get_assistant() == AssistantState::Idle;
+        // Taking notes keeps the screen bright: the notes are on it.
+        let taking_notes = status.get_capture_kind() == 2;
+        if let Some(minutes) = sleep_after
             && idle
+            && !taking_notes
             && self.window.get_screen() == Screen::Home
             && self.last_activity.get().elapsed() >= Duration::from_secs(u64::from(minutes) * 60)
         {
             self.asleep.set(true);
             self.window.set_transcript_open(false);
-            self.backend.screen_power(false);
+            self.set_power(if night { ScreenPower::Off } else { ScreenPower::Dim });
+        }
+    }
+
+    /// Sets the backlight, if it changes.
+    fn set_power(&self, power: ScreenPower) {
+        if self.power.replace(power) != power {
+            self.backend.screen_power(power);
         }
     }
 
@@ -727,6 +768,12 @@ impl App {
             }
         });
         model.on_web_new_token(on(|app| app.backend.new_web_token()));
+        let weak = Rc::downgrade(self);
+        model.on_night_changed(move |enabled| {
+            if let Some(app) = weak.upgrade() {
+                app.change(Change::NightMode, |s| s.display.night.enabled = enabled);
+            }
+        });
         self.window.global::<Setup>().on_cancel(on(|app| app.backend.cancel_setup()));
     }
 
@@ -785,6 +832,8 @@ impl App {
         model.set_zone_custom(settings.time.tz.as_str().into());
         model.set_hour_format(i32::from(!settings.time.clock_24h));
         model.set_web_enabled(settings.web.enabled);
+        model.set_night_enabled(settings.display.night.enabled);
+        model.set_night_hours(format!("{} to {}", settings.display.night.from.as_str(), settings.display.night.to.as_str()).into());
 
         let a = &settings.assistant;
         let or_unset = |v: Option<&str>| SharedString::from(v.unwrap_or("Not set"));

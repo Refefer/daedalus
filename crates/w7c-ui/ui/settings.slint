@@ -18,6 +18,9 @@ export global SettingsModel {
     in-out property <int> theme;
     in property <[string]> sleep-options;
     in-out property <int> sleep-choice;
+    in-out property <bool> night-enabled;
+    // "22:00 to 07:00".
+    in property <string> night-hours;
     in property <[string]> zones;
     // Index into `zones`, or -1 for a zone set elsewhere (shown as `zone-custom`).
     in-out property <int> zone;
@@ -44,6 +47,7 @@ export global SettingsModel {
     callback volume-done(float);
     callback theme-chosen(int);
     callback sleep-chosen(int);
+    callback night-changed(bool);
     callback zone-chosen(int);
     callback hour-format-chosen(int);
     callback forget-network(string);
@@ -216,7 +220,7 @@ export component SettingsScreen inherits Rectangle {
 
                     Group {
                         SectionTitle {
-                            text: "Turn the screen off after";
+                            text: "Dim the screen after";
                         }
 
                         Segmented {
@@ -225,6 +229,33 @@ export component SettingsScreen inherits Rectangle {
                             chosen(i) => {
                                 SettingsModel.sleep-choice = i;
                                 SettingsModel.sleep-chosen(i);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Screen off at night";
+                                    font-size: 18px;
+                                    color: Theme.text;
+                                }
+
+                                Text {
+                                    text: SettingsModel.night-hours + " (hours on the web page)";
+                                    font-size: 14px;
+                                    color: Theme.text-dim;
+                                }
+                            }
+
+                            Switch {
+                                y: (parent.height - self.height) / 2;
+                                on: SettingsModel.night-enabled;
+                                toggled(on) => {
+                                    SettingsModel.night-enabled = on;
+                                    SettingsModel.night-changed(on);
+                                }
                             }
                         }
                     }

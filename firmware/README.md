@@ -98,8 +98,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
 
 - **Top bar:** time and date, assistant state, timers, a running recording, battery, Wi-Fi; the
   lists button, the notes button (take notes or record, without speaking) and the gear
-  (Settings). The screen sleeps after the time in Settings (backlight off); touch wakes it, and
-  so do alarms and reminders.
+  (Settings). When idle, the screen dims after the time in Settings (still readable, so a
+  pinned home scene stays visible); never while notes are being taken. Night mode (Settings →
+  Display, hours on the web page, default 22:00–07:00) turns an idle screen fully off instead.
+  Touch wakes it, and so do alarms and reminders.
 - **Canvas:** the home scene (a clock until the agent pins something else) or whatever the agent
   shows.
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the

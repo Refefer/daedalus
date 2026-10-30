@@ -201,9 +201,19 @@ pub const SCHEMA: &[Field] = &[
             field("theme", "Theme", Kind::Choice(&[("dark", "Dark"), ("light", "Light")])),
             helped(
                 "sleep_after",
-                "Screen sleep",
+                "Screen dims after",
                 int(0, SleepAfter::MAX_MINUTES as i64, "min"),
-                "0: never",
+                "Idle minutes before the screen dims (0: never)",
+            ),
+            helped(
+                "night",
+                "Night mode",
+                Kind::Object(&[
+                    field("enabled", "Screen off at night", Kind::Bool),
+                    helped("from", "From", text(5), "24-hour, e.g. 22:00"),
+                    helped("to", "Until", text(5), "e.g. 07:00"),
+                ]),
+                "During these hours an idle screen turns off instead of dimming; a touch wakes it",
             ),
         ]),
     ),

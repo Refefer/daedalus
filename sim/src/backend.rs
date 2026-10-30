@@ -9,7 +9,7 @@ use voice_core::scene::{Scene, Widget};
 use voice_core::settings::{Percent, Settings};
 use w7c_ui::slint::{Timer, TimerMode};
 use w7c_ui::{
-    App, AssistantState, Backend, CaptureKind, CaptureStatus, Change, Dictation, ListAction, LocalTime, SetupStatus, Speaker,
+    App, AssistantState, Backend, CaptureKind, CaptureStatus, Change, Dictation, ListAction, LocalTime, ScreenPower, SetupStatus, Speaker,
     UiEvent, WidgetInput,
 };
 
@@ -158,8 +158,8 @@ impl Backend for FakeBackend {
         self.later(Duration::ZERO, || UiEvent::Assistant(AssistantState::Idle));
     }
 
-    fn screen_power(&self, on: bool) {
-        println!("screen {}", if on { "on" } else { "off" });
+    fn screen_power(&self, power: ScreenPower) {
+        println!("screen {power:?}");
     }
 
     fn settings_applied(&self, settings: &Settings) {

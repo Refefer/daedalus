@@ -626,12 +626,60 @@ impl From<SleepAfter> for u16 {
     }
 }
 
+checked_string!(
+    /// A time of day, `HH:MM` (24-hour).
+    ClockTime,
+    |s| {
+        let t = s.trim();
+        let valid = t
+            .split_once(':')
+            .and_then(|(h, m)| Some((h.parse::<u8>().ok()?, m.parse::<u8>().ok()?, m.len() == 2)))
+            .is_some_and(|(h, m, two)| h < 24 && m < 60 && two);
+        if valid { Ok(t.to_owned()) } else { invalid("a time must be HH:MM, e.g. 22:00") }
+    }
+);
+debug_plain!(ClockTime);
+
+impl ClockTime {
+    /// Minutes since midnight.
+    pub fn minutes(&self) -> u16 {
+        let (h, m) = self.0.split_once(':').expect("validated");
+        u16::from(h.parse::<u8>().unwrap_or(0)) * 60 + u16::from(m.parse::<u8>().unwrap_or(0))
+    }
+}
+
+/// Night hours, when an idle screen turns off instead of dimming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NightMode {
+    pub enabled: bool,
+    pub from: ClockTime,
+    pub to: ClockTime,
+}
+
+impl Default for NightMode {
+    fn default() -> Self {
+        Self { enabled: false, from: ClockTime("22:00".into()), to: ClockTime("07:00".into()) }
+    }
+}
+
+impl NightMode {
+    /// Whether `hour:minute` is in the night hours (which may run past midnight; equal times
+    /// mean none).
+    pub fn covers(&self, hour: u8, minute: u8) -> bool {
+        let now = u16::from(hour) * 60 + u16::from(minute);
+        let (from, to) = (self.from.minutes(), self.to.minutes());
+        self.enabled && if from <= to { (from..to).contains(&now) } else { now >= from || now < to }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Display {
     pub brightness: Percent,
     pub theme: Theme,
     pub sleep_after: SleepAfter,
+    pub night: NightMode,
 }
 
 impl Default for Display {
@@ -640,6 +688,7 @@ impl Default for Display {
             brightness: Percent(80),
             theme: Theme::default(),
             sleep_after: SleepAfter::default(),
+            night: NightMode::default(),
         }
     }
 }
@@ -1240,5 +1289,18 @@ mod tests {
         let mut list = list;
         list.add(c("DESI", "Jess")).unwrap();
         assert_eq!(list.apply("desi"), "Jess", "replaced, not added twice");
+    }
+
+    #[test]
+    fn night_hours_wrap_past_midnight() {
+        let night = |from: &str, to: &str| NightMode { enabled: true, from: from.try_into().unwrap(), to: to.try_into().unwrap() };
+        let n = night("22:00", "07:00");
+        assert!(n.covers(23, 30) && n.covers(0, 0) && n.covers(6, 59) && n.covers(22, 0));
+        assert!(!n.covers(7, 0) && !n.covers(12, 0) && !n.covers(21, 59));
+        let day = night("01:00", "05:30");
+        assert!(day.covers(3, 0) && !day.covers(5, 30) && !day.covers(0, 59));
+        assert!(!night("07:00", "07:00").covers(7, 0));
+        assert!(!NightMode::default().covers(23, 0), "off by default");
+        assert!(ClockTime::try_from("24:00").is_err() && ClockTime::try_from("7:5").is_err() && ClockTime::try_from("7:05").is_ok());
     }
 }
