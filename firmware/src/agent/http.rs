@@ -7,14 +7,24 @@
 //!
 //! Plain sockets wait in short slices, checking `cancelled` between them, so an interrupted turn
 //! lets go of a slow server at once instead of after the whole timeout.
+//!
+//! A body that arrives while the caller is busy elsewhere (the chat stream, while a sentence's
+//! speech downloads) is read by the pump thread (`Response::pump`). Unread packets hold the Wi-Fi
+//! driver's few receive buffers, and the other connection's packets are then dropped.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::tls::{Config as TlsConfig, EspTls, InternalSocket};
 use voice_core::http::{BodyDecoder, Url, parse_head, request_head};
+
+use crate::task::{Stack, spawn};
 
 /// How long one socket wait lasts before checking for cancellation.
 const SLICE: Duration = Duration::from_millis(250);
@@ -23,6 +33,10 @@ enum Stream {
     Plain(TcpStream),
     Tls(Box<EspTls<InternalSocket>>),
 }
+
+// SAFETY: an esp-tls connection (mbedTLS context and socket) has no thread affinity; it only
+// must not be used by two threads at once, and a `Stream` is moved between threads, never shared.
+unsafe impl Send for Stream {}
 
 /// Stops waiting when this returns true.
 pub type Cancel<'a> = &'a dyn Fn() -> bool;
@@ -166,5 +180,101 @@ impl Response {
             out.extend_from_slice(&buf[..n]);
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Reads the rest of the body on the pump thread, as fast as it arrives, into a queue that
+    /// `Pumped::read` takes from. At most `limit` bytes.
+    pub fn pump(self, limit: usize, cancelled: fn() -> bool) -> Result<Pumped> {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let job = PumpJob { response: self, tx, stop: stop.clone(), limit, cancelled };
+        let pump = match PUMP.get() {
+            Some(pump) => pump,
+            None => {
+                let (jobs, queue) = mpsc::channel::<PumpJob>();
+                spawn(c"http-pump", Core::Core1, 4, Stack::Psram(8 * 1024), move || {
+                    crate::alloc::prefer_psram();
+                    for job in queue {
+                        job.run();
+                    }
+                })?;
+                PUMP.get_or_init(|| Mutex::new(jobs))
+            }
+        };
+        pump.lock().unwrap().send(job).map_err(|_| anyhow!("the pump thread stopped"))?;
+        Ok(Pumped { rx, stop, pending: Vec::new(), pos: 0 })
+    }
+}
+
+type Chunk = std::result::Result<Vec<u8>, String>;
+
+/// The pump thread's queue of bodies to read.
+static PUMP: OnceLock<Mutex<mpsc::Sender<PumpJob>>> = OnceLock::new();
+
+struct PumpJob {
+    response: Response,
+    tx: mpsc::Sender<Chunk>,
+    stop: Arc<AtomicBool>,
+    limit: usize,
+    cancelled: fn() -> bool,
+}
+
+impl PumpJob {
+    fn run(mut self) {
+        let cancel = || (self.cancelled)() || self.stop.load(Ordering::Relaxed);
+        let mut total = 0;
+        loop {
+            let mut buf = vec![0u8; 1024];
+            let chunk = match self.response.read(&mut buf, &cancel) {
+                Ok(0) => break,
+                Ok(n) if total + n > self.limit => Err(format!("response longer than {} bytes", self.limit)),
+                Ok(n) => {
+                    total += n;
+                    buf.truncate(n);
+                    Ok(buf)
+                }
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let failed = chunk.is_err();
+            if self.tx.send(chunk).is_err() || failed {
+                break;
+            }
+        }
+    }
+}
+
+/// A body read by the pump thread (see `Response::pump`). Dropping it stops the reading.
+pub struct Pumped {
+    rx: Receiver<Chunk>,
+    stop: Arc<AtomicBool>,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl Pumped {
+    /// Body bytes as soon as any are available; 0 at the end of the body.
+    pub fn read(&mut self, out: &mut [u8], cancelled: Cancel<'_>) -> Result<usize> {
+        while self.pos == self.pending.len() {
+            match self.rx.recv_timeout(SLICE) {
+                Ok(Ok(chunk)) => {
+                    self.pending = chunk;
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => bail!(e),
+                Err(RecvTimeoutError::Disconnected) => return Ok(0),
+                Err(RecvTimeoutError::Timeout) if cancelled() => bail!("cancelled"),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let n = out.len().min(self.pending.len() - self.pos);
+        out[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Drop for Pumped {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }

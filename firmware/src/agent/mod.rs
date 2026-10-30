@@ -59,6 +59,8 @@ const HISTORY_TTL: Duration = Duration::from_secs(10 * 60);
 /// Speech pushed to the player in pieces of about 100 ms.
 const SPEECH_CHUNK: usize = 2400;
 const MAX_NOTES: usize = 5;
+/// Longest chat stream (events, not just text) accepted for one round.
+const MAX_REPLY_BYTES: usize = 512 * 1024;
 
 const LLM_ERROR_LINE: &str = "Sorry, I can't reach the language model right now.";
 const NO_ANSWER_LINE: &str = "Sorry, I don't have an answer for that.";
@@ -384,7 +386,7 @@ impl Agent {
 
         if let Some(error) = self.speech_failed.take() {
             log::error!("speech failed: {error}");
-            outcome.error = Some(format!("Can't get speech from the assistant at {}.", api.base()));
+            outcome.error = Some(format!("Can't get speech from the assistant at {}: {error:.160}", api.base()));
             return outcome;
         }
         if !cancelled() && self.spoken.is_empty() {
@@ -412,7 +414,8 @@ impl Agent {
     /// Streams one chat round, speaking sentences as they complete. Returns the round's text and
     /// its tool calls.
     fn stream_reply(&mut self, api: &Api, body: &str) -> Result<(String, Vec<ToolCall>)> {
-        let mut response = api.chat(body)?;
+        // Read on its own thread, so the stream never sits unread while a sentence is spoken.
+        let mut response = api.chat(body)?.pump(MAX_REPLY_BYTES, cancelled)?;
         let mut sse = SseParser::default();
         let mut chat = ChatStream::default();
         let mut think = ThinkFilter::default();
@@ -468,6 +471,13 @@ impl Agent {
         Ok((text, chat.take_tool_calls()))
     }
 
+    /// Records why speech failed, unless the turn was interrupted (which also stops requests).
+    fn speech_failure(&mut self, error: anyhow::Error) {
+        if !cancelled() {
+            self.speech_failed = Some(format!("{error:#}"));
+        }
+    }
+
     /// Speaks one sentence: streams its speech into the player behind a marker that shows the
     /// sentence when it starts playing. Returns false when the turn should stop.
     fn say(&mut self, api: &Api, sentence: &str) -> bool {
@@ -479,7 +489,7 @@ impl Agent {
         let mut body = match api.speech(&text) {
             Ok(body) => body,
             Err(e) => {
-                self.speech_failed = Some(format!("{e:#}"));
+                self.speech_failure(e);
                 return false;
             }
         };
@@ -498,7 +508,7 @@ impl Agent {
             let n = match body.read(&mut buf, &cancelled) {
                 Ok(n) => n,
                 Err(e) => {
-                    self.speech_failed = Some(format!("{e:#}"));
+                    self.speech_failure(e);
                     return false;
                 }
             };

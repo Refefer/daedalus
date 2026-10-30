@@ -36,6 +36,7 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 | `speech` | 0 | 7 | internal 6 KB | AFE fetch: wake word, VAD, listening window, mic level |
 | `playback` | 1 | 6 | PSRAM | speaker output |
 | `agent` | 0 | 4 | PSRAM 16 KB | conversation turns, HTTP, tools |
+| `http-pump` | 1 | 4 | PSRAM 8 KB | reads the chat stream as it arrives (see below) |
 | `timers` | 0 | 3 | PSRAM 4 KB | timer deadlines and alarms |
 | `net` | 0 | 4 | PSRAM 12 KB | Wi-Fi state machine, setup hotspot |
 | `dns` | 0 | 3 | PSRAM 4 KB | captive-portal DNS (only during Wi-Fi setup) |
@@ -134,5 +135,9 @@ Carried over from the xiaozhi board code and confirmed here:
   timeout after the last chunk of a kept-alive chunked response (a 15 s stall per sentence of
   speech), so the agent has its own HTTP/1.1 client. Plain-socket waits are sliced so a
   cancelled turn lets go at once; HTTPS (esp-tls) waits its whole timeout.
+- Wi-Fi receive buffers: a packet holds its buffer until the application reads it. While a
+  sentence's speech downloaded, the unread chat stream held all of xiaozhi's 6 dynamic buffers
+  and speech packets were dropped (long answers played as phonemes and silence). The chat stream
+  is now read on the `http-pump` thread, and there are 24 dynamic buffers (in PSRAM).
 - Latency is dominated by the chat server: on an idle GPU the first sentence comes about 1 s
   after the question, and each tool call costs another round.
