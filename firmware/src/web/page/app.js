@@ -1,0 +1,340 @@
+// The device's web page: sign in with the access code, edit settings (a form built from
+// /api/schema), see status. No build step, no libraries.
+'use strict';
+
+const TOKEN_KEY = 'w7c.token';
+const $ = (id) => document.getElementById(id);
+
+let token = '';
+try { token = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { /* storage blocked */ }
+
+// The QR code on the device opens /#token=…: keep it, then drop it from the address bar.
+{
+  const m = location.hash.match(/token=([A-Za-z0-9-]+)/);
+  if (m) {
+    setToken(m[1]);
+    history.replaceState(null, '', location.pathname);
+  }
+}
+
+function setToken(value) {
+  token = value;
+  try { value ? localStorage.setItem(TOKEN_KEY, value) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ }
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else if (k === 'text') node.textContent = v;
+    else if (k in node && typeof v !== 'string') node[k] = v;
+    else node.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) if (c != null) node.append(c);
+  return node;
+}
+
+class SignedOut extends Error {}
+
+async function api(path, { method = 'GET', json } = {}) {
+  const headers = { Authorization: 'Bearer ' + token };
+  let body;
+  if (json !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(json);
+  }
+  const res = await fetch(path, { method, headers, body });
+  if (res.status === 401) {
+    signOut("That access code isn't right, or it was replaced. Enter the one on the device.");
+    throw new SignedOut();
+  }
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, ok: res.ok, data };
+}
+
+// ---- Sign in and tabs ----
+
+function signOut(message) {
+  setToken('');
+  for (const s of document.querySelectorAll('.tab')) s.hidden = true;
+  $('tabs').hidden = true;
+  $('signout').hidden = true;
+  $('signin').hidden = false;
+  $('signin-error').textContent = message || '';
+}
+
+async function signIn() {
+  $('signin').hidden = true;
+  $('tabs').hidden = false;
+  $('signout').hidden = false;
+  try {
+    const { data } = await api('/api/status');
+    $('name').textContent = data.name || 'W7C';
+    document.title = data.name || 'W7C';
+    show('settings');
+  } catch (e) {
+    if (!(e instanceof SignedOut)) signOut('The device did not answer: ' + e.message);
+  }
+}
+
+$('signin-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  setToken($('code').value.trim());
+  signIn();
+});
+$('signout').addEventListener('click', () => signOut(''));
+for (const b of document.querySelectorAll('#tabs button')) b.addEventListener('click', () => show(b.dataset.tab));
+
+const loaders = { settings: loadSettings, status: loadStatus };
+
+function show(tab) {
+  for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.tab === tab);
+  for (const s of document.querySelectorAll('.tab')) s.hidden = s.id !== tab;
+  loaders[tab]().catch((e) => { if (!(e instanceof SignedOut)) console.error(e); });
+}
+
+// ---- Settings ----
+
+let schema = null;
+let doc = null;
+let generation = null;
+let dirty = false;
+/** Fields whose text doesn't parse yet (JSON), by path. */
+const pending = new Map();
+
+async function loadSettings() {
+  if (!schema) schema = (await api('/api/schema')).data;
+  const { data } = await api('/api/settings');
+  doc = data.settings;
+  generation = data.generation;
+  dirty = false;
+  pending.clear();
+  render();
+  message('');
+}
+
+function message(text, kind) {
+  const m = $('save-message');
+  m.textContent = text;
+  m.className = kind || '';
+}
+
+function touched() {
+  dirty = true;
+  message('Unsaved changes');
+}
+
+function render() {
+  const form = $('settings-form');
+  form.replaceChildren(...schema.sections.map((f) => fieldNode(f, doc, f.key)));
+}
+
+function fieldNode(f, parent, path) {
+  if (f.type === 'object') {
+    if (parent[f.key] == null) parent[f.key] = {};
+    return el('fieldset', {}, el('legend', { text: f.label }),
+      f.fields.map((c) => fieldNode(c, parent[f.key], `${path}.${c.key}`)));
+  }
+  if (f.type === 'list') return listNode(f, parent, path);
+  const control = controlFor(f, parent, path);
+  return el('div', { class: 'field', 'data-path': path },
+    el('label', { text: f.label }), control,
+    f.help ? el('div', { class: 'help', text: f.help }) : null);
+}
+
+function listNode(f, parent, path) {
+  if (!Array.isArray(parent[f.key])) parent[f.key] = [];
+  const items = parent[f.key];
+  const box = el('fieldset', {}, el('legend', { text: f.label }));
+  items.forEach((item, i) => {
+    box.append(el('div', { class: 'item' },
+      el('div', { class: 'item-head' }, el('button', {
+        type: 'button', class: 'quiet', text: 'Remove',
+        onclick: () => { items.splice(i, 1); touched(); render(); },
+      })),
+      f.fields.map((c) => fieldNode(c, item, `${path}[${i}].${c.key}`))));
+  });
+  if (items.length < f.max_items) {
+    box.append(el('button', {
+      type: 'button', class: 'quiet', text: 'Add',
+      onclick: () => {
+        const item = {};
+        for (const c of f.fields) item[c.key] = c.type === 'bool' ? true : c.optional ? null : '';
+        items.push(item);
+        touched();
+        render();
+      },
+    }));
+  }
+  if (!items.length) box.append(el('p', { class: 'help', text: 'None.' }));
+  return box;
+}
+
+function controlFor(f, parent, path) {
+  const value = parent[f.key];
+  const set = (v) => { parent[f.key] = v; touched(); };
+  const blankAs = (s) => (s.trim() === '' && f.optional ? null : s);
+  switch (f.type) {
+    case 'bool':
+      return el('input', { type: 'checkbox', checked: !!value, onchange: (e) => set(e.target.checked) });
+    case 'int':
+    case 'number':
+      return el('div', { class: 'row' },
+        el('input', {
+          type: 'number', min: f.min, max: f.max, step: f.type === 'int' ? 1 : f.step,
+          value: value ?? '', placeholder: f.optional ? 'Not set' : '',
+          onchange: (e) => set(e.target.value === '' ? (f.optional ? null : '') : Number(e.target.value)),
+        }),
+        f.unit ? el('span', { class: 'unit', text: f.unit }) : null);
+    case 'choice': {
+      const select = el('select', { onchange: (e) => set(e.target.value === '' ? null : e.target.value) },
+        f.optional ? el('option', { value: '', text: 'Not set' }) : null,
+        f.options.map((o) => el('option', { value: o.value, text: o.label })));
+      select.value = value ?? '';
+      return select;
+    }
+    case 'text':
+      if (f.suggestions) return suggestedText(f, value, set);
+      return el('input', { value: value ?? '', maxlength: f.max, placeholder: f.optional ? 'Not set' : '',
+        onchange: (e) => set(blankAs(e.target.value)) });
+    case 'textarea':
+      return el('textarea', { maxlength: f.max, placeholder: f.optional ? 'Not set' : '', text: value ?? '',
+        onchange: (e) => set(blankAs(e.target.value)) });
+    case 'secret':
+      return secretControl(f, value, set);
+    case 'strings':
+    case 'json':
+      return jsonControl(f, value, set, path);
+    default:
+      return el('span', { text: JSON.stringify(value) });
+  }
+}
+
+/** A choice of named values (time zones) or anything typed. */
+function suggestedText(f, value, set) {
+  const known = f.suggestions.some((s) => s.value === value);
+  const input = el('input', { value: value ?? '', maxlength: f.max, hidden: known,
+    onchange: (e) => set(e.target.value) });
+  const select = el('select', {
+    onchange: (e) => {
+      if (e.target.value === '\u0000') { input.hidden = false; input.focus(); }
+      else { input.hidden = true; input.value = e.target.value; set(e.target.value); }
+    },
+  }, f.suggestions.map((s) => el('option', { value: s.value, text: s.label })),
+  el('option', { value: '\u0000', text: 'Other…' }));
+  select.value = known ? value : '\u0000';
+  return el('div', {}, select, input);
+}
+
+/** Secrets come masked: blank keeps the saved value; "Remove" clears it. */
+function secretControl(f, value, set) {
+  const saved = value === schema.mask;
+  const input = el('input', {
+    type: 'password', autocomplete: 'new-password',
+    placeholder: saved ? 'Saved; leave blank to keep' : 'Not set',
+    onchange: (e) => set(e.target.value === '' ? value : e.target.value),
+  });
+  if (!saved) return input;
+  const remove = el('input', {
+    type: 'checkbox',
+    onchange: (e) => {
+      input.disabled = e.target.checked;
+      set(e.target.checked ? '' : (input.value || value));
+    },
+  });
+  return el('div', { class: 'row' }, input, el('label', { class: 'unit' }, remove, ' Remove'));
+}
+
+function jsonControl(f, value, set, path) {
+  const text = value == null ? '' : JSON.stringify(value, null, 2);
+  return el('textarea', {
+    text, placeholder: f.type === 'strings' ? '["…"]' : '{ }',
+    onchange: (e) => {
+      const t = e.target.value.trim();
+      const field = e.target.closest('.field');
+      if (t === '') {
+        pending.delete(path);
+        field.classList.remove('bad');
+        set(f.type === 'strings' ? [] : null);
+        return;
+      }
+      try {
+        set(JSON.parse(t));
+        pending.delete(path);
+        field.classList.remove('bad');
+      } catch (err) {
+        pending.set(path, 'not valid JSON');
+        field.classList.add('bad');
+        touched();
+      }
+    },
+  });
+}
+
+$('save').addEventListener('click', async () => {
+  for (const node of document.querySelectorAll('.field.bad')) node.classList.remove('bad');
+  if (pending.size) {
+    const [path, why] = pending.entries().next().value;
+    mark(path);
+    message(`${path}: ${why}`, 'error');
+    return;
+  }
+  $('save').disabled = true;
+  try {
+    const { ok, status, data } = await api('/api/settings', { method: 'POST', json: { generation, settings: doc } });
+    if (ok) {
+      doc = data.settings;
+      generation = data.generation;
+      dirty = false;
+      render();
+      message('Saved', 'good');
+    } else {
+      if (status === 400 && data.error) mark(data.error.split(':')[0]);
+      message(data.error || `Not saved (${status})`, 'error');
+    }
+  } catch (e) {
+    if (!(e instanceof SignedOut)) message('The device did not answer: ' + e.message, 'error');
+  } finally {
+    $('save').disabled = false;
+  }
+});
+
+$('reload').addEventListener('click', () => loadSettings());
+
+function mark(path) {
+  const node = document.querySelector(`[data-path="${CSS.escape(path)}"]`);
+  if (node) {
+    node.classList.add('bad');
+    node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+}
+
+window.addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); });
+
+// ---- Status ----
+
+async function loadStatus() {
+  const { data } = await api('/api/status');
+  const mb = (n) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+  const uptime = (s) => {
+    const d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;
+    return (d ? `${d} d ` : '') + `${h} h ${m} min`;
+  };
+  const rows = [
+    ['Name', data.name],
+    ['Firmware', data.firmware],
+    ['Running for', uptime(data.uptime_s)],
+    ['Time', data.time || 'Not set yet'],
+    ['Wi-Fi', data.wifi],
+    ['Battery', data.battery ? `${data.battery.percent}%${data.battery.charging ? ', charging' : ''}` : 'None'],
+    ['Volume', `${data.volume}%`],
+    ['Brightness', `${data.brightness}%`],
+    ['Free memory', `${Math.round(data.memory.internal_free / 1024)} KB internal, ${mb(data.memory.psram_free)} PSRAM`],
+  ];
+  $('status-table').replaceChildren(...rows.map(([k, v]) => el('tr', {}, el('td', { text: k }), el('td', { text: String(v) }))));
+}
+
+// ---- Start ----
+
+if (token) signIn(); else signOut('');

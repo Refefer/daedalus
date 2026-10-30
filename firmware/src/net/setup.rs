@@ -168,7 +168,7 @@ fn open(wifi: &mut BlockingWifi<EspWifi<'static>>, ui: &UiHandle, commands: &Rec
                 }
             }
             Ok(Command::CancelSetup) => break None,
-            Ok(Command::StartSetup | Command::NetworksChanged) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Command::StartSetup | Command::NetworksChanged | Command::WebChanged) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break None,
         }
     };

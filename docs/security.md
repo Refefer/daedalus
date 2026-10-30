@@ -7,7 +7,7 @@ What the device exposes, what it trusts, and what it deliberately leaves out.
 | Listener | When | Protection |
 |---|---|---|
 | Wi-Fi setup hotspot: WPA2 access point, DNS on UDP 53, HTTP on 80 | Only while setup is open: first boot without Wi-Fi settings, or "Add a network" in Settings. Closes on success or after 10 minutes. | WPA2 with a random 9-character password shown only on the device's screen (physical presence). At most 2 stations and 3 HTTP sockets. |
-| LAN settings page (M4) | Only while a pairing window is open | 6-digit on-screen code in a header (no cookies, so no CSRF), 5 tries |
+| Web page: HTTPS on 443, HTTP on 80 (redirect only), mDNS | While Wi-Fi is connected and Settings → Web page is on (the default) | TLS with a self-signed certificate made on the device; every `/api/` route needs the access code as a bearer token |
 
 Nothing else listens. There is no OTA (firmware is flashed over USB) and no inbound MCP or remote
 control.
@@ -26,9 +26,36 @@ host-tested with malformed input:
 - The page only offers: the scan list, a join attempt, and its status. It can't read stored
   settings or passwords.
 
+## Web page
+
+The page lets anyone with the access code read and change every setting (and, later, download
+recordings and ask the assistant questions). Its protections:
+
+- **Transport:** HTTPS. The device makes an ECDSA P-256 key and a self-signed certificate (CN and
+  DNS name `w7c-xxxx.local`) the first time the page starts, with the radio on so the random
+  numbers are hardware-random, and keeps them in NVS. Browsers warn once; Settings → Web page
+  shows the start of the certificate's SHA-256 fingerprint to compare. Port 80 answers every
+  request with a redirect to HTTPS and nothing else.
+- **Access code:** 100 random bits (20 base32 characters), shown on the device (hidden until
+  "Show access code" is tapped) and in a QR code that opens the page signed in (the code travels
+  in the URL fragment, which browsers don't send to servers; the page moves it into its storage
+  and removes it from the address bar). "New code" replaces it at once. Compared in constant
+  time; a wrong code waits 1 s before its 401.
+- **No cookies or ambient credentials:** the code goes in an `Authorization` header that only the
+  page's own script sets, so another site can't make a browser act on the device (no CSRF).
+- **What needs no code:** the page's static files (HTML, JS, CSS). Everything under `/api/` needs it.
+- **Secrets stay masked:** settings go out with every password, key and token replaced by `****`;
+  posting `****` back keeps the stored value. A new Wi-Fi network's password has to be typed.
+- **Input:** a settings document is at most 16 KB, parsed strictly (`Settings::from_json_strict`:
+  the same validation as stored settings, unknown fields rejected) and applied whole or not at
+  all. Saves from a stale copy are refused (409).
+- **Anyone with the code is the owner.** There are no user accounts or roles; the device trusts
+  its LAN plus the code. Turn the page off in Settings → Web page if that's too much.
+
 ## Secrets at rest
 
-Wi-Fi passwords, the API key and MCP tokens are stored in NVS without encryption. Anyone with
+Wi-Fi passwords, the API key, MCP tokens, the web page's private key and its access code are
+stored in NVS without encryption. Anyone with
 the device and a USB cable can read them. Flash encryption is a possible later hardening step;
 it complicates USB reflashing. Secrets never appear in logs (`Debug` redacts them).
 

@@ -15,6 +15,7 @@ use anyhow::{Result, anyhow};
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::hal::modem::Modem;
+use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::sys;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 use voice_core::settings::{Ssid, WifiNetwork};
@@ -31,6 +32,8 @@ enum Command {
     NetworksChanged,
     /// From the setup page: try this network.
     SetupConnect(WifiNetwork),
+    /// The web page was turned on or off.
+    WebChanged,
 }
 
 static COMMANDS: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
@@ -74,6 +77,11 @@ pub fn cancel_setup() {
 /// Call after removing a saved network.
 pub fn networks_changed() {
     command(Command::NetworksChanged);
+}
+
+/// Call after turning the web page on or off.
+pub fn web_changed() {
+    command(Command::WebChanged);
 }
 
 /// Retry delays after every saved network failed.
@@ -131,6 +139,12 @@ fn run(net: Network, ui: UiHandle, commands: Receiver<Command>) -> Result<()> {
     let Network { mut wifi, .. } = net;
     time::start(&crate::settings::current().time.ntp_server);
     wifi.set_configuration(&Configuration::Client(idle_client()))?;
+    // The name the router (and its DNS) knows the device by; mDNS announces the same.
+    let hostname = std::ffi::CString::new(crate::web::hostname())?;
+    // SAFETY: a valid netif handle and a NUL-terminated name (copied by the call).
+    if let Err(e) = sys::esp!(unsafe { sys::esp_netif_set_hostname(wifi.wifi().sta_netif().handle(), hostname.as_ptr()) }) {
+        log::warn!("setting the hostname: {e}");
+    }
     wifi.start()?;
     crate::internal_ram("Wi-Fi start");
 
@@ -232,6 +246,19 @@ fn rssi() -> Option<i8> {
     }
 }
 
+/// The web page, if it is turned on (and starts).
+fn start_web(ip: &str) -> Option<crate::web::Web> {
+    let web = if crate::settings::current().web.enabled {
+        crate::web::start(ip).map_err(|e| log::error!("web page: {e:#}")).ok()
+    } else {
+        None
+    };
+    if web.is_none() {
+        crate::web::report();
+    }
+    web
+}
+
 /// Reports the link while it lasts.
 fn stay_connected(
     wifi: &mut BlockingWifi<EspWifi<'static>>,
@@ -244,10 +271,15 @@ fn stay_connected(
         report(ui, WifiStatus::Connected { ssid: ssid.as_str().into(), rssi, ip: ip.clone() });
     };
     report(rssi().unwrap_or(-70));
+    let mut web = start_web(&ip);
     let mut reported = Instant::now();
     loop {
         match commands.recv_timeout(LINK_CHECK) {
             Ok(Command::StartSetup) => return Mode::Setup,
+            Ok(Command::WebChanged) => {
+                drop(web.take()); // frees the ports first
+                web = start_web(&ip);
+            }
             Ok(Command::NetworksChanged) if crate::settings::current().wifi.get(&ssid).is_none() => {
                 log::info!("{:?} was forgotten; disconnecting", ssid.as_str());
                 wifi.disconnect().ok();

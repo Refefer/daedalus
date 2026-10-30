@@ -13,18 +13,34 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use esp_idf_svc::sys;
 
 /// Tasks that allocate from PSRAM.
-static PSRAM_TASKS: [AtomicPtr<c_void>; 6] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 6];
+static PSRAM_TASKS: [AtomicPtr<c_void>; 12] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 12];
 
-/// Makes the calling task's allocations come from PSRAM (falling back to internal RAM).
+/// Makes the calling task's allocations come from PSRAM (falling back to internal RAM). Calling
+/// it again from the same task changes nothing.
 pub fn prefer_psram() {
     // SAFETY: plain query of the running task.
     let me = unsafe { sys::xTaskGetCurrentTaskHandle() } as *mut c_void;
+    if PSRAM_TASKS.iter().any(|slot| slot.load(Ordering::Relaxed) == me) {
+        return;
+    }
     for slot in &PSRAM_TASKS {
         if slot.compare_exchange(std::ptr::null_mut(), me, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             return;
         }
     }
     log::warn!("no slot left to route this task's allocations to PSRAM");
+}
+
+/// Frees the slot of a task that has ended (or is about to), such as a stopped server's.
+pub fn release_task(task: *mut c_void) {
+    if task.is_null() {
+        return;
+    }
+    for slot in &PSRAM_TASKS {
+        if slot.compare_exchange(task, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return;
+        }
+    }
 }
 
 fn in_psram_task() -> bool {

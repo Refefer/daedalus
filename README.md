@@ -4,8 +4,8 @@ A Waveshare ESP32-S3-Touch-LCD-7C made into a voice assistant that works entirel
 
 | Path | What it is |
 |---|---|
-| [`firmware/`](firmware/README.md) | The device firmware: Rust on ESP-IDF with a Slint UI. Milestone 1 (platform and UI shell) is in place; the voice agent comes next. |
-| [`crates/voice-core`](crates/voice-core/README.md) | Pure, host-tested logic shared by the firmware, its simulator and the server: settings, agent scenes, display text, captive-portal parsing. |
+| [`firmware/`](firmware/README.md) | The device firmware: Rust on ESP-IDF with a Slint UI. The voice agent (wake word, speech, streamed chat with tools, an agent-driven screen) and an HTTPS settings page work; recording, a note taker and MCP come next. |
+| [`crates/voice-core`](crates/voice-core/README.md) | Pure, host-tested logic shared by the firmware, its simulator and the server: settings (and their web form), agent scenes, the chat and speech pipeline, HTTP framing, display text, captive-portal parsing. |
 | [`crates/w7c-ui`](crates/w7c-ui/README.md) and `sim/` | The UI and its controller, and a desktop simulator that renders it pixel-identically. |
 | [`server/`](server/README.md) | `xzl`, a Rust server. It serves an OpenAI-compatible gateway on `/v1`: speech-to-text and text-to-speech (sherpa-onnx, swappable), with everything else proxied to your LLM endpoint. It also serves the legacy xiaozhi protocols. Runs in Docker. |
 | `xiaozhi-esp32/` | The previous firmware, as a submodule (upstream xiaozhi v2.5.2 plus the `waveshare-7c` branch): a working fallback and a hardware reference. |

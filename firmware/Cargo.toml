@@ -49,6 +49,10 @@ remote_component = { name = "espressif/esp_codec_dev", version = "~1.6.2" }
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/esp-sr", version = "==2.4.7" }
 
+# mDNS: the web page answers at <hostname>.local.
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/mdns", version = "1.8" }
+
 # Our own C helpers (components/w7c_shim) and the extra bindings.
 [[package.metadata.esp-idf-sys.extra_components]]
 component_dirs = ["components/w7c_shim"]

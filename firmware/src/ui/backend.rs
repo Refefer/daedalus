@@ -15,11 +15,20 @@ pub struct FirmwareBackend {
     audio: Option<Audio>,
     /// The saved brightness, restored when the screen wakes.
     brightness: Cell<Percent>,
+    /// What `settings_applied` last applied, to act only on changes.
+    volume: Cell<Percent>,
+    tz: RefCell<String>,
 }
 
 impl FirmwareBackend {
     pub fn new(expander: Expander, audio: Option<Audio>, settings: &Settings) -> Self {
-        let backend = Self { expander: RefCell::new(expander), audio, brightness: Cell::new(settings.display.brightness) };
+        let backend = Self {
+            expander: RefCell::new(expander),
+            audio,
+            brightness: Cell::new(settings.display.brightness),
+            volume: Cell::new(settings.audio.volume),
+            tz: RefCell::new(settings.time.tz.as_str().to_owned()),
+        };
         backend.set_backlight(settings.display.brightness);
         backend
     }
@@ -48,12 +57,16 @@ impl Backend for FirmwareBackend {
                 self.set_backlight(settings.display.brightness);
             }
             Change::Volume => {
+                self.volume.set(settings.audio.volume);
                 if let Some(audio) = &self.audio {
                     audio.set_volume(settings.audio.volume);
                 }
             }
-            Change::TimeZone => crate::clock::set_time_zone(&settings.time.tz),
-            Change::Theme | Change::SleepAfter | Change::HourFormat | Change::ForgetNetwork(_) => {}
+            Change::TimeZone => {
+                *self.tz.borrow_mut() = settings.time.tz.as_str().to_owned();
+                crate::clock::set_time_zone(&settings.time.tz);
+            }
+            Change::Theme | Change::SleepAfter | Change::HourFormat | Change::ForgetNetwork(_) | Change::WebEnabled => {}
         }
         // Apply just this change to the shared settings: another thread (Wi-Fi setup) may have
         // changed something else since the UI's copy was made.
@@ -67,14 +80,21 @@ impl Backend for FirmwareBackend {
             Change::ForgetNetwork(ssid) => {
                 stored.wifi.remove(ssid);
             }
+            Change::WebEnabled => stored.web.enabled = settings.web.enabled,
         });
-        if matches!(change, Change::ForgetNetwork(_)) {
-            crate::net::networks_changed();
+        match change {
+            Change::ForgetNetwork(_) => crate::net::networks_changed(),
+            Change::WebEnabled => crate::net::web_changed(),
+            _ => {}
         }
     }
 
     fn start_setup(&self) {
         crate::net::start_setup();
+    }
+
+    fn new_web_token(&self) {
+        crate::web::new_token();
     }
 
     fn cancel_setup(&self) {
@@ -94,10 +114,21 @@ impl Backend for FirmwareBackend {
         self.set_backlight(if on { self.brightness.get() } else { Percent::saturating(0) });
     }
 
+    /// Applies settings changed elsewhere (agent tools, the web page).
     fn settings_applied(&self, settings: &Settings) {
         if settings.display.brightness != self.brightness.get() {
             self.brightness.set(settings.display.brightness);
             self.set_backlight(settings.display.brightness);
+        }
+        if settings.audio.volume != self.volume.get() {
+            self.volume.set(settings.audio.volume);
+            if let Some(audio) = &self.audio {
+                audio.set_volume(settings.audio.volume);
+            }
+        }
+        if *self.tz.borrow() != settings.time.tz.as_str() {
+            *self.tz.borrow_mut() = settings.time.tz.as_str().to_owned();
+            crate::clock::set_time_zone(&settings.time.tz);
         }
     }
 

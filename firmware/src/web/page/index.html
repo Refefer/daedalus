@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>W7C</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <h1 id="name">W7C</h1>
+  <nav id="tabs" hidden>
+    <button data-tab="settings" class="on">Settings</button>
+    <button data-tab="status">Status</button>
+  </nav>
+  <button id="signout" class="quiet" hidden>Sign out</button>
+</header>
+
+<main>
+  <section id="signin" hidden>
+    <h2>Sign in</h2>
+    <p>Enter the access code shown on the device under <b>Settings → Web page</b>, or scan its QR code.</p>
+    <form id="signin-form">
+      <input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH-JKLM-NPQR-STUV" required>
+      <button type="submit">Sign in</button>
+    </form>
+    <p id="signin-error" class="error"></p>
+  </section>
+
+  <section id="settings" class="tab" hidden>
+    <form id="settings-form"></form>
+    <div class="savebar">
+      <span id="save-message"></span>
+      <button id="reload" type="button" class="quiet">Discard changes</button>
+      <button id="save" type="button">Save</button>
+    </div>
+  </section>
+
+  <section id="status" class="tab" hidden>
+    <table id="status-table"></table>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

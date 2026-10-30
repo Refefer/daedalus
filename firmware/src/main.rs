@@ -12,6 +12,7 @@ mod settings;
 mod task;
 mod timers;
 mod ui;
+mod web;
 
 #[global_allocator]
 static ALLOCATOR: alloc::RoutingAlloc = alloc::RoutingAlloc;

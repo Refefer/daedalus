@@ -1,5 +1,5 @@
 //! Settings storage: one JSON blob (`voice_core::settings`) in NVS, namespace `w7c`, plus the
-//! pinned home scene.
+//! pinned home scene and the web page's credentials (certificate, key, token).
 //!
 //! The current settings live here, shared by every thread. Changes are applied with [`update`]
 //! and written by the main thread ([`Store::run`]), debounced, because a flash write needs the
@@ -8,6 +8,7 @@
 //!
 //! Secrets (Wi-Fi passwords, API keys) are stored in plain NVS; see docs/security.md.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -16,17 +17,50 @@ use anyhow::{Context, Result};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use voice_core::scene::Scene;
 use voice_core::settings::{BaseUrl, ChatOptions, Identifier, Secret, Settings, WifiNetwork};
+use voice_core::web::Token;
+use w7c_ui::{UiEvent, UiHandle};
 
 const NAMESPACE: &str = "w7c";
 const KEY: &str = "settings";
 /// The pinned home scene (JSON), when the agent has pinned one.
 const HOME_KEY: &str = "home";
+/// The web page's certificate and private key (PEM) and access token.
+const WEB_CERT_KEY: &str = "web_cert";
+const WEB_PRIVATE_KEY: &str = "web_key";
+const WEB_TOKEN_KEY: &str = "web_token";
 /// Writes wait this long for further changes.
 const DEBOUNCE: Duration = Duration::from_secs(2);
 
 static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
 static HOME: Mutex<Option<String>> = Mutex::new(None);
 static SAVES: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
+static WEB: Mutex<Option<WebKeys>> = Mutex::new(None);
+/// Counts changes, so an editor can tell its copy is stale.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// The web page's TLS certificate and key (PEM) and its access token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebKeys {
+    pub cert: String,
+    pub key: String,
+    pub token: Token,
+}
+
+/// The web page's credentials, once made.
+pub fn web_keys() -> Option<WebKeys> {
+    WEB.lock().expect("web keys lock").clone()
+}
+
+/// Stores new web credentials (written to flash by the store).
+pub fn set_web_keys(keys: WebKeys) {
+    *WEB.lock().expect("web keys lock") = Some(keys);
+    schedule_save();
+}
+
+/// How many times the settings have changed since boot.
+pub fn generation() -> u32 {
+    GENERATION.load(Ordering::Relaxed)
+}
 
 /// The current settings.
 pub fn current() -> Settings {
@@ -59,8 +93,24 @@ pub fn update(edit: impl FnOnce(&mut Settings)) -> Settings {
         edit(settings);
         settings.clone()
     };
+    GENERATION.fetch_add(1, Ordering::Relaxed);
     schedule_save();
     updated
+}
+
+/// Replaces the settings (from the web page) and applies what changed: the UI applies display,
+/// volume and time zone; the network thread reconnects or restarts the web page as needed.
+pub fn apply(new: Settings) -> Settings {
+    let old = current();
+    let applied = update(|s| *s = new);
+    UiHandle.send(UiEvent::Settings(Box::new(applied.clone())));
+    if old.wifi != applied.wifi {
+        crate::net::networks_changed();
+    }
+    if old.web != applied.web {
+        crate::net::web_changed();
+    }
+    applied
 }
 
 /// Persists settings in NVS.
@@ -68,7 +118,7 @@ pub struct Store {
     nvs: EspNvs<NvsDefault>,
     saves: Receiver<()>,
     /// What was last written, to skip unchanged blobs.
-    written: (String, Option<String>),
+    written: (String, Option<String>, Option<WebKeys>),
 }
 
 impl Store {
@@ -78,7 +128,7 @@ impl Store {
         let nvs = EspNvs::new(partition, NAMESPACE, true).context("opening NVS")?;
         let (tx, saves) = mpsc::channel();
         SAVES.set(Mutex::new(tx)).ok();
-        let mut store = Self { nvs, saves, written: (String::new(), None) };
+        let mut store = Self { nvs, saves, written: (String::new(), None, None) };
         let (mut settings, seeded) = match store.read() {
             Ok(Some(settings)) => (settings, false),
             Ok(None) => {
@@ -98,6 +148,9 @@ impl Store {
         let home = store.read_home();
         store.written.1 = home.clone();
         *HOME.lock().expect("home lock") = home;
+        let web = store.read_web();
+        store.written.2 = web.clone();
+        *WEB.lock().expect("web keys lock") = web;
         if seeded || filled {
             schedule_save();
         }
@@ -115,11 +168,32 @@ impl Store {
         Ok(Some(settings))
     }
 
-    fn read_home(&self) -> Option<String> {
-        let len = self.nvs.blob_len(HOME_KEY).ok()??;
+    fn read_text(&self, key: &str) -> Option<String> {
+        let len = self.nvs.blob_len(key).ok()??;
         let mut buffer = vec![0u8; len];
-        let bytes = self.nvs.get_blob(HOME_KEY, &mut buffer).ok()??;
+        let bytes = self.nvs.get_blob(key, &mut buffer).ok()??;
         String::from_utf8(bytes.to_vec()).ok()
+    }
+
+    fn read_home(&self) -> Option<String> {
+        self.read_text(HOME_KEY)
+    }
+
+    fn read_web(&self) -> Option<WebKeys> {
+        let cert = self.read_text(WEB_CERT_KEY)?;
+        let key = self.read_text(WEB_PRIVATE_KEY)?;
+        let token = Token::parse(&self.read_text(WEB_TOKEN_KEY)?)?;
+        Some(WebKeys { cert, key, token })
+    }
+
+    fn write_web(&mut self, keys: &WebKeys) -> Result<()> {
+        let old = self.written.2.as_ref();
+        if old.is_none_or(|o| o.cert != keys.cert || o.key != keys.key) {
+            self.nvs.set_blob(WEB_CERT_KEY, keys.cert.as_bytes())?;
+            self.nvs.set_blob(WEB_PRIVATE_KEY, keys.key.as_bytes())?;
+        }
+        self.nvs.set_blob(WEB_TOKEN_KEY, keys.token.as_str().as_bytes())?;
+        Ok(())
     }
 
     /// Writes settings as they change; never returns. Run on a thread with an internal-RAM
@@ -158,6 +232,18 @@ impl Store {
                         self.written.1 = home;
                     }
                     Err(e) => log::error!("saving the home scene: {e:#}"),
+                }
+            }
+            let web = web_keys();
+            if web != self.written.2
+                && let Some(keys) = &web
+            {
+                match self.write_web(keys) {
+                    Ok(()) => {
+                        log::info!("web credentials saved");
+                        self.written.2 = web;
+                    }
+                    Err(e) => log::error!("saving the web credentials: {e:#}"),
                 }
             }
         }
