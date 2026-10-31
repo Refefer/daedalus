@@ -6,6 +6,62 @@ The assistant drafts a program, runs it once as a test round on the screen, and 
 approves it; from then on the device runs it on a schedule, without the model (unless the
 program asks for one structured answer, within a budget).
 
+## Making one
+
+Ask: "Computer, keep today's calendar on the screen" or "show a new recipe every hour". The
+assistant calls `live_start` and enters authoring mode: its instructions gain the guide below
+(`voice_core::live::AUTHORING_GUIDE`, also returned by `live_start` itself), it may take more
+tool rounds, and follow-ups aren't capped while you work on it together (each is still checked,
+so room talk doesn't get answered). Authoring ends when the test round is approved or dismissed.
+It may look at the data first (call the tool, read the page), then drafts the program and calls
+`live_preview`:
+
+1. The draft runs once on the `live` thread, as it would on its schedule.
+2. The first time it uses a tool, the screen asks: *Let "Today's calendar" read with
+   gcal__list_events?* Allow grants that tool to this program (reading, or changing things if the
+   tool writes); the owner must have approved the tool for the assistant on the web page's Tools
+   tab before.
+3. The result shows on the screen, with **As the home screen**, **As a card on home** and
+   **Not now**. The assistant gets a report: errors with their line, `log()` lines, and the start
+   of every call's result, and fixes the program until it looks right.
+4. A tap on one of the first two saves the program to the card and starts it. Only a tap can
+   approve: the buttons carry a reserved action with a random id, answered by the UI directly.
+
+"What live programs are there?", "pause the recipe card", "run the calendar now", "why does the
+weather card fail?" (`live_list`, `live_pause`, `live_resume`, `live_run_now`, `live_log`) and
+"delete the recipe card" (`live_delete`, confirmed on screen) manage them; so does the web page's
+Tools tab (run log included).
+
+## The program
+
+A program defines `render(ctx, state)` and returns a scene, the same JSON as `ui_show`, or
+`null` to keep what is on screen. It must not be async: every device call returns its result.
+
+| Function | What it does | Limits |
+|---|---|---|
+| `page(url)` | a page's main text, title, links and JSON-LD (`{url, title, text, links, structured}`) | only the program's `fetch_hosts`; the address floor (`url_guard`) |
+| `json(url)` | an API's parsed JSON (256 KB at most) | the same |
+| `tool(name, args)` | an MCP tool (`server__tool`) or the device's `list_show` / `list_add`: `{ok, text, json}` | only tools granted to the program (asked on screen in the test round); on schedule a writing tool must pass the purpose check, and one that may delete or overwrite never runs |
+| `ask(instruction, input, shape)` | a structured answer from the model reading `input`, no tools (`voice_core::structured`) | `llm_per_hour` (0–12) |
+| `grounded(items, source)` | whether each item appears in the source (code, no model) | |
+| `agent(goal, {tools, max_steps})` | a model calling the program's granted tools (and `page` within its hosts) | unrestricted programs only; each step counts against `llm_per_hour`; untrusted results screened; outgoing requests checked for private data (in code, then by the checker) |
+| `log(...)`, `save(state)` | a line for the report and run log; a small object (2 KB) for the next run | |
+
+`ctx` holds `now`, `today`, `weekday`, `hour`, `minute`, `clock_24h` and `first_run`.
+
+## Running
+
+Programs live on the memory card (`/sdcard/w7c/live-<id>.json`, `.state.json`, `.log`) and run
+on the `live` thread (core 1, priority 2) on their schedule:
+
+- never during a conversation turn, and not during night mode;
+- each run gets a fresh runtime (about 20 ms), 500 ms of script time, 1 MB of memory;
+- a run that fails keeps the last good scene on screen and tries again sooner (1, 2, 4 … minutes,
+  never later than its schedule); a run that needs a tool it wasn't granted says so on the web
+  page;
+- scenes go to the canvas's live slot (`UiEvent::LiveScene`): as the home screen while it runs,
+  or as cards after the home screen's own. They are never written to the stored home scene.
+
 ## Runtime
 
 Programs are JavaScript, run by QuickJS-ng (the `espressif/quickjs-ng` component) behind a small

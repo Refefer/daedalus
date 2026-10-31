@@ -39,6 +39,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("notes-menu", "the notes button's choice"),
     ("lists", "the lists screen: a list with items done and to do"),
     ("lists-reminders", "the lists screen: the reminders"),
+    ("lists-live", "the lists screen: the live programs, one failing"),
     ("keyboard", "the on-screen keyboard, adding an item"),
     ("setup", "Wi-Fi setup hotspot"),
     ("setup-failed", "Wi-Fi setup after a wrong password"),
@@ -195,12 +196,16 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.window().global::<NotesModel>().invoke_select(1);
         }
         "notes-all" => app.handle(UiEvent::NoteSessions(sample_sessions())),
-        "lists" | "lists-reminders" | "keyboard" => {
+        "lists" | "lists-reminders" | "lists-live" | "keyboard" => {
             app.handle(UiEvent::Lists(Box::new(sample_lists())));
             app.handle(UiEvent::Reminders(sample_reminders()));
+            app.handle(UiEvent::LivePrograms(sample_live()));
             app.window().global::<Status>().invoke_show_lists();
             if name == "lists-reminders" {
                 app.window().global::<ListsModel>().invoke_select(sample_lists().iter().count() as i32);
+            }
+            if name == "lists-live" {
+                app.window().global::<ListsModel>().invoke_select(sample_lists().iter().count() as i32 + 1);
             }
             if name == "keyboard" {
                 let keyboard = app.window().global::<KeyboardModel>();
@@ -278,6 +283,32 @@ pub fn sample_lists() -> voice_core::lists::Lists {
     lists.set_done("packing", "passport", true).unwrap();
     lists.set_done("packing", "chargers", true).unwrap();
     lists
+}
+
+pub fn sample_live() -> Vec<w7c_ui::LiveRow> {
+    vec![
+        w7c_ui::LiveRow {
+            id: "todays-calendar".into(),
+            name: "Today's calendar".into(),
+            detail: "Every 15 min · a card · last run ok in 820 ms".into(),
+            enabled: true,
+            failing: false,
+        },
+        w7c_ui::LiveRow {
+            id: "recipe-of-the-hour".into(),
+            name: "Recipe of the hour".into(),
+            detail: "Every 60 min · the home screen · failed: the site is busy (429)".into(),
+            enabled: true,
+            failing: true,
+        },
+        w7c_ui::LiveRow {
+            id: "hn-top".into(),
+            name: "Top of Hacker News".into(),
+            detail: "Every 30 min · a card · paused".into(),
+            enabled: false,
+            failing: false,
+        },
+    ]
 }
 
 pub fn sample_reminders() -> Vec<ReminderRow> {

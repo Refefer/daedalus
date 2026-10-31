@@ -31,6 +31,35 @@ impl Js {
         Ok(Self { raw, _host: host })
     }
 
+    /// Evaluates `source` (functions the program's script will use), named `filename` in errors.
+    pub fn eval(&mut self, source: &str, filename: &str, budget: Duration) -> Result<(), String> {
+        let filename = CString::new(filename).map_err(|_| "bad file name".to_owned())?;
+        let mut error: *mut c_char = std::ptr::null_mut();
+        // SAFETY: valid runtime; the strings live across the call; the out-pointer is ours.
+        let status = unsafe {
+            sys::w7c_js_eval(
+                self.raw,
+                source.as_ptr().cast(),
+                source.len(),
+                filename.as_ptr(),
+                budget.as_millis().min(u128::from(u32::MAX)) as u32,
+                &mut error,
+            )
+        };
+        if status == 0 {
+            return Ok(());
+        }
+        let message = if error.is_null() {
+            "the program failed".to_owned()
+        } else {
+            // SAFETY: a NUL-terminated string malloc'd by the glue, freed right after copying.
+            let s = unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned();
+            unsafe { sys::w7c_js_free_string(error) };
+            s
+        };
+        Err(message)
+    }
+
     /// Runs `source`, then calls `function(...args)` (`args` a JSON array); its return value.
     pub fn run(&mut self, source: &str, function: &str, args: &Value, budget: Duration) -> Result<Value, String> {
         let function = CString::new(function).map_err(|_| "bad function name".to_owned())?;

@@ -118,6 +118,12 @@ impl Api {
         voice_core::chat::completion_text(&body).map_err(|e| anyhow!(e))
     }
 
+    /// A non-streamed chat completion's whole body (for answers with tool calls).
+    pub fn chat_once_body(&self, request: &str) -> Result<String> {
+        let mut response = self.post("/chat/completions", "application/json", request.as_bytes())?;
+        response.text(256 * 1024, &self.cancel)
+    }
+
     pub fn assistant(&self) -> &Assistant {
         &self.assistant
     }

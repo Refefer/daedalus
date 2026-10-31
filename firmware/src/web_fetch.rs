@@ -28,6 +28,8 @@ const MAX_RAW: usize = 1024 * 1024;
 const MAX_TEXT_BODY: usize = 64 * 1024;
 /// Characters of JSON or text kept.
 const MAX_TEXT_CHARS: usize = 6000;
+/// Most bytes of JSON read for a program (`json()`).
+const MAX_JSON: usize = 256 * 1024;
 
 const ACCEPT: &str = "text/html, application/xhtml+xml, application/json;q=0.9, text/*;q=0.8, */*;q=0.5";
 const USER_AGENT: &str = concat!("w7c/", env!("CARGO_PKG_VERSION"));
@@ -39,15 +41,28 @@ pub fn policy() -> Policy {
 }
 
 /// Reads `url`. Errors are sentences the assistant can repeat.
-pub fn fetch(url: &str, cancelled: Cancel<'_>) -> Result<Page> {
+pub fn fetch(url: &str, cancel: Cancel<'_>) -> Result<Page> {
+    let (target, mut response) = open(url, ACCEPT, cancel)?;
+    read(&target, &mut response, cancel)
+}
+
+/// The parsed JSON at `url` (an API), at most 256 KB.
+pub fn fetch_json(url: &str, cancel: Cancel<'_>) -> Result<serde_json::Value> {
+    let (target, mut response) = open(url, "application/json, */*;q=0.5", cancel)?;
+    let body = response.text(MAX_JSON, cancel)?;
+    serde_json::from_str(&body).map_err(|e| anyhow!("{target} didn't answer with JSON: {e}"))
+}
+
+/// GETs `url`, following redirects; the final address and its response (status 2xx).
+fn open(url: &str, accept: &str, cancelled: Cancel<'_>) -> Result<(Target, Response)> {
     let policy = policy();
     let mut target = Target::parse(url).map_err(|e| anyhow!(e))?;
-    let headers = [("Accept", ACCEPT), ("Accept-Encoding", "identity"), ("User-Agent", USER_AGENT)];
+    let headers = [("Accept", accept), ("Accept-Encoding", "identity"), ("User-Agent", USER_AGENT)];
     for hop in 0..=MAX_REDIRECTS {
-        let mut response = http::get(&target.base, &target.path, &headers, TIMEOUT, Reach::Guarded(&policy), cancelled)?;
+        let response = http::get(&target.base, &target.path, &headers, TIMEOUT, Reach::Guarded(&policy), cancelled)?;
         let status = response.status;
         match status {
-            200..=299 => return read(&target, &mut response, cancelled),
+            200..=299 => return Ok((target, response)),
             301 | 302 | 303 | 307 | 308 => {
                 let Some(location) = response.headers.location.clone() else {
                     bail!("the site redirected ({status}) without saying where");

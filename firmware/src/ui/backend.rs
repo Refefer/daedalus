@@ -129,6 +129,7 @@ impl Backend for FirmwareBackend {
     fn refresh_lists(&self) {
         crate::lists::refresh();
         crate::reminders::refresh();
+        crate::live::refresh();
     }
 
     fn list_action(&self, action: ListAction) {
@@ -160,6 +161,20 @@ impl Backend for FirmwareBackend {
 
     fn dictate(&self, dictation: Dictation) {
         agent::send(Request::Dictate(dictation));
+    }
+
+    fn live_action(&self, action: w7c_ui::LiveAction) {
+        use w7c_ui::LiveAction;
+        let result = match &action {
+            LiveAction::Run(id) => crate::live::run_now(id),
+            LiveAction::Pause(id) => crate::live::set_enabled(id, false),
+            LiveAction::Resume(id) => crate::live::set_enabled(id, true),
+            LiveAction::Delete(id) => crate::live::delete(id),
+        };
+        match result {
+            Ok(name) => log::info!("live {name}: {action:?} on the screen"),
+            Err(e) => log::warn!("live {action:?}: {e:#}"),
+        }
     }
 
     fn cancel_reminder(&self, id: u32) {
@@ -231,7 +246,7 @@ impl Backend for FirmwareBackend {
         };
         match action {
             Some(Action::Say(say)) => agent::send(Request::Text(say.say.clone())),
-            Some(Action::Tool(tool)) if crate::confirm::answer(tool) => {}
+            Some(Action::Tool(tool)) if crate::confirm::answer(tool) || crate::live::answer(tool) => {}
             Some(Action::Tool(tool)) => agent::send(Request::WidgetTool(tool.clone(), value)),
             None => {}
         }

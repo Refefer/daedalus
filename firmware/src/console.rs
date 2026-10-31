@@ -56,6 +56,17 @@ fn run() {
                         _ if text.starts_with("/line ") => crate::capture::notes::typed::line(&text[6..]),
                         _ if text.starts_with("/say ") => agent::send(Request::Say(text[5..].to_owned())),
                         _ if text.starts_with("/js ") => js_spike(text[4..].to_owned()),
+                        "/confirm yes" | "/confirm no" => {
+                            println!("confirm: {}", crate::confirm::answer_pending(text.ends_with("yes")));
+                        }
+                        "/approve home" | "/approve card" | "/approve none" => {
+                            let placement = match &text[9..] {
+                                "home" => Some(voice_core::live::Placement::Home),
+                                "card" => Some(voice_core::live::Placement::Card),
+                                _ => None,
+                            };
+                            println!("approve: {}", crate::live::approve_pending(placement));
+                        }
                         _ => agent::send(Request::Text(text)),
                     }
                 }

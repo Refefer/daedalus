@@ -67,7 +67,7 @@ pub const MAX_SEARCHES: u8 = 3;
 
 /// The tool definitions sent with every chat request: the device's own, then the approved tools
 /// of MCP servers (`offered`).
-pub fn definitions(offered: &[crate::mcp::Offered]) -> Vec<Value> {
+pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Value> {
     let mut tools = vec![
         function_tool(
             "get_device_status",
@@ -311,6 +311,7 @@ pub fn definitions(offered: &[crate::mcp::Offered]) -> Vec<Value> {
             }),
         ));
     }
+    tools.extend(live_tools(authoring));
     for o in offered {
         let description = format!("[{}] {}", o.server, o.tool.title.as_deref().unwrap_or(&o.tool.description));
         let description = if o.tool.title.is_some() && !o.tool.description.is_empty() {
@@ -319,6 +320,47 @@ pub fn definitions(offered: &[crate::mcp::Offered]) -> Vec<Value> {
             description
         };
         tools.push(function_tool(&o.name, &description, o.tool.input_schema.clone()));
+    }
+    tools
+}
+
+/// The live-program tools; `live_preview` only while writing one.
+fn live_tools(authoring: bool) -> Vec<Value> {
+    let name = || json!({ "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] });
+    let mut tools = vec![
+        function_tool(
+            "live_start",
+            "Start writing a live program with the user: a small program that keeps part of the screen up to date \
+             on a schedule (today's calendar, a recipe every hour, the top headlines). Call it when the user asks \
+             for something like that; it gives you the instructions for writing one.",
+            json!({ "type": "object", "properties": { "goal": { "type": "string", "description": "What the user wants on screen" } }, "required": ["goal"] }),
+        ),
+        function_tool("live_list", "The live programs: what each shows, how often, and how its last run went.", no_parameters()),
+        function_tool("live_pause", "Pause a live program.", name()),
+        function_tool("live_resume", "Resume a paused live program.", name()),
+        function_tool("live_run_now", "Run a live program now.", name()),
+        function_tool("live_delete", "Delete a live program (asks the user to confirm on screen).", name()),
+        function_tool("live_log", "The last lines of a live program's run log (to see why it fails).", name()),
+    ];
+    if authoring {
+        tools.push(function_tool(
+            "live_preview",
+            "Run a draft live program once as a test round: it shows the result on the screen with Approve buttons \
+             and tells you what happened (errors with lines, logs, each call's result).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short, 1-40 characters" },
+                    "purpose": { "type": "string", "description": "One sentence: what it shows and does" },
+                    "every_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+                    "level": { "type": "string", "enum": ["restricted", "unrestricted"] },
+                    "fetch_hosts": { "type": "array", "items": { "type": "string" }, "description": "Hosts page() and json() may read" },
+                    "llm_per_hour": { "type": "integer", "minimum": 0, "maximum": 12 },
+                    "script": { "type": "string", "description": "JavaScript defining render(ctx, state)" },
+                },
+                "required": ["name", "purpose", "every_minutes", "script"],
+            }),
+        ));
     }
     tools
 }
@@ -621,6 +663,92 @@ impl Agent {
             },
             "end_conversation" => {
                 ToolResult { content: "The conversation will end after your reply.".into(), end_conversation: true }
+            }
+            "live_start" => {
+                if self.authoring {
+                    return ToolResult::ok("Authoring is already on; follow the instructions you were given and call live_preview.");
+                }
+                self.authoring = true;
+                let goal = text("goal").unwrap_or("");
+                // The guide joins the system prompt from the next turn; this turn needs it here.
+                ToolResult::ok_up_to(
+                    format!(
+                        "Authoring is on for: {goal}. Don't call live_start again, and don't use ui_show for the draft. \
+                         Instructions:\n{}",
+                        voice_core::live::AUTHORING_GUIDE
+                    ),
+                    8000,
+                )
+            }
+            "live_preview" => {
+                if !self.authoring {
+                    return ToolResult::error("call live_start first");
+                }
+                let draft = match voice_core::live::Draft::parse(&Value::Object(args.clone())) {
+                    Ok(draft) => draft,
+                    Err(e) => return ToolResult::error(e),
+                };
+                match crate::live::preview(draft, super::cancelled) {
+                    Ok(report) => ToolResult::ok_up_to(report, 6000),
+                    Err(e) => ToolResult::error(format!("{e:#}")),
+                }
+            }
+            "live_list" => {
+                let programs = crate::live::list();
+                if programs.is_empty() {
+                    return ToolResult::ok("There are no live programs.");
+                }
+                let lines: Vec<String> = programs
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{} ({}): {} Every {} min, {}{}{}. Last run: {}.{}",
+                            p.name,
+                            p.id,
+                            p.purpose,
+                            p.every_minutes,
+                            if p.placement == voice_core::live::Placement::Home { "as the home screen" } else { "as a card" },
+                            if p.enabled { "" } else { ", paused" },
+                            if p.tools.is_empty() { String::new() } else { format!(", tools {}", p.tools.join(", ")) },
+                            p.last.as_deref().unwrap_or("not yet"),
+                            p.needs_permission.as_ref().map(|t| format!(" Needs permission for {t}.")).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                ToolResult::ok(lines.join("\n"))
+            }
+            "live_pause" | "live_resume" => {
+                let resume = name == "live_resume";
+                let Some(program) = text("name") else { return ToolResult::error("name is required") };
+                match crate::live::set_enabled(program, resume) {
+                    Ok(program) => ToolResult::ok(format!("{program} is {}", if resume { "running again" } else { "paused" })),
+                    Err(e) => ToolResult::error(format!("{e:#}")),
+                }
+            }
+            "live_run_now" => {
+                let Some(name) = text("name") else { return ToolResult::error("name is required") };
+                match crate::live::run_now(name) {
+                    Ok(name) => ToolResult::ok(format!("{name} is running now")),
+                    Err(e) => ToolResult::error(format!("{e:#}")),
+                }
+            }
+            "live_log" => {
+                let Some(name) = text("name") else { return ToolResult::error("name is required") };
+                match crate::live::log_tail(name, 30) {
+                    Ok(log) if log.is_empty() => ToolResult::ok("The log is empty."),
+                    Ok(log) => ToolResult::ok(log),
+                    Err(e) => ToolResult::error(format!("{e:#}")),
+                }
+            }
+            "live_delete" => {
+                let Some(name) = text("name") else { return ToolResult::error("name is required") };
+                match crate::confirm::ask(&format!("Delete the live program \"{name}\"?"), "It stops and its files are removed from the card.", super::cancelled) {
+                    crate::confirm::Answer::Approved => match crate::live::delete(name) {
+                        Ok(name) => ToolResult::ok(format!("{name} is deleted")),
+                        Err(e) => ToolResult::error(format!("{e:#}")),
+                    },
+                    _ => ToolResult::ok("The user didn't confirm on screen; nothing was deleted."),
+                }
             }
             "web_search" => {
                 let Some(query) = text("query") else { return ToolResult::error("query is required") };

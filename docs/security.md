@@ -70,12 +70,39 @@ web page when they're no longer needed.
 Answers on the web page are rendered as text (lists and bold are built as elements; nothing the
 model writes is inserted as HTML).
 
+## OAuth sign-in
+
+An MCP server can use OAuth instead of a fixed token. The owner registers the client with the
+provider and signs in from the web page; the device does the exchange itself, with PKCE and a
+random `state` checked against the address pasted back, so a stray address can't sign the device
+in to someone else's account. Refresh and access tokens are stored in NVS apart from the settings
+document, never shown on the page or written to the logs. A refused renewal forgets the tokens.
+
 ## Secrets at rest
 
 Wi-Fi passwords, the API key, MCP tokens, the web page's private key and its access code are
 stored in NVS without encryption. Anyone with
 the device and a USB cable can read them. Flash encryption is a possible later hardening step;
 it complicates USB reflashing. Secrets never appear in logs (`Debug` redacts them).
+
+## Live programs
+
+Live programs are code the model wrote, so "shown, not executed" no longer holds for them; what
+holds instead is that they run sandboxed and can only do what was granted:
+
+- QuickJS-ng with no file, network, timer or module access: the script reaches the device only
+  through `__host()`, answered in Rust; 1 MB of memory, a stack limit, 500 ms of script time.
+- `page()`/`json()` only for the program's listed hosts, under the same address floor as
+  `web_fetch`.
+- `tool()` only for tools the owner approved for the assistant and then allowed for this program
+  in the test round, on screen. Unattended, a writing tool must also pass the purpose check
+  (does this action fit what the program was approved for?), and a tool that may delete or
+  overwrite never runs.
+- `ask()` and `agent()` within an hourly budget; `agent()` only for unrestricted programs, with
+  untrusted results screened and outgoing requests checked for private data read earlier in the
+  run (in code first, then by the checker): a program that reads a calendar can't quietly send it
+  to a host it may fetch.
+- Approval is a tap on the device's screen; the buttons carry a random id the model can't know.
 
 ## Web pages the model asks for
 

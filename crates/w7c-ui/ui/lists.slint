@@ -1,10 +1,11 @@
-// Lists (to-dos, groceries, …) and reminders, kept on the memory card. Lists on the left, a
-// list's items on the right: tap to check off, ✕ to remove, hold to edit the text. "Add item" and
-// "New list": tap to say it, hold to type it.
+// Lists (to-dos, groceries, …), reminders and live programs, kept on the memory card. Lists on
+// the left, a list's items on the right: tap to check off, ✕ to remove, hold to edit the text.
+// "Add item" and "New list": tap to say it, hold to type it. Live programs: run now, pause or
+// resume, delete (a second tap confirms).
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { HoldButton, IconButton } from "controls.slint";
+import { Button, HoldButton, IconButton } from "controls.slint";
 import { KeyboardModel } from "keyboard.slint";
 import { ListView } from "std-widgets.slint";
 
@@ -25,13 +26,22 @@ export struct ReminderEntry {
     when: string,
 }
 
+export struct LiveEntry {
+    id: string,
+    name: string,
+    detail: string,
+    enabled: bool,
+    failing: bool,
+}
+
 export global ListsModel {
     in property <[ListSection]> sections;
     in-out property <int> selected;
-    // The selected section is "Reminders" (the last one).
-    in property <bool> reminders-selected;
+    // What the right side shows: 0 a list, 1 the reminders, 2 the live programs.
+    in property <int> section-kind;
     in property <[ListRow]> items;
     in property <[ReminderEntry]> reminders;
+    in property <[LiveEntry]> live;
     // Shown instead of the items (no card, no lists yet, an empty list).
     in property <string> message;
     // Lists can be changed (a memory card is in).
@@ -42,6 +52,9 @@ export global ListsModel {
     callback dictate-item();
     callback dictate-list();
     callback cancel-reminder(int);
+    callback live-run(string);
+    callback live-toggle(string, bool);
+    callback live-delete(string);
     callback close();
 }
 
@@ -113,6 +126,82 @@ component ItemRow inherits Rectangle {
         tint: Theme.text-faint;
         clicked => {
             ListsModel.remove(root.item.id);
+        }
+    }
+}
+
+component LiveRowView inherits Rectangle {
+    in property <LiveEntry> program;
+    // Delete was tapped once; a second tap within a few seconds deletes.
+    property <bool> armed;
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 8px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 2px;
+        Text {
+            text: root.program.name;
+            font-size: 18px;
+            color: root.program.enabled ? Theme.text : Theme.text-faint;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.program.detail;
+            font-size: 14px;
+            color: root.program.failing ? Theme.danger : Theme.text-dim;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            padding-top: 6px;
+            Button {
+                text: "Run now";
+                primary: false;
+                enabled: root.program.enabled;
+                clicked => {
+                    ListsModel.live-run(root.program.id);
+                }
+            }
+
+            Button {
+                text: root.program.enabled ? "Pause" : "Resume";
+                primary: false;
+                clicked => {
+                    ListsModel.live-toggle(root.program.id, !root.program.enabled);
+                }
+            }
+
+            Button {
+                text: root.armed ? "Delete?" : "Delete";
+                primary: root.armed;
+                clicked => {
+                    if root.armed {
+                        root.armed = false;
+                        ListsModel.live-delete(root.program.id);
+                    } else {
+                        root.armed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    Timer {
+        interval: 4s;
+        running: root.armed;
+        triggered => {
+            root.armed = false;
         }
     }
 }
@@ -224,13 +313,13 @@ export component ListsView inherits Rectangle {
                         vertical-alignment: center;
                         wrap: word-wrap;
                     }
-                    if !ListsModel.reminders-selected: ListView {
+                    if ListsModel.section-kind == 0: ListView {
                         mouse-drag-pan-enabled: true;
                         for item in ListsModel.items: ItemRow {
                             item: item;
                         }
                     }
-                    if ListsModel.reminders-selected: ListView {
+                    if ListsModel.section-kind == 1: ListView {
                         mouse-drag-pan-enabled: true;
                         for reminder in ListsModel.reminders: Rectangle {
                             height: 64px;
@@ -264,9 +353,15 @@ export component ListsView inherits Rectangle {
                             }
                         }
                     }
+                    if ListsModel.section-kind == 2: ListView {
+                        mouse-drag-pan-enabled: true;
+                        for program in ListsModel.live: LiveRowView {
+                            program: program;
+                        }
+                    }
                 }
 
-                if ListsModel.available && !ListsModel.reminders-selected && ListsModel.sections.length > 1: HorizontalLayout {
+                if ListsModel.available && ListsModel.section-kind == 0 && ListsModel.sections.length > 2: HorizontalLayout {
                     spacing: 16px;
                     Text {
                         text: "Tap: say it  ·  Hold: type it";

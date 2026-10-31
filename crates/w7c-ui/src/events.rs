@@ -137,6 +137,27 @@ pub struct ReminderRow {
     pub when: String,
 }
 
+/// A live program as the lists screen shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveRow {
+    pub id: String,
+    pub name: String,
+    /// "Every 15 min · as a card · last run ok".
+    pub detail: String,
+    pub enabled: bool,
+    /// The last run failed, or it needs a permission.
+    pub failing: bool,
+}
+
+/// What the owner did to a live program on the lists screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveAction {
+    Run(String),
+    Pause(String),
+    Resume(String),
+    Delete(String),
+}
+
 #[derive(Debug)]
 pub enum UiEvent {
     Assistant(AssistantState),
@@ -158,6 +179,8 @@ pub enum UiEvent {
     Lists(Box<voice_core::lists::Lists>),
     /// The reminders, soonest first.
     Reminders(Vec<ReminderRow>),
+    /// The live programs, after any change.
+    LivePrograms(Vec<LiveRow>),
     Wifi(WifiStatus),
     Battery(Option<BatteryLevel>),
     TimeSynced,

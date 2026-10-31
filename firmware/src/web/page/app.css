@@ -81,3 +81,9 @@ td:first-child { color: var(--dim); width: 35%; }
 .tool.changed .badges { color: var(--error); }
 .tool-actions { justify-content: flex-end; margin-top: 8px; }
 .tool-actions .help { margin-right: auto; }
+pre.log { font-size: 12px; white-space: pre-wrap; background: var(--bg); padding: 8px; border-radius: 8px; }
+.danger { color: var(--error); }
+#tools h2 { font-size: 18px; margin: 24px 0 8px; }
+.signin-box { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.signin-box p { margin: 4px 0; }
+.code { font-family: ui-monospace, monospace; letter-spacing: .08em; font-size: 18px; }

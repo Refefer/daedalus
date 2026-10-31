@@ -8,6 +8,7 @@
 //! redirects to HTTPS. See docs/security.md.
 
 mod ask;
+mod live;
 mod mcp;
 mod httpd;
 mod recordings;
@@ -233,6 +234,7 @@ fn routes(server: &mut Server) -> Result<()> {
     recordings::routes(server)?;
     ask::routes(server)?;
     mcp::routes(server)?;
+    live::routes(server)?;
     // Last: routes match in order.
     server.route(Method::Get, "/*", |req| req.json(404, &json!({ "error": "not found" })))?;
     Ok(())

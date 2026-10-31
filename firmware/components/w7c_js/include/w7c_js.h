@@ -16,6 +16,10 @@ typedef char *(*w7c_js_host)(void *ctx, const char *name, const char *args_json,
 w7c_js *w7c_js_new(size_t memory_limit, size_t stack_limit, w7c_js_host host, void *host_ctx);
 void w7c_js_free(w7c_js *js);
 
+// Evaluates `source` (named `filename` in errors), e.g. functions every program gets. 0, or -1
+// with *error a malloc'd message.
+int w7c_js_eval(w7c_js *js, const char *source, size_t source_len, const char *filename, uint32_t budget_ms, char **error);
+
 // Runs `source` as a script, then calls the global function `function` with the arguments in
 // `args_json` (a JSON array), giving up after `budget_ms` of script time. Returns 0 with
 // *result a malloc'd JSON text of the return value ("null" for undefined), or -1 with *error a

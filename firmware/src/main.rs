@@ -11,10 +11,10 @@ mod confirm;
 #[cfg(feature = "dev-console")]
 mod console;
 mod lists;
-#[cfg_attr(not(feature = "dev-console"), allow(dead_code))]
 mod live;
 mod mcp;
 mod net;
+mod oauth;
 mod reminders;
 mod settings;
 mod task;
@@ -125,6 +125,9 @@ fn main() -> Result<()> {
     }
     lists::load();
     reminders::start(audio.as_ref().map(|a| a.player().clone()))?;
+    if let Err(e) = live::start() {
+        log::warn!("live programs: {e:#}");
+    }
     #[cfg(feature = "dev-console")]
     console::start()?;
     internal_ram("audio threads");

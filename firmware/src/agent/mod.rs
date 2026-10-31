@@ -71,6 +71,8 @@ const IDLE: Duration = Duration::from_secs(30);
 /// After speaking, the microphone stays deaf this long (the room's echo).
 const GUARD: Duration = Duration::from_millis(300);
 const HISTORY_EXCHANGES: usize = 20;
+/// Tool rounds per turn while writing a live program (drafts, test rounds, fixes).
+const AUTHORING_TOOL_ROUNDS: usize = 12;
 const HISTORY_TTL: Duration = Duration::from_secs(10 * 60);
 /// Speech pushed to the player in pieces of about 100 ms.
 const SPEECH_CHUNK: usize = 2400;
@@ -88,6 +90,11 @@ static PLAYER: OnceLock<Player> = OnceLock::new();
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// The running turn should stop.
 static CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// A conversation turn is running (live programs wait for it).
+pub fn busy() -> bool {
+    BUSY.load(Ordering::Acquire)
+}
 
 fn cancelled() -> bool {
     CANCEL.load(Ordering::Acquire)
@@ -172,6 +179,10 @@ struct Agent {
     searches: u8,
     /// MCP tools offered to the model this turn.
     offered: Vec<crate::mcp::Offered>,
+    /// Writing a live program with the user (`live_start`): the authoring guide is in the prompt,
+    /// more tool rounds are allowed, and follow-ups aren't capped (still checked). It ends when the
+    /// test round is approved or dismissed, or the conversation closes.
+    authoring: bool,
     last_activity: Instant,
     /// Waiting for a phrase to dictate, since when.
     dictation: Option<(Dictation, Instant)>,
@@ -199,6 +210,7 @@ impl Agent {
             fetches: 0,
             searches: 0,
             offered: Vec::new(),
+            authoring: false,
             last_activity: Instant::now(),
             dictation: None,
             notes: Vec::new(),
@@ -356,6 +368,7 @@ impl Agent {
 
     fn close_session(&mut self) {
         self.session = false;
+        self.authoring = false;
         set_capture(Capture::Off);
         self.notes.clear();
         self.ui.send(UiEvent::Assistant(AssistantState::Idle));
@@ -385,6 +398,9 @@ impl Agent {
         self.searches = 0;
         self.ui.send(UiEvent::Assistant(AssistantState::Thinking));
 
+        if self.authoring && crate::live::take_finished() {
+            self.authoring = false;
+        }
         let follow_up = matches!(input, Input::Speech(_)) && !self.addressed;
         let outcome = self.converse(input, follow_up);
 
@@ -420,7 +436,7 @@ impl Agent {
             self.fail_session(&error);
         } else if outcome.close || !self.session {
             self.close_session();
-        } else if outcome.answered && self.follow_ups >= follow_ups {
+        } else if outcome.answered && self.follow_ups >= follow_ups && !self.authoring {
             log::info!("{} follow-ups without the wake word; closing the conversation", self.follow_ups);
             self.close_session();
         } else {
@@ -478,13 +494,21 @@ impl Agent {
             user = format!("[On screen: {}] {user}", self.notes.join(" "));
             self.notes.clear();
         }
-        let mut messages = vec![Message::new(Role::System, system_prompt(&settings))];
+        let mut prompt = system_prompt(&settings);
+        if self.authoring {
+            prompt.push_str("\n\n");
+            prompt.push_str(voice_core::live::AUTHORING_GUIDE);
+        }
+        let mut messages = vec![Message::new(Role::System, prompt)];
         messages.extend(self.history.snapshot(Instant::now()));
         let mut exchange = vec![Message::new(Role::User, user)];
         self.offered = crate::mcp::offered(&cancelled);
-        let tool_definitions = tools::definitions(&self.offered);
+        let mut tool_definitions = tools::definitions(&self.offered, self.authoring);
         // Rounds that may call tools; one more, without tools, makes the model answer in words.
-        let tool_rounds = usize::from(settings.assistant.chat.max_tool_rounds.get());
+        let usual_rounds = usize::from(settings.assistant.chat.max_tool_rounds.get());
+        let rounds = |authoring: bool| if authoring { usual_rounds.max(AUTHORING_TOOL_ROUNDS) } else { usual_rounds };
+        let mut tool_rounds = rounds(self.authoring);
+        let mut preview_offered = self.authoring;
 
         let mut outcome = Outcome::default();
         let mut llm_failed = false;
@@ -492,7 +516,10 @@ impl Agent {
         let mut reply = String::new();
         // Asked once per turn to redo a tool call it wrote as text.
         let mut nudged = false;
-        for round in 0..=tool_rounds {
+        for round in 0..=rounds(true) {
+            if round > tool_rounds {
+                break;
+            }
             if cancelled() || self.speech_failed.is_some() {
                 break;
             }
@@ -548,6 +575,12 @@ impl Agent {
                 exchange.push(Message::tool_result(call.id, result.content));
             }
             answered = true;
+            if self.authoring && !preview_offered {
+                // live_start turned authoring on: offer live_preview, and its rounds, this turn.
+                tool_definitions = tools::definitions(&self.offered, true);
+                tool_rounds = rounds(true);
+                preview_offered = true;
+            }
         }
 
         if let Some(error) = self.speech_failed.take() {

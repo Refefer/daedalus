@@ -15,7 +15,7 @@ mod scene_view;
 
 pub use app::{App, Backend, Change, LocalTime, ScreenPower, WidgetInput};
 pub use events::{
-    BatteryLevel, CaptureKind, CaptureStatus, Dictation, ListAction, NoteSessionRow, NotesShown, ReminderRow, SetupStatus, UiEvent, UiHandle, WebStatus, WifiStatus,
+    BatteryLevel, CaptureKind, CaptureStatus, Dictation, ListAction, LiveAction, LiveRow, NoteSessionRow, NotesShown, ReminderRow, SetupStatus, UiEvent, UiHandle, WebStatus, WifiStatus,
 };
 pub use slint;
 

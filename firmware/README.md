@@ -140,11 +140,24 @@ speak the text for its own microphone to hear, which tests recordings and the no
   the screen each time and does nothing without a tap (45 s). Results are screened like web
   pages. Sessions are kept per server and restarted when they expire; a server that can't be
   reached is skipped for 2 minutes (`mcp.rs`, `confirm.rs`, `web/mcp.rs`).
+- **Signing in to an MCP server (OAuth):** give the server an OAuth client ID (and secret and
+  scopes, if the provider wants them) instead of a token, then **Sign in** on the Tools tab. The
+  device finds the provider from the server (its protected-resource metadata, then the
+  provider's metadata) and uses the device grant when the provider offers it: the page shows a
+  code to enter on a phone. Otherwise (Google, for Calendar scopes) the page opens the provider's
+  sign-in, which ends on `http://localhost:8765/…` in the browser; paste that address back and the
+  device finishes the sign-in itself (PKCE). Register `http://localhost:8765/` as the client's
+  redirect address. Access tokens are renewed before they expire and when a server refuses one;
+  tokens live in NVS, never in the settings or logs (`oauth.rs`).
 - **Web search:** "Computer, what's the best way to store fresh basil?" (`web_search`, at most 3 a
   question): DuckDuckGo's results (titles, links, snippets), read like a browser would ask for
   them, then `web_fetch` for a page. When DuckDuckGo answers with its "are you a person" check on
   both its pages, the device waits 5 minutes before searching again; searches are at least 3 s
   apart and cached for 10 minutes. Off under Settings → Web pages.
+- **Live programs:** "Computer, keep today's calendar on the screen" — the assistant writes a
+  small JavaScript program with you, runs it once as a test round on the screen (asking before it
+  uses each tool), and a tap on **As the home screen** or **As a card on home** keeps it running
+  on its schedule. See `docs/live-programs.md` (`src/live/`, `components/w7c_js`).
 - **Checker model** (Settings → Assistant, optional): quick yes/no checks and structured answers
   (the follow-up check, page screening) go to it; empty, to the chat model with thinking off.
   The follow-up check gives up after 5 s (and answers); the others wait like any request. Cases

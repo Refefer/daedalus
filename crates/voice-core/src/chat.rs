@@ -149,6 +149,46 @@ pub fn build_request_once(model: &str, messages: &[Message], options: &ChatOptio
     body.to_string()
 }
 
+/// A non-streamed request that offers tools (a live program's `agent()`).
+pub fn build_request_once_with_tools(model: &str, messages: &[Message], tools: &[Value], options: &ChatOptions) -> String {
+    let mut body: Value = serde_json::from_str(&build_request(model, messages, tools, options)).expect("our own JSON");
+    body["stream"] = false.into();
+    body.to_string()
+}
+
+/// The text (without any `<think>` block) and tool calls of a non-streamed chat completion.
+pub fn completion_message(body: &str) -> Result<(String, Vec<ToolCall>), String> {
+    let value: Value = serde_json::from_str(body).map_err(|e| format!("the answer isn't JSON: {e}"))?;
+    if let Some(error) = value.get("error") {
+        return Err(format!("the server answered with an error: {error}"));
+    }
+    let message = value.pointer("/choices/0/message").ok_or_else(|| "the answer has no message".to_string())?;
+    let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+    let mut think = crate::text::ThinkFilter::default();
+    let mut text = think.push(content);
+    text.push_str(&think.finish());
+    let calls = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let function = c.get("function")?;
+            Some(ToolCall {
+                id: c.get("id").and_then(Value::as_str).map_or_else(|| format!("call_{i}"), str::to_owned),
+                name: function.get("name").and_then(Value::as_str)?.to_owned(),
+                arguments: match function.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".into(),
+                },
+            })
+        })
+        .collect();
+    Ok((text.trim().to_owned(), calls))
+}
+
 /// The answer in a non-streamed chat completion, without any `<think>` block.
 pub fn completion_text(body: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(body).map_err(|e| format!("the answer isn't JSON: {e}"))?;
@@ -320,6 +360,28 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_whole_answers_with_tool_calls() {
+        let body = r#"{"choices":[{"message":{"content":"<think>hm</think>Checking.","tool_calls":[
+            {"id":"a1","type":"function","function":{"name":"page","arguments":"{\"url\":\"https://x.example\"}"}},
+            {"type":"function","function":{"name":"gcal__list_events","arguments":{"date":"2026-10-31"}}}]}}]}"#;
+        let (text, calls) = completion_message(body).unwrap();
+        assert_eq!(text, "Checking.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].id.as_str(), calls[0].name.as_str()), ("a1", "page"));
+        assert_eq!(calls[1].id, "call_1");
+        assert_eq!(calls[1].arguments, r#"{"date":"2026-10-31"}"#);
+        assert!(completion_message(r#"{"error":"busy"}"#).is_err());
+        let request: Value = serde_json::from_str(&build_request_once_with_tools(
+            "m",
+            &[Message::new(Role::User, "hi")],
+            &[function_tool("t", "d", json!({"type": "object"}))],
+            &ChatOptions::default(),
+        ))
+        .unwrap();
+        assert_eq!((request["stream"].as_bool(), request["tools"][0]["function"]["name"].as_str()), (Some(false), Some("t")));
+    }
 
     #[test]
     fn non_streamed_requests_and_answers() {

@@ -15,7 +15,11 @@ settings storage, Wi-Fi setup, the web page's access code, talk/stop).
   no-std `Path` doesn't compile.
 - Icons are Material Symbols (Apache 2.0); see `ui/icons/README.md`.
 - Full screens over the canvas: notes (`ui/notes.slint`, `src/notes_view.rs`) and lists with
-  reminders (`ui/lists.slint`, `src/lists_view.rs`); the agent's own scenes go over both.
+  reminders and live programs (`ui/lists.slint`, `src/lists_view.rs`: run now, pause or resume,
+  delete with a second tap); the agent's own scenes go over both.
+- The canvas shows the agent's scene, else a live program placed as the home screen, else the
+  home scene with live programs' cards after its own (`UiEvent::LiveScene`, `Scene::compose`).
+  Live scenes are never stored; taps resolve against what is shown.
   `ui/keyboard.slint` is an on-screen keyboard for list items and names (printable ASCII; Slint
   has no substrings, so backspace asks the controller). Long presses are a `TouchArea` plus a
   `Timer` (`HoldButton`).

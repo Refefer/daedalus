@@ -95,6 +95,7 @@ impl Backend for FakeBackend {
     fn refresh_lists(&self) {
         self.later(Duration::ZERO, || UiEvent::Lists(Box::new(crate::states::sample_lists())));
         self.later(Duration::ZERO, || UiEvent::Reminders(crate::states::sample_reminders()));
+        self.later(Duration::ZERO, || UiEvent::LivePrograms(crate::states::sample_live()));
     }
 
     fn list_action(&self, action: ListAction) {
@@ -103,6 +104,10 @@ impl Backend for FakeBackend {
 
     fn dictate(&self, dictation: Dictation) {
         println!("dictate {dictation:?}");
+    }
+
+    fn live_action(&self, action: w7c_ui::LiveAction) {
+        println!("live action: {action:?}");
     }
 
     fn cancel_reminder(&self, id: u32) {

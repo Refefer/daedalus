@@ -176,6 +176,31 @@ void w7c_js_free(w7c_js *js) {
     free(js);
 }
 
+int w7c_js_eval(w7c_js *js, const char *source, size_t source_len, const char *filename, uint32_t budget_ms, char **error) {
+    *error = NULL;
+    JS_UpdateStackTop(js->rt);
+    js->timed_out = false;
+    js->deadline_us = esp_timer_get_time() + (int64_t)budget_ms * 1000;
+    char *program = malloc(source_len + 1);
+    if (!program) {
+        js->deadline_us = 0;
+        *error = copy("out of memory");
+        return -1;
+    }
+    memcpy(program, source, source_len);
+    program[source_len] = 0;
+    JSValue evaluated = JS_Eval(js->ctx, program, source_len, filename, JS_EVAL_TYPE_GLOBAL);
+    free(program);
+    int status = 0;
+    if (JS_IsException(evaluated)) {
+        *error = exception_text(js);
+        status = -1;
+    }
+    JS_FreeValue(js->ctx, evaluated);
+    js->deadline_us = 0;
+    return status;
+}
+
 int w7c_js_run(w7c_js *js, const char *source, size_t source_len, const char *function, const char *args_json,
                uint32_t budget_ms, char **result, char **error) {
     *result = NULL;

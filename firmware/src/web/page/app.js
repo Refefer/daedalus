@@ -509,6 +509,7 @@ $('capture-stop').addEventListener('click', async () => {
 // ---- Tools (MCP approvals) ----
 
 async function loadTools() {
+  loadLive().catch((e) => { if (!(e instanceof SignedOut)) console.error(e); });
   const { data } = await api('/api/mcp');
   const list = $('tools-list');
   if (!data.servers.length) {
@@ -516,6 +517,88 @@ async function loadTools() {
     return;
   }
   list.replaceChildren(...data.servers.map(serverPanel));
+}
+
+async function loadLive() {
+  const { data } = await api('/api/live');
+  const list = $('live-list');
+  if (!data.programs.length) {
+    list.replaceChildren(el('p', { class: 'help', text: 'None yet.' }));
+    return;
+  }
+  const act = async (p, action) => {
+    if (action === 'delete' && !confirm(`Delete the live program "${p.name}"?`)) return;
+    const res = await api(`/api/live/${encodeURIComponent(p.id)}`, { method: 'POST', json: { action } });
+    if (!res.ok) alert(res.data.error || 'Not done');
+    loadLive();
+  };
+  list.replaceChildren(...data.programs.map((p) => {
+    const facts = [`every ${p.every_minutes} min`, p.placement === 'home' ? 'as the home screen' : 'as a card',
+      p.level, p.enabled ? null : 'paused'].filter(Boolean).join(' · ');
+    return el('div', { class: 'panel' },
+      el('div', { class: 'row' }, el('h3', { text: p.name }), el('span', { class: 'unit', text: facts })),
+      el('p', { text: p.purpose }),
+      el('p', { class: 'help', text: `Tools: ${p.tools.join(', ') || 'none'} · Hosts: ${p.hosts.join(', ') || 'none'}` }),
+      el('p', { class: p.last && p.last.startsWith('failed') ? 'error' : 'help', text: `Last run: ${p.last || 'not yet'}` }),
+      p.needs_permission ? el('p', { class: 'error', text: `Needs permission to use ${p.needs_permission}: ask the assistant to change the program.` }) : null,
+      p.log ? el('details', {}, el('summary', { text: 'Run log' }), el('pre', { class: 'log', text: p.log })) : null,
+      el('div', { class: 'row tool-actions' },
+        el('button', { type: 'button', class: 'quiet', text: 'Run now', onclick: () => act(p, 'run') }),
+        el('button', { type: 'button', class: 'quiet', text: p.enabled ? 'Pause' : 'Resume', onclick: () => act(p, p.enabled ? 'pause' : 'resume') }),
+        el('button', { type: 'button', class: 'quiet danger', text: 'Delete', onclick: () => act(p, 'delete') })));
+  }));
+}
+
+/** Signing in to a server that uses OAuth: a device code, or a browser sign-in pasted back. */
+function signInBox(server, signedIn) {
+  const box = el('div', { class: 'signin-box' });
+  const path = `/api/mcp/${encodeURIComponent(server.name)}/oauth`;
+  const render = (status) => {
+    const pending = status.pending;
+    if (status.signed_in && !pending) {
+      box.replaceChildren(el('div', { class: 'row' },
+        el('span', { class: 'good', text: status.renews ? 'Signed in' : 'Signed in (until the token expires)' }),
+        el('button', { type: 'button', class: 'quiet', text: 'Sign out', onclick: async () => {
+          await api(path, { method: 'POST', json: { action: 'sign_out' } });
+          refresh();
+        } })));
+      return;
+    }
+    if (pending && pending.kind === 'device') {
+      box.replaceChildren(
+        el('p', {}, 'On your phone or computer, open ', el('a', { href: pending.complete || pending.verification_uri, target: '_blank', rel: 'noopener', text: pending.verification_uri }),
+          ' and enter ', el('b', { class: 'code', text: pending.user_code }), '.'),
+        pending.error ? el('p', { class: 'error', text: pending.error }) : el('p', { class: 'help', text: 'Waiting for you to finish there…' }));
+      if (!pending.error) setTimeout(refresh, 3000);
+      return;
+    }
+    box.replaceChildren(el('div', { class: 'row' },
+      el('span', { class: 'help', text: 'Not signed in.' }),
+      el('button', { type: 'button', text: 'Sign in', onclick: start })));
+  };
+  const refresh = async () => {
+    const { data } = await api(path);
+    render(data);
+    if (data.signed_in && !data.pending) signedIn();
+  };
+  const start = async () => {
+    box.replaceChildren(el('p', { class: 'help', text: 'Asking the server where to sign in…' }));
+    const { ok, data } = await api(path, { method: 'POST', json: { action: 'start' } });
+    if (!ok) { box.replaceChildren(el('p', { class: 'error', text: data.error })); return; }
+    if (data.kind === 'device') { refresh(); return; }
+    const pasted = el('input', { placeholder: 'http://localhost:8765/?state=…&code=…' });
+    const message = el('p', { class: 'help' });
+    box.replaceChildren(
+      el('p', {}, '1. ', el('a', { href: data.url, target: '_blank', rel: 'noopener', text: 'Open the sign-in page' }), ' and allow access.'),
+      el('p', { class: 'help', text: `2. Your browser then fails to open ${data.redirect_uri}… — that's expected (register that address with the provider). Copy the whole address from the address bar:` }),
+      el('div', { class: 'row' }, pasted, el('button', { type: 'button', text: 'Finish', onclick: async () => {
+        const res = await api(path, { method: 'POST', json: { action: 'finish', pasted: pasted.value } });
+        if (res.ok) refresh(); else message.textContent = res.data.error;
+      } })),
+      message);
+  };
+  render(server.oauth || {});
+  return box;
 }
 
 function serverPanel(server) {
@@ -527,6 +610,7 @@ function serverPanel(server) {
     body);
   const counted = (n) => { count.textContent = `${n} approved${server.enabled ? '' : ' · server disabled'}`; };
   counted(server.approved);
+  if (server.auth === 'oauth') panel.insertBefore(signInBox(server, () => fill(true)), body);
 
   async function fill(refresh) {
     body.replaceChildren(el('p', { class: 'help', text: 'Asking the server for its tools…' }));

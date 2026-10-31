@@ -11,7 +11,8 @@ use voice_core::live::Placement;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
-use crate::events::{CaptureKind, Dictation, ListAction, NotesShown, ReminderRow, SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::events::{CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesShown, ReminderRow, SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::lists_view::Section;
 use crate::lists_view;
 use crate::notes_view;
 use crate::scene_view::{self, Shown};
@@ -93,6 +94,8 @@ pub trait Backend {
     /// Listens for one phrase and adds it as an item or a list.
     fn dictate(&self, dictation: Dictation);
     fn cancel_reminder(&self, id: u32);
+    /// Runs, pauses, resumes or deletes a live program (the lists screen's Live programs).
+    fn live_action(&self, action: LiveAction);
     /// The microphone button: start listening.
     fn talk(&self);
     /// Stop speaking or listening.
@@ -126,9 +129,10 @@ pub struct App {
     notes_open: Cell<bool>,
     lists: RefCell<voice_core::lists::Lists>,
     reminders: RefCell<Vec<ReminderRow>>,
-    /// The lists screen is open, and the list it shows (`Some("")`: the reminders).
+    live_rows: RefCell<Vec<LiveRow>>,
+    /// The lists screen is open, and the section it shows.
     lists_open: Cell<bool>,
-    lists_section: RefCell<Option<String>>,
+    lists_section: RefCell<Section>,
     /// Lists arrived from the card at least once.
     lists_loaded: Cell<bool>,
     /// The section shown: `None` for the overview, else a topic's title (kept as notes grow).
@@ -178,8 +182,9 @@ impl App {
             notes_open: Cell::new(false),
             lists: RefCell::default(),
             reminders: RefCell::default(),
+            live_rows: RefCell::default(),
             lists_open: Cell::new(false),
-            lists_section: RefCell::new(None),
+            lists_section: RefCell::new(Section::First),
             lists_loaded: Cell::new(false),
             notes_section: RefCell::new(None),
             shown: RefCell::new(Vec::new()),
@@ -271,7 +276,7 @@ impl App {
                 if self.lists_loaded.get()
                     && let [name] = made.as_slice()
                 {
-                    *self.lists_section.borrow_mut() = Some(name.clone());
+                    *self.lists_section.borrow_mut() = Section::List(name.clone());
                 }
                 *self.lists.borrow_mut() = *lists;
                 self.lists_loaded.set(true);
@@ -279,6 +284,10 @@ impl App {
             }
             UiEvent::Reminders(rows) => {
                 *self.reminders.borrow_mut() = rows;
+                self.render_lists();
+            }
+            UiEvent::LivePrograms(rows) => {
+                *self.live_rows.borrow_mut() = rows;
                 self.render_lists();
             }
             UiEvent::Wake => {
@@ -541,14 +550,16 @@ impl App {
             let r = lists_view::render(
                 &self.lists.borrow(),
                 &self.reminders.borrow(),
+                &self.live_rows.borrow(),
                 &mut self.lists_section.borrow_mut(),
                 self.lists_loaded.get(),
             );
             model.set_sections(ModelRc::new(VecModel::from(r.sections)));
             model.set_selected(r.selected);
-            model.set_reminders_selected(r.reminders_selected);
+            model.set_section_kind(r.kind);
             model.set_items(ModelRc::new(VecModel::from(r.items)));
             model.set_reminders(ModelRc::new(VecModel::from(r.reminders)));
+            model.set_live(ModelRc::new(VecModel::from(r.live)));
             model.set_message(r.message.into());
             model.set_available(self.lists_loaded.get());
         }
@@ -557,7 +568,10 @@ impl App {
 
     /// The list the lists screen shows, if it shows one.
     fn shown_list(&self) -> Option<String> {
-        self.lists_section.borrow().clone().filter(|name| !name.is_empty())
+        match &*self.lists_section.borrow() {
+            Section::List(name) => Some(name.clone()),
+            _ => None,
+        }
     }
 
     fn current_widget(&self, index: i32, f: impl FnOnce(&Widget, &Shown)) {
@@ -602,8 +616,8 @@ impl App {
         let weak = Rc::downgrade(self);
         lists_model.on_select(move |i| {
             if let Some(app) = weak.upgrade() {
-                let name = app.lists.borrow().list_at(i as usize).map_or(String::new(), |l| l.name.clone());
-                *app.lists_section.borrow_mut() = Some(name);
+                let shown = lists_view::section_at(&app.lists.borrow(), i as usize);
+                *app.lists_section.borrow_mut() = shown;
                 app.render_lists();
             }
         });
@@ -638,6 +652,25 @@ impl App {
                 app.backend.cancel_reminder(id as u32);
             }
         });
+        let weak = Rc::downgrade(self);
+        lists_model.on_live_run(move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.backend.live_action(LiveAction::Run(id.to_string()));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_live_toggle(move |id, run| {
+            if let Some(app) = weak.upgrade() {
+                let id = id.to_string();
+                app.backend.live_action(if run { LiveAction::Resume(id) } else { LiveAction::Pause(id) });
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_live_delete(move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.backend.live_action(LiveAction::Delete(id.to_string()));
+            }
+        });
         let keyboard = self.window.global::<KeyboardModel>();
         keyboard.on_drop_last(|text| {
             let mut text = text.to_string();
@@ -656,7 +689,7 @@ impl App {
                 (0, Some(list)) => app.backend.list_action(ListAction::Add { list, text }),
                 (1, Some(list)) => app.backend.list_action(ListAction::Edit { list, id: keyboard.get_item_id() as u32, text }),
                 (2, _) => {
-                    *app.lists_section.borrow_mut() = Some(text.clone());
+                    *app.lists_section.borrow_mut() = Section::List(text.clone());
                     app.backend.list_action(ListAction::NewList { name: text });
                 }
                 _ => {}
