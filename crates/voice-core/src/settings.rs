@@ -529,15 +529,104 @@ pub struct ChatOptions {
     pub max_tool_rounds: ToolRounds,
 }
 
+/// An MCP server the assistant may use (its tools still need approving).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawMcpServer", into = "RawMcpServer")]
 pub struct McpServer {
     pub name: McpName,
     pub url: BaseUrl,
-    #[serde(default)]
-    pub token: Option<Secret>,
-    #[serde(default = "yes")]
+    pub auth: McpAuth,
     pub enabled: bool,
+}
+
+/// How the device signs in to an MCP server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpAuth {
+    None,
+    /// A fixed bearer token.
+    Bearer(Secret),
+    /// OAuth: the owner signs in from the web page; the tokens are kept apart from the settings.
+    OAuth(OAuthClient),
+}
+
+/// The OAuth client the device signs in as (registered with the provider by the owner).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthClient {
+    pub client_id: ClientId,
+    pub client_secret: Option<Secret>,
+    pub scopes: Option<Scopes>,
+}
+
+checked_string!(
+    /// An OAuth client ID: 1–256 bytes without whitespace.
+    ClientId,
+    |s| {
+        if (1..=256).contains(&s.len()) && !s.chars().any(char::is_whitespace) { Ok(s) } else { invalid("an OAuth client ID is 1–256 characters without spaces") }
+    }
+);
+debug_plain!(ClientId);
+
+checked_string!(
+    /// OAuth scopes, separated by spaces: 1–1024 bytes.
+    Scopes,
+    |s| {
+        let t = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if (1..=1024).contains(&t.len()) { Ok(t) } else { invalid("scopes are 1–1024 characters") }
+    }
+);
+debug_plain!(Scopes);
+
+/// The stored and posted form: flat, so the web page edits it like any list item.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcpServer {
+    name: McpName,
+    url: BaseUrl,
+    #[serde(default)]
+    token: Option<Secret>,
+    #[serde(default)]
+    oauth_client_id: Option<ClientId>,
+    #[serde(default)]
+    oauth_client_secret: Option<Secret>,
+    #[serde(default)]
+    oauth_scopes: Option<Scopes>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+impl TryFrom<RawMcpServer> for McpServer {
+    type Error = Invalid;
+    fn try_from(raw: RawMcpServer) -> Result<Self, Invalid> {
+        let auth = match (raw.token, raw.oauth_client_id) {
+            (Some(_), Some(_)) => return invalid("use either a token or an OAuth client ID, not both"),
+            (Some(token), None) => McpAuth::Bearer(token),
+            (None, Some(client_id)) => McpAuth::OAuth(OAuthClient { client_id, client_secret: raw.oauth_client_secret, scopes: raw.oauth_scopes }),
+            (None, None) if raw.oauth_client_secret.is_some() || raw.oauth_scopes.is_some() => {
+                return invalid("an OAuth secret or scopes need an OAuth client ID");
+            }
+            (None, None) => McpAuth::None,
+        };
+        Ok(McpServer { name: raw.name, url: raw.url, auth, enabled: raw.enabled })
+    }
+}
+
+impl From<McpServer> for RawMcpServer {
+    fn from(s: McpServer) -> Self {
+        let (token, oauth) = match s.auth {
+            McpAuth::None => (None, None),
+            McpAuth::Bearer(token) => (Some(token), None),
+            McpAuth::OAuth(client) => (None, Some(client)),
+        };
+        RawMcpServer {
+            name: s.name,
+            url: s.url,
+            token,
+            oauth_client_id: oauth.as_ref().map(|c| c.client_id.clone()),
+            oauth_client_secret: oauth.as_ref().and_then(|c| c.client_secret.clone()),
+            oauth_scopes: oauth.and_then(|c| c.scopes),
+            enabled: s.enabled,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -1265,6 +1354,21 @@ mod tests {
         assert!(!networks.remove(&"net5".try_into().unwrap()));
         let duplicate = r#"[{"ssid":"a","password":""},{"ssid":"a","password":""}]"#;
         assert!(serde_json::from_str::<WifiNetworks>(duplicate).is_err());
+    }
+
+    #[test]
+    fn mcp_servers_sign_in_one_way() {
+        let bearer: McpServer = serde_json::from_str(r#"{"name":"home","url":"http://h:1","token":"tok"}"#).unwrap();
+        assert!(matches!(bearer.auth, McpAuth::Bearer(_)) && bearer.enabled);
+        let oauth: McpServer =
+            serde_json::from_str(r#"{"name":"gcal","url":"https://calendarmcp.googleapis.com/mcp/v1","oauth_client_id":"123.apps","oauth_scopes":"a  b"}"#).unwrap();
+        let McpAuth::OAuth(client) = &oauth.auth else { panic!() };
+        assert_eq!((client.client_id.as_str(), client.scopes.as_ref().map(Scopes::as_str)), ("123.apps", Some("a b")));
+        assert_eq!(serde_json::from_str::<McpServer>(&serde_json::to_string(&oauth).unwrap()).unwrap(), oauth);
+        assert!(serde_json::from_str::<McpServer>(r#"{"name":"x","url":"http://h","token":"t","oauth_client_id":"c"}"#).is_err());
+        assert!(serde_json::from_str::<McpServer>(r#"{"name":"x","url":"http://h","oauth_scopes":"s"}"#).is_err());
+        let none: McpServer = serde_json::from_str(r#"{"name":"x","url":"http://h"}"#).unwrap();
+        assert_eq!(none.auth, McpAuth::None);
     }
 
     #[test]

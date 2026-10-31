@@ -8,6 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::settings::{
+    McpAuth,
     Corrections, FollowUps, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
 };
 
@@ -25,7 +26,7 @@ pub fn redacted(settings: &Settings) -> Value {
     if let Some(key) = value.pointer_mut("/assistant/api_key") {
         mask(key);
     }
-    for (list, key) in [("wifi", "password"), ("mcp", "token")] {
+    for (list, key) in [("wifi", "password"), ("mcp", "token"), ("mcp", "oauth_client_secret")] {
         for item in value.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
             if let Some(secret) = item.get_mut(key) {
                 mask(secret);
@@ -64,16 +65,23 @@ pub fn merge_secrets(posted: &mut Value, current: &Settings) -> Result<(), Strin
     }
     if let Some(servers) = posted.get_mut("mcp").and_then(Value::as_array_mut) {
         for (i, server) in servers.iter_mut().enumerate() {
-            let Some(token) = server.get_mut("token") else { continue };
-            if token.as_str() == Some("") {
-                *token = Value::Null;
-            } else if token.as_str() == Some(MASK) {
-                let name = server["name"].as_str().unwrap_or_default().to_owned();
-                let saved = current.mcp.iter().find(|s| s.name.as_str() == name).and_then(|s| s.token.as_ref());
-                let Some(saved) = saved else {
-                    return Err(format!("mcp[{i}].token: enter the token for {name:?}"));
-                };
-                server["token"] = saved.as_str().into(); // an object: it has "token"
+            let name = server["name"].as_str().unwrap_or_default().to_owned();
+            let saved = current.mcp.iter().find(|s| s.name.as_str() == name);
+            for key in ["token", "oauth_client_secret"] {
+                let Some(secret) = server.get_mut(key) else { continue };
+                if secret.as_str() == Some("") {
+                    *secret = Value::Null;
+                } else if secret.as_str() == Some(MASK) {
+                    let kept = saved.and_then(|s| match (&s.auth, key) {
+                        (McpAuth::Bearer(token), "token") => Some(token),
+                        (McpAuth::OAuth(client), "oauth_client_secret") => client.client_secret.as_ref(),
+                        _ => None,
+                    });
+                    let Some(kept) = kept else {
+                        return Err(format!("mcp[{i}].{key}: enter it again for {name:?}"));
+                    };
+                    *secret = kept.as_str().into();
+                }
             }
         }
     }
@@ -300,7 +308,10 @@ pub const SCHEMA: &[Field] = &[
             fields: &[
                 helped("name", "Name", text(32), "a-z, 0-9, _ and -"),
                 field("url", "URL", text(256)),
-                optional("token", "Token", Kind::Secret, ""),
+                optional("token", "Token", Kind::Secret, "A fixed bearer token; or leave it empty and use OAuth below"),
+                optional("oauth_client_id", "OAuth client ID", text(256), "To sign in on the Tools tab instead of a token"),
+                optional("oauth_client_secret", "OAuth client secret", Kind::Secret, ""),
+                optional("oauth_scopes", "OAuth scopes", text(1024), "Separated by spaces; empty: what the server asks for"),
                 field("enabled", "Enabled", Kind::Bool),
             ],
         },
@@ -414,7 +425,7 @@ mod tests {
         s.mcp = vec![McpServer {
             name: "home".try_into().unwrap(),
             url: "http://h:1".try_into().unwrap(),
-            token: Some("tok".try_into().unwrap()),
+            auth: crate::settings::McpAuth::Bearer("tok".try_into().unwrap()),
             enabled: true,
         }]
         .try_into()
@@ -454,8 +465,13 @@ mod tests {
         merge_secrets(&mut v, &current).unwrap();
         let s = Settings::from_json_strict(v.to_string().as_bytes()).unwrap();
         assert_eq!(s.assistant.api_key, None);
-        assert_eq!(s.mcp.iter().next().unwrap().token.as_ref().unwrap().as_str(), "new-token");
+        assert!(matches!(&s.mcp.iter().next().unwrap().auth, McpAuth::Bearer(t) if t.as_str() == "new-token"));
         assert_eq!(s.wifi.iter().nth(1).unwrap().password.as_str(), "a new password");
+
+        // A masked token for a server that has none (it used OAuth) must be typed in.
+        let mut v = redacted(&current);
+        v["mcp"][0]["name"] = "renamed".into();
+        assert_eq!(merge_secrets(&mut v, &current).unwrap_err(), "mcp[0].token: enter it again for \"renamed\"");
 
         let mut v = redacted(&current);
         v["wifi"][1]["ssid"] = "elsewhere".into();

@@ -11,6 +11,7 @@ use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
 use serde_json::{Value, json};
 use voice_core::mcp::{Access, ToolInfo};
+use voice_core::settings::McpAuth;
 
 use super::authed;
 use super::httpd::{Method, Request, Server};
@@ -27,6 +28,52 @@ pub fn routes(server: &mut Server) -> Result<()> {
     Ok(())
 }
 
+/// `{action: "start"}`, `{action: "finish", pasted}` or `{action: "sign_out"}`. Runs on a thread
+/// with room for TLS, like listing tools.
+fn post_oauth(req: &mut Request, server: &str, posted: &Value) -> Result<()> {
+    let action = posted.get("action").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let pasted = posted.get("pasted").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let owned = server.to_owned();
+    let result = on_thread(move || -> Result<Value, String> {
+        match action.as_str() {
+            "start" => match crate::oauth::start(&owned).map_err(|e| format!("{e:#}"))? {
+                crate::oauth::Started::Paste { url } => {
+                    Ok(json!({ "kind": "paste", "url": url, "redirect_uri": crate::oauth::REDIRECT_URI }))
+                }
+                crate::oauth::Started::Device { user_code, verification_uri, complete } => {
+                    Ok(json!({ "kind": "device", "user_code": user_code, "verification_uri": verification_uri, "complete": complete }))
+                }
+            },
+            "finish" => crate::oauth::finish(&owned, &pasted).map(|()| json!({ "signed_in": true })).map_err(|e| format!("{e:#}")),
+            "sign_out" => {
+                crate::oauth::sign_out(&owned);
+                Ok(json!({ "signed_in": false }))
+            }
+            _ => Err("action must be start, finish or sign_out".into()),
+        }
+    });
+    match result {
+        Ok(mut value) => {
+            value["ok"] = true.into();
+            req.json(200, &value)
+        }
+        Err(error) => req.json(400, &json!({ "ok": false, "error": error })),
+    }
+}
+
+/// Runs `f` on a thread with a stack big enough for TLS, and waits for it.
+fn on_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = mpsc::channel();
+    spawn(c"mcp-web", Core::Core1, 3, Stack::Psram(20 * 1024), move || {
+        crate::alloc::prefer_psram();
+        tx.send(f()).ok();
+        // SAFETY: plain query of the running task, which is about to end.
+        crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
+    })
+    .map_err(|e| format!("{e:#}"))?;
+    rx.recv_timeout(LIST_WAIT).map_err(|_| format!("no answer in {} s", LIST_WAIT.as_secs()))?
+}
+
 fn servers() -> Value {
     let settings = crate::settings::current();
     let grants = crate::settings::grants();
@@ -34,11 +81,18 @@ fn servers() -> Value {
         .mcp
         .iter()
         .map(|s| {
+            let auth = match s.auth {
+                McpAuth::None => "none",
+                McpAuth::Bearer(_) => "token",
+                McpAuth::OAuth(_) => "oauth",
+            };
             json!({
                 "name": s.name.as_str(),
                 "url": s.url.as_str(),
                 "enabled": s.enabled,
                 "approved": grants.count_for(s.name.as_str()),
+                "auth": auth,
+                "oauth": (auth == "oauth").then(|| crate::oauth::status(s.name.as_str())),
             })
         })
         .collect();
@@ -49,22 +103,17 @@ fn server_name(req: &Request) -> String {
     req.path().trim_start_matches("/api/mcp/").trim_end_matches('/').to_owned()
 }
 
-/// Lists a server's tools on a thread of its own (TLS needs more stack than the web server's).
+/// Lists a server's tools (on a thread with room for TLS).
 fn list(name: &str, refresh: bool) -> Result<Vec<ToolInfo>, String> {
-    let (tx, rx) = mpsc::channel();
     let owned = name.to_owned();
-    spawn(c"mcp-list", Core::Core1, 3, Stack::Psram(20 * 1024), move || {
-        crate::alloc::prefer_psram();
-        tx.send(crate::mcp::catalog(&owned, refresh, &|| false).map_err(|e| format!("{e:#}"))).ok();
-        // SAFETY: plain query of the running task, which is about to end.
-        crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
-    })
-    .map_err(|e| format!("{e:#}"))?;
-    rx.recv_timeout(LIST_WAIT).map_err(|_| format!("{name} didn't list its tools in {} s", LIST_WAIT.as_secs()))?
+    on_thread(move || crate::mcp::catalog(&owned, refresh, &|| false).map_err(|e| format!("{e:#}")))
 }
 
 fn get_tools(req: &mut Request) -> Result<()> {
     let name = server_name(req);
+    if let Some(server) = name.strip_suffix("/oauth") {
+        return req.json(200, &crate::oauth::status(server));
+    }
     let refresh = req.query("refresh").is_some();
     let tools = match list(&name, refresh) {
         Ok(tools) => tools,
@@ -103,6 +152,9 @@ fn post_approvals(req: &mut Request) -> Result<()> {
     let Ok(posted) = serde_json::from_slice::<Value>(&body) else {
         return req.json(400, &json!({ "ok": false, "error": "not JSON" }));
     };
+    if let Some(server) = name.strip_suffix("/oauth") {
+        return post_oauth(req, server, &posted);
+    }
     let tools = match list(&name, false) {
         Ok(tools) => tools,
         Err(error) => return req.json(502, &json!({ "ok": false, "error": error })),

@@ -12,6 +12,7 @@ pub mod lists;
 pub mod live;
 pub mod mcp;
 pub mod notes;
+pub mod oauth;
 pub mod page;
 pub mod portal;
 pub mod prompt;

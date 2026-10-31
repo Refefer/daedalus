@@ -29,6 +29,8 @@ const KEY: &str = "settings";
 const HOME_KEY: &str = "home";
 /// The approved MCP tools (JSON, `voice_core::mcp::ToolGrants`).
 const GRANTS_KEY: &str = "mcp_grants";
+/// OAuth tokens by MCP server (JSON, `crate::oauth`).
+const OAUTH_KEY: &str = "oauth_tokens";
 /// The web page's certificate and private key (PEM) and access token.
 const WEB_CERT_KEY: &str = "web_cert";
 const WEB_PRIVATE_KEY: &str = "web_key";
@@ -39,6 +41,7 @@ const DEBOUNCE: Duration = Duration::from_secs(2);
 static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
 static HOME: Mutex<Option<String>> = Mutex::new(None);
 static GRANTS: Mutex<Option<ToolGrants>> = Mutex::new(None);
+static OAUTH: Mutex<Option<String>> = Mutex::new(None);
 static SAVES: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 static WEB: Mutex<Option<WebKeys>> = Mutex::new(None);
 /// Counts changes, so an editor can tell its copy is stale.
@@ -104,6 +107,17 @@ pub fn update_grants<R>(edit: impl FnOnce(&mut ToolGrants) -> R) -> R {
     result
 }
 
+/// The stored OAuth tokens (JSON, owned by `crate::oauth`).
+pub fn oauth_tokens() -> Option<String> {
+    OAUTH.lock().expect("oauth lock").clone()
+}
+
+/// Replaces the stored OAuth tokens and schedules a save.
+pub fn set_oauth_tokens(json: String) {
+    *OAUTH.lock().expect("oauth lock") = Some(json);
+    schedule_save();
+}
+
 fn schedule_save() {
     if let Some(saves) = SAVES.get() {
         saves.lock().expect("save channel").send(()).ok();
@@ -151,6 +165,7 @@ struct Written {
     settings: String,
     home: Option<String>,
     grants: Option<String>,
+    oauth: Option<String>,
     web: Option<WebKeys>,
 }
 
@@ -186,6 +201,9 @@ impl Store {
             serde_json::from_str(json).map_err(|e| log::warn!("stored tool approvals: {e}; none kept")).ok()
         });
         store.written.grants = grants;
+        let oauth = store.read_text(OAUTH_KEY);
+        *OAUTH.lock().expect("oauth lock") = oauth.clone();
+        store.written.oauth = oauth;
         let web = store.read_web();
         store.written.web = web.clone();
         *WEB.lock().expect("web keys lock") = web;
@@ -282,6 +300,18 @@ impl Store {
                         self.written.grants = grants;
                     }
                     Err(e) => log::error!("saving the tool approvals: {e:#}"),
+                }
+            }
+            let oauth = oauth_tokens();
+            if oauth != self.written.oauth
+                && let Some(json) = &oauth
+            {
+                match self.nvs.set_blob(OAUTH_KEY, json.as_bytes()) {
+                    Ok(()) => {
+                        log::info!("OAuth tokens saved");
+                        self.written.oauth = oauth;
+                    }
+                    Err(e) => log::error!("saving the OAuth tokens: {e:#}"),
                 }
             }
             let web = web_keys();

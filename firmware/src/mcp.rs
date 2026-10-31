@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use voice_core::http::Url;
 use voice_core::mcp::{self, ToolInfo};
-use voice_core::settings::McpServer;
+use voice_core::settings::{McpAuth, McpServer};
 
 use crate::agent::http::{self, Cancel};
 
@@ -38,7 +38,7 @@ struct Session {
 struct Client {
     name: String,
     url: Url,
-    token: Option<String>,
+    auth: McpAuth,
     session: Option<Session>,
     next_id: u64,
     catalog: Option<(Vec<ToolInfo>, Instant)>,
@@ -63,7 +63,7 @@ fn client(server: &McpServer) -> Result<Arc<Mutex<Client>>> {
     let client = Arc::new(Mutex::new(Client {
         name: server.name.as_str().to_owned(),
         url,
-        token: server.token.as_ref().map(|t| t.as_str().to_owned()),
+        auth: server.auth.clone(),
         session: None,
         next_id: 1,
         catalog: None,
@@ -81,7 +81,11 @@ impl Client {
 
     /// POSTs one message; the status, media type, body and any session id the server assigned.
     fn exchange(&self, body: &str, cancel: Cancel<'_>) -> Result<(u16, Option<String>, String, Option<String>)> {
-        let auth = self.token.as_ref().map(|t| format!("Bearer {t}"));
+        let auth = match &self.auth {
+            McpAuth::None => None,
+            McpAuth::Bearer(token) => Some(format!("Bearer {}", token.as_str())),
+            McpAuth::OAuth(client) => Some(format!("Bearer {}", crate::oauth::access_token(&self.name, client, cancel)?)),
+        };
         let mut headers = vec![
             ("Content-Type", "application/json"),
             ("Accept", "application/json, text/event-stream"),
@@ -109,7 +113,12 @@ impl Client {
         }
         let id = self.next_id();
         let request = mcp::request(id, "initialize", mcp::initialize_params(env!("CARGO_PKG_VERSION")));
-        let (status, media, text, session) = self.exchange(&request, cancel)?;
+        let (mut status, mut media, mut text, mut session) = self.exchange(&request, cancel)?;
+        if status == 401 && matches!(self.auth, McpAuth::OAuth(_)) {
+            // The access token was refused: renew it and try once more.
+            crate::oauth::expire(&self.name);
+            (status, media, text, session) = self.exchange(&request, cancel)?;
+        }
         check_status(&self.name, status, &text)?;
         let result = mcp::parse_response(media.as_deref(), &text, id)?;
         let version = result.get("protocolVersion").and_then(Value::as_str).unwrap_or(mcp::PROTOCOL_VERSION).to_owned();
@@ -127,6 +136,10 @@ impl Client {
             self.ensure_session(cancel)?;
             let id = self.next_id();
             let (status, media, text, _) = self.exchange(&mcp::request(id, method, params.clone()), cancel)?;
+            if status == 401 && matches!(self.auth, McpAuth::OAuth(_)) && attempt == 0 {
+                crate::oauth::expire(&self.name);
+                continue;
+            }
             let had_session = self.session.as_ref().is_some_and(|s| s.id.is_some());
             if status == 404 && had_session && attempt == 0 {
                 log::info!("MCP {}: the session expired; starting another", self.name);
