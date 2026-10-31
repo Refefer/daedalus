@@ -702,6 +702,13 @@ impl Scene {
             }],
         }
     }
+
+    /// The default home with its clock at half width, leaving room beside it for live cards.
+    pub fn default_home_beside() -> Scene {
+        let mut home = Scene::default_home();
+        home.cards[0].span = Span::try_from(2).expect("2 is a valid span");
+        home
+    }
 }
 
 /// JSON Schema for one widget: every field any widget kind takes, so servers that constrain

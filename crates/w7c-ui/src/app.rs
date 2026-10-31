@@ -508,7 +508,14 @@ impl App {
         }
         let cards: Vec<_> = live.iter().filter(|(_, p, _)| *p == Placement::Card).flat_map(|(_, _, s)| s.cards().to_vec()).collect();
         let home = self.home.borrow();
-        if cards.is_empty() { home.clone() } else { home.compose(&cards).0 }
+        if cards.is_empty() {
+            home.clone()
+        } else if *home == Scene::default_home() {
+            // The full-width clock would push the cards off the screen.
+            Scene::default_home_beside().compose(&cards).0
+        } else {
+            home.compose(&cards).0
+        }
     }
 
     fn render_scene(&self) {
