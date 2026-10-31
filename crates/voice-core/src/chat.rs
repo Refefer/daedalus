@@ -44,11 +44,18 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// Tool results: the call they answer.
     pub tool_call_id: Option<String>,
+    /// User messages: a picture shown with the text, as a `data:` URL (`crate::png::data_url`).
+    pub image: Option<String>,
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), tool_calls: Vec::new(), tool_call_id: None }
+        Self { role, content: content.into(), tool_calls: Vec::new(), tool_call_id: None, image: None }
+    }
+
+    /// A user message with a picture (the screen, for the model to look at).
+    pub fn user_with_image(content: impl Into<String>, image: String) -> Self {
+        Self { image: Some(image), ..Self::new(Role::User, content) }
     }
 
     pub fn assistant_calls(content: impl Into<String>, calls: Vec<ToolCall>) -> Self {
@@ -77,6 +84,11 @@ impl Message {
                     })
                 })
                 .collect();
+        } else if let Some(image) = &self.image {
+            m["content"] = json!([
+                { "type": "text", "text": self.content },
+                { "type": "image_url", "image_url": { "url": image } },
+            ]);
         } else {
             m["content"] = self.content.clone().into();
         }
@@ -332,9 +344,16 @@ impl History {
         self.exchanges.iter().flatten().cloned().collect()
     }
 
-    pub fn record(&mut self, exchange: Vec<Message>, now: Instant) {
+    /// Remembers an exchange. Pictures are left out (each is hundreds of KB, and the screen they
+    /// showed has moved on); their messages say one was there.
+    pub fn record(&mut self, mut exchange: Vec<Message>, now: Instant) {
         if self.max_exchanges == 0 || exchange.is_empty() {
             return;
+        }
+        for message in &mut exchange {
+            if message.image.take().is_some() {
+                message.content.push_str(" (The picture isn't kept.)");
+            }
         }
         self.expire(now);
         self.exchanges.push_back(exchange);
@@ -498,5 +517,18 @@ mod tests {
         assert!(h.snapshot(t0 + Duration::from_secs(601)).is_empty());
         h.record(Vec::new(), t0);
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn pictures_go_as_parts_and_are_not_remembered() {
+        let shot = Message::user_with_image("The screen now.", "data:image/png;base64,AAAA".into());
+        let body: Value = serde_json::from_str(&build_request("m", &[shot.clone()], &[], &ChatOptions::default())).unwrap();
+        assert_eq!(body["messages"][0]["content"][0], json!({ "type": "text", "text": "The screen now." }));
+        assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        let mut h = History::new(2, Duration::from_secs(600));
+        h.record(vec![shot, Message::new(Role::Assistant, "Looks fine.")], Instant::now());
+        let snap = h.snapshot(Instant::now());
+        assert!(snap[0].image.is_none());
+        assert_eq!(snap[0].content, "The screen now. (The picture isn't kept.)");
     }
 }

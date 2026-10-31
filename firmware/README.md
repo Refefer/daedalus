@@ -220,6 +220,14 @@ speak the text for its own microphone to hear, which tests recordings and the no
   `POST /api/ask` (`{"question", "context": "live"|"none"|<recording id>, "conversation"?}`) then
   `GET /api/ask/<job>?from=<chars>` until `done`; downloads are `GET /dl/<ticket>/<file>`
   (tickets last 10 minutes; `Range` works).
+- **Debugging over the network** (opening the serial port restarts the board, clearing whatever
+  went wrong): `GET /api/log` (the last 48 KB of the log), `GET /api/screen` (a PNG of the
+  screen), `POST /api/scene` (show a scene as `ui_show` would; `{}` clears it), `POST
+  /api/touch` (`{"tap": [x, y]}` or `{"drag": [x0, y0, x1, y1], "steps": n}`, one step a
+  frame). `/api/status` has `last_restart` (a crash shows here), the last frame's render and
+  copy times and pixels, and frame totals (`frames`) to time a scripted scroll. The assistant's
+  `screen_look` tool sends the same screenshot to the chat model as a picture (offered unless the
+  model refuses pictures).
 - **Wi-Fi setup:** the screen shows a hotspot name and password with a QR code to join, and a
   second QR code for the setup page; pick a network and enter its password there. It closes on
   success or after 10 minutes.

@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,23 @@ const PACE_BELOW: Duration = REFRESH_PERIOD.saturating_sub(Duration::from_millis
 
 /// Longest the loop sleeps when idle; also the touch polling interval.
 const IDLE_POLL: Duration = Duration::from_millis(10);
+
+/// The last frame drawn: render and catch-up copy times (µs) and the pixels redrawn, for
+/// `/api/status` (layout cost, readable without the serial port).
+static LAST_RENDER_US: AtomicU32 = AtomicU32::new(0);
+static LAST_COPY_US: AtomicU32 = AtomicU32::new(0);
+static LAST_DIRTY_PX: AtomicU32 = AtomicU32::new(0);
+/// Frames drawn since start, and their render time (ms): differences time a scripted scroll.
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+static RENDER_MS_TOTAL: AtomicU32 = AtomicU32::new(0);
+
+/// (render µs, copy µs, pixels) of the last frame, and (frames, render ms) since start.
+pub fn last_frame() -> ((u32, u32, u32), (u32, u32)) {
+    (
+        (LAST_RENDER_US.load(Ordering::Relaxed), LAST_COPY_US.load(Ordering::Relaxed), LAST_DIRTY_PX.load(Ordering::Relaxed)),
+        (FRAMES.load(Ordering::Relaxed), RENDER_MS_TOTAL.load(Ordering::Relaxed)),
+    )
+}
 
 /// Counters the UI thread reads to show and log performance.
 #[derive(Default)]
@@ -194,6 +212,7 @@ impl Platform for EspPlatform {
 
         loop {
             self.run_jobs();
+            super::snapshot::serve(&mut devices.lcd);
             slint::platform::update_timers_and_animations();
 
             if let Some(b) = &mut bench {
@@ -205,7 +224,8 @@ impl Platform for EspPlatform {
                 }
             }
 
-            match devices.touch.poll() {
+            let polled = super::remote::next().map_or_else(|| devices.touch.poll(), |report| Ok(Some(report)));
+            match polled {
                 Ok(None) => {}
                 Ok(Some(report)) => {
                     let event = match (report.map(position), touching) {
@@ -302,6 +322,11 @@ impl Platform for EspPlatform {
                 }
                 last_frame_work = started.elapsed();
                 let dirty_px: u32 = redrawn.iter().map(|r| (r.w * r.h) as u32).sum();
+                LAST_RENDER_US.store((rendered_at - started).as_micros() as u32, Ordering::Relaxed);
+                LAST_COPY_US.store((copied_at - rendered_at).as_micros() as u32, Ordering::Relaxed);
+                LAST_DIRTY_PX.store(dirty_px, Ordering::Relaxed);
+                FRAMES.fetch_add(1, Ordering::Relaxed);
+                RENDER_MS_TOTAL.fetch_add((rendered_at - started).as_millis() as u32, Ordering::Relaxed);
                 history = [redrawn, std::mem::take(&mut history[0])];
 
                 let mut stats = self.stats.borrow_mut();

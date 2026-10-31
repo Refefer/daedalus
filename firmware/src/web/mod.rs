@@ -72,7 +72,7 @@ pub fn start(ip: &str) -> Result<Web> {
         ctrl_port: 32768,
         stack_size: 12 * 1024,
         max_sockets: 4,
-        max_handlers: 24,
+        max_handlers: 28,
         priority: 4,
         core: 1,
     })
@@ -225,6 +225,16 @@ fn routes(server: &mut Server) -> Result<()> {
         "/api/log",
         authed(|req| req.respond(200, "text/plain; charset=utf-8", crate::logbook::text().as_bytes())),
     )?;
+    server.route(
+        Method::Get,
+        "/api/screen",
+        authed(|req| match crate::ui::snapshot::png() {
+            Ok(png) => req.respond(200, "image/png", &png),
+            Err(e) => req.json(503, &json!({ "error": format!("{e:#}") })),
+        }),
+    )?;
+    server.route(Method::Post, "/api/scene", authed(post_scene))?;
+    server.route(Method::Post, "/api/touch", authed(post_touch))?;
     server.route(Method::Get, "/api/schema", authed(|req| req.json(200, &settings_web::schema())))?;
     server.route(Method::Get, "/api/settings", authed(|req| req.json(200, &settings_document())))?;
     server.route(Method::Post, "/api/settings", authed(post_settings))?;
@@ -285,6 +295,59 @@ fn post_settings(req: &mut Request) -> Result<()> {
     }
 }
 
+/// Shows a scene as `ui_show` would (`{}` clears it): with `/api/screen` and `last_frame` in the
+/// status, a way to check a layout and its drawing cost without the assistant.
+fn post_scene(req: &mut Request) -> Result<()> {
+    let body = req.body(voice_core::scene::MAX_TEXT_BYTES * 4)?;
+    let body = String::from_utf8_lossy(&body);
+    if body.trim() == "{}" {
+        UiHandle.send(UiEvent::ClearScene);
+        return req.json(200, &json!({ "ok": true }));
+    }
+    match voice_core::scene::Scene::parse(&body) {
+        Ok(scene) => {
+            UiHandle.send(UiEvent::Scene(Box::new(scene)));
+            req.json(200, &json!({ "ok": true }))
+        }
+        Err(e) => req.json(400, &json!({ "error": e.to_string() })),
+    }
+}
+
+/// Plays a touch: `{"tap": [x, y]}` or `{"drag": [x0, y0, x1, y1], "steps": n}` (debugging).
+fn post_touch(req: &mut Request) -> Result<()> {
+    let body: Value = serde_json::from_slice(&req.body(256)?).unwrap_or_default();
+    let numbers = |key: &str| -> Option<Vec<u16>> {
+        body.get(key)?.as_array()?.iter().map(|v| v.as_u64().map(|n| n.min(u64::from(u16::MAX)) as u16)).collect()
+    };
+    match (numbers("tap").as_deref(), numbers("drag").as_deref()) {
+        (Some(&[x, y]), _) => crate::ui::remote::tap(x, y),
+        (_, Some(&[x0, y0, x1, y1])) => {
+            let steps = body.get("steps").and_then(Value::as_u64).unwrap_or(30) as usize;
+            crate::ui::remote::drag((x0, y0), (x1, y1), steps);
+        }
+        _ => return req.json(400, &json!({ "error": "send {\"tap\": [x, y]} or {\"drag\": [x0, y0, x1, y1], \"steps\": n}" })),
+    }
+    req.json(200, &json!({ "ok": true }))
+}
+
+/// Why the device last started: a crash shows here even though the log restarted with it.
+fn last_restart() -> &'static str {
+    // SAFETY: plain query.
+    match unsafe { sys::esp_reset_reason() } {
+        sys::esp_reset_reason_t_ESP_RST_POWERON => "power on",
+        sys::esp_reset_reason_t_ESP_RST_SW => "restarted by the firmware",
+        sys::esp_reset_reason_t_ESP_RST_PANIC => "crashed (panic)",
+        sys::esp_reset_reason_t_ESP_RST_INT_WDT | sys::esp_reset_reason_t_ESP_RST_TASK_WDT | sys::esp_reset_reason_t_ESP_RST_WDT => {
+            "watchdog"
+        }
+        sys::esp_reset_reason_t_ESP_RST_BROWNOUT => "brownout (power dipped)",
+        sys::esp_reset_reason_t_ESP_RST_USB => "USB (the serial port was opened, or flashing)",
+        sys::esp_reset_reason_t_ESP_RST_DEEPSLEEP => "woke from deep sleep",
+        sys::esp_reset_reason_t_ESP_RST_EXT => "reset pin",
+        _ => "other",
+    }
+}
+
 fn status() -> Value {
     let settings = crate::settings::current();
     let time = crate::clock::local_time()
@@ -298,10 +361,14 @@ fn status() -> Value {
             sys::esp_timer_get_time() / 1_000_000,
         )
     };
+    let ((render_us, copy_us, pixels), (frames, render_ms_total)) = crate::ui::last_frame();
     json!({
         "name": hostname(),
         "firmware": env!("CARGO_PKG_VERSION"),
         "uptime_s": uptime_s,
+        "last_restart": last_restart(),
+        "last_frame": json!({ "render_ms": render_us / 1000, "copy_ms": copy_us / 1000, "pixels": pixels }),
+        "frames": json!({ "count": frames, "render_ms": render_ms_total }),
         "time": time,
         "wifi": crate::net::describe(),
         "battery": battery,

@@ -67,6 +67,13 @@ pub enum Request {
 /// How long dictation waits for speech to start.
 const DICTATE_WAIT: Duration = Duration::from_secs(8);
 
+/// The chat model refused a request with a picture in it (this boot): `screen_look` isn't offered.
+static IMAGES_REFUSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn images_refused() -> bool {
+    IMAGES_REFUSED.load(Ordering::Relaxed)
+}
+
 /// How long a session listens without hearing speech.
 const IDLE: Duration = Duration::from_secs(30);
 /// After speaking, the microphone stays deaf this long (the room's echo).
@@ -537,6 +544,19 @@ impl Agent {
             drop(request);
             let (round_text, calls, markup) = match self.stream_reply(&api, &body) {
                 Ok(result) => result,
+                Err(e) if !cancelled() && self.spoken.is_empty() && exchange.iter().any(|m| m.image.is_some()) => {
+                    // Most likely the model takes no pictures: say so in their place, stop offering
+                    // screen_look, and go on.
+                    log::warn!("chat failed with a picture in it ({e:#}); not sending pictures again");
+                    IMAGES_REFUSED.store(true, Ordering::Relaxed);
+                    for message in &mut exchange {
+                        if message.image.take().is_some() {
+                            message.content = "The picture couldn't be sent: this model doesn't take pictures.".into();
+                        }
+                    }
+                    tool_definitions = tools::definitions(&self.offered, self.authoring);
+                    continue;
+                }
                 Err(e) => {
                     if !cancelled() {
                         log::error!("chat failed: {e:#}");
@@ -574,11 +594,17 @@ impl Agent {
                 break;
             }
             exchange.push(Message::assistant_calls(round_text, calls.clone()));
+            // Pictures can't go in tool results; they follow them as a user message.
+            let mut pictures = Vec::new();
             for call in calls {
                 let result = self.call_tool(&call.name, &call.arguments);
                 log::info!("tool {}({}) -> {}", call.name, call.arguments, result.content);
                 outcome.close |= result.end_conversation;
                 exchange.push(Message::tool_result(call.id, result.content));
+                pictures.extend(result.image);
+            }
+            for picture in pictures {
+                exchange.push(Message::user_with_image("The screen as it looks now (from screen_look).", picture));
             }
             answered = true;
             if self.authoring && !preview_offered {

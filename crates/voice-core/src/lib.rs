@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod notes;
 pub mod oauth;
 pub mod page;
+pub mod png;
 pub mod portal;
 pub mod prompt;
 pub mod reminders;

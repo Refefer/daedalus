@@ -45,6 +45,11 @@ the card). Its protections:
 - **No cookies or ambient credentials:** the code goes in an `Authorization` header that only the
   page's own script sets, so another site can't make a browser act on the device (no CSRF).
 - **What needs no code:** the page's static files (HTML, JS, CSS). Everything under `/api/` needs it.
+- **Debugging routes:** with the code, `/api/log` reads the recent log (it includes what was
+  said to the assistant), `/api/screen` a picture of the screen, and `/api/scene` and
+  `/api/touch` show scenes and play taps and drags on the screen. They give no more than the
+  code already does (settings, recordings, asking the assistant), but they make the device act
+  on screen without anyone touching it.
 - **Secrets stay masked:** settings go out with every password, key and token replaced by `****`;
   posting `****` back keeps the stored value. A new Wi-Fi network's password has to be typed.
 - **Input:** a settings document is at most 16 KB, parsed strictly (`Settings::from_json_strict`:

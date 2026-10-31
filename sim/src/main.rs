@@ -6,6 +6,8 @@
 //! - `w7c-sim --screenshots DIR [STATE...]` renders states headlessly to `DIR/<state>.png`,
 //!   through the same software renderer and embedded fonts as the device.
 //! - `w7c-sim --list` prints the state names.
+//! - `w7c-sim --bench SCENE.json [FRAMES]` draws a scene (as a live home screen) line by line, as
+//!   the device does, and prints the time per frame: for comparing what layouts cost to draw.
 
 mod backend;
 mod headless;
@@ -31,6 +33,11 @@ fn main() -> Result<()> {
                 some => some.iter().map(String::as_str).collect(),
             };
             headless::screenshots(&dir, &names)
+        }
+        Some("--bench") => {
+            let file = PathBuf::from(args.get(1).context("--bench needs a scene JSON file")?);
+            let frames = args.get(2).map_or(Ok(30), |n| n.parse()).context("frame count")?;
+            headless::bench(&file, frames)
         }
         Some(flag) if flag.starts_with('-') => bail!("unknown option {flag}; see the module docs"),
         #[cfg(not(feature = "window"))]

@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use w7c_ui::App;
-use w7c_ui::slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
+use w7c_ui::slint::platform::software_renderer::{
+    LineBufferProvider, MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel,
+};
 use w7c_ui::slint::platform::{Platform, WindowAdapter};
 use w7c_ui::slint::{ComponentHandle, PhysicalSize, PlatformError};
 
@@ -64,6 +66,45 @@ pub fn screenshots(dir: &Path, names: &[&str]) -> Result<()> {
         println!("{}", path.display());
         app.window().hide().map_err(platform)?;
     }
+    Ok(())
+}
+
+/// Draws a scene (JSON, shown as a live home screen) `frames` times, whole, line by line as the
+/// device does, and prints the time per frame: a quick way to compare what layouts cost to draw
+/// (host times are much shorter than the device's, but follow the same code).
+pub fn bench(file: &Path, frames: u32) -> Result<()> {
+    struct Lines<'a>(&'a mut [Rgb565Pixel]);
+    impl LineBufferProvider for Lines<'_> {
+        type TargetPixel = Rgb565Pixel;
+        fn process_line(&mut self, line: usize, range: std::ops::Range<usize>, render_fn: impl FnOnce(&mut [Rgb565Pixel])) {
+            render_fn(&mut self.0[line * WIDTH + range.start..line * WIDTH + range.end]);
+        }
+    }
+    let json = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let scene = voice_core::scene::Scene::parse(&json).map_err(|e| anyhow!("{e}"))?;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    window.set_size(PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
+    w7c_ui::slint::platform::set_platform(Box::new(Headless { window: window.clone(), now: Rc::new(Cell::new(Duration::ZERO)) }))
+        .map_err(|e| anyhow!("setting the platform: {e:?}"))?;
+    let backend = Rc::new(FakeBackend::fixed(states::SCREENSHOT_TIME));
+    let app = App::new(backend.clone(), states::settings(), states::home()).map_err(platform)?;
+    backend.attach(&app);
+    app.window().show().map_err(platform)?;
+    app.handle(w7c_ui::UiEvent::LiveScene { id: "bench".into(), placement: voice_core::live::Placement::Home, scene: Box::new(scene) });
+    let mut pixels = vec![Rgb565Pixel(0); WIDTH * HEIGHT];
+    // The first frame lays the scene out; the rest only draw it, like scrolling.
+    let mut times = Vec::new();
+    for _ in 0..=frames {
+        window.request_redraw();
+        let started = std::time::Instant::now();
+        window.draw_if_needed(|renderer| {
+            renderer.render_by_line(Lines(&mut pixels));
+        });
+        times.push(started.elapsed());
+    }
+    let drawn = &times[1..];
+    let mean = drawn.iter().sum::<Duration>() / drawn.len().max(1) as u32;
+    println!("{}: first frame {:.2} ms, then {:.3} ms a frame", file.display(), times[0].as_secs_f64() * 1e3, mean.as_secs_f64() * 1e3);
     Ok(())
 }
 

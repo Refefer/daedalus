@@ -5,6 +5,9 @@ mod bench;
 mod damage;
 mod line_copy;
 mod platform;
+pub use platform::last_frame;
+pub mod remote;
+pub mod snapshot;
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};

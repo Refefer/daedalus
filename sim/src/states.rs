@@ -21,6 +21,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("home-light", "idle home screen (light theme)"),
     ("home-pinned", "a home scene the agent pinned: clock, weather, timers"),
     ("live-card", "a live program's card after the home screen's clock"),
+    ("live-narrow", "a live home screen of four narrow cards: values shrink to fit"),
     ("listening", "after the wake word"),
     ("speaking", "an answer with a scene"),
     ("transcript", "the transcript sheet, swiped up"),
@@ -84,6 +85,9 @@ const PINNED: &str = r#"{"keep":"home","cards":[
   {"span":2,"title":"Next up","widgets":[{"type":"list","items":[{"text":"Dentist","detail":"Tomorrow 9:30"},{"text":"Bins out","detail":"Friday"}]}]},
   {"span":2,"title":"Timers","widgets":[{"type":"countdown","label":"Bread","seconds":1260}]}]}"#;
 
+/// What a weather program drew (2026-10-31): four narrow cards, then a chart below.
+const LIVE_NARROW: &str = r#"{"title":"Washington DC","cards":[{"span":1,"title":"Today","widgets":[{"type":"icon","name":"cloud","label":"Overcast"},{"type":"stat","label":"High / Low","value":"63° / 46°"},{"type":"stat","label":"Rain","value":"1","unit":"%"}]},{"span":1,"title":"11/01/2026","widgets":[{"type":"icon","name":"cloud","label":"Overcast"},{"type":"stat","label":"High / Low","value":"64° / 46°"},{"type":"stat","label":"Rain","value":"3","unit":"%"}]},{"span":1,"title":"11/02/2026","widgets":[{"type":"icon","name":"cloud","label":"Overcast"},{"type":"stat","label":"High / Low","value":"63° / 47°"},{"type":"stat","label":"Rain","value":"2","unit":"%"}]},{"span":1,"title":"11/03/2026","widgets":[{"type":"icon","name":"cloud","label":"Overcast"},{"type":"stat","label":"High / Low","value":"71° / 52°"},{"type":"stat","label":"Rain","value":"0","unit":"%"}]},{"title":"7-day outlook","widgets":[{"type":"chart","label":"Highs °F","points":[63,64,63,71,68,60,58]}]}]}"#;
+
 const LIVE_CALENDAR: &str = r#"{"title":"Today","cards":[
   {"span":2,"title":"Today","widgets":[{"type":"list","items":[{"text":"Standup","detail":"09:00"},{"text":"Dentist","detail":"15:30"},{"text":"Dinner with Sam","detail":"19:00"}]}]}]}"#;
 
@@ -142,6 +146,11 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             id: "todays-calendar".into(),
             placement: voice_core::live::Placement::Card,
             scene: scene(LIVE_CALENDAR),
+        }),
+        "live-narrow" => app.handle(UiEvent::LiveScene {
+            id: "weekly-weather".into(),
+            placement: voice_core::live::Placement::Home,
+            scene: scene(LIVE_NARROW),
         }),
         "listening" => {
             app.handle(UiEvent::Assistant(AssistantState::Listening));

@@ -15,6 +15,8 @@ const MAX_RESULT: usize = 4096;
 pub struct ToolResult {
     pub content: String,
     pub end_conversation: bool,
+    /// A picture for the model to look at (`screen_look`), as a `data:` URL.
+    pub image: Option<String>,
 }
 
 impl ToolResult {
@@ -28,7 +30,7 @@ impl ToolResult {
             content.truncate(cut);
             content.push_str(" … (truncated)");
         }
-        Self { content, end_conversation: false }
+        Self { content, end_conversation: false, image: None }
     }
 
     /// Like `ok`, for results allowed to be longer than [`MAX_RESULT`] (web pages).
@@ -40,7 +42,7 @@ impl ToolResult {
             }
             content.truncate(cut);
         }
-        Self { content, end_conversation: false }
+        Self { content, end_conversation: false, image: None }
     }
 
     fn error(message: impl std::fmt::Display) -> Self {
@@ -105,6 +107,16 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
             }),
         ),
         function_tool("ui_clear", "Remove what the assistant showed, back to the home screen.", no_parameters()),
+    ];
+    if !super::images_refused() {
+        tools.push(function_tool(
+            "screen_look",
+            "See the device's screen as it looks now (a picture). Use it to check what you or a live program \
+             showed: text cut off, cards crowded, too small to read.",
+            no_parameters(),
+        ));
+    }
+    tools.extend([
         function_tool(
             "timer_set",
             "Start a countdown timer of up to 24 hours (an alarm sounds when it ends). Setting an existing label \
@@ -281,10 +293,10 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         function_tool(
             "end_conversation",
             "End the conversation after your reply has been spoken, returning to wake-word standby. Use it when \
-             the user says goodbye or wants to stop.",
+             the user says goodbye or wants to stop; not when your reply asks the user something.",
             no_parameters(),
         ),
-    ];
+    ]);
     let fetch = crate::settings::current().fetch;
     if fetch.search {
         tools.push(function_tool(
@@ -417,6 +429,14 @@ impl Agent {
                 self.ui.send(UiEvent::Settings(Box::new(settings)));
                 ToolResult::ok("done")
             }
+            "screen_look" => match crate::ui::snapshot::png() {
+                Ok(png) => ToolResult {
+                    content: "The picture of the screen follows.".into(),
+                    end_conversation: false,
+                    image: Some(voice_core::png::data_url(&png)),
+                },
+                Err(e) => ToolResult::error(e),
+            },
             "screen_off" => {
                 self.ui.send(UiEvent::ScreenOff);
                 ToolResult::ok("the screen is off")
@@ -662,7 +682,7 @@ impl Agent {
                 Err(e) => ToolResult::error(e),
             },
             "end_conversation" => {
-                ToolResult { content: "The conversation will end after your reply.".into(), end_conversation: true }
+                ToolResult { content: "The conversation will end after your reply.".into(), end_conversation: true, image: None }
             }
             "live_start" => {
                 if self.authoring {
@@ -865,6 +885,7 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         "set_brightness" => format!("Brightness set to {}%", get("level")),
         "set_theme" => format!("Theme set to {}", get("theme")),
         "screen_off" => "Screen turned off".into(),
+        "screen_look" => "Looked at the screen".into(),
         "ui_show" => match args.get("title").and_then(Value::as_str) {
             Some(title) => format!("Showed: {title}"),
             None => "Showed a card".into(),

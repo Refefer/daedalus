@@ -90,6 +90,20 @@ component WidgetView inherits Rectangle {
 
     vertical-stretch: w.kind == WidgetKind.clock ? 1 : 0;
 
+    // Big text takes the largest pre-rendered size (build.rs) at which it fits the card, so a
+    // narrow card shrinks "63° / 46°" instead of clipping it. Noto Sans runs about 0.55 em a
+    // character, and these widgets don't wrap (layouts measure wrapped text unwrapped).
+    pure function unit-size(size: length) -> length {
+        return size >= 48px ? 24px : size >= 32px ? 18px : 14px;
+    }
+    pure function stat-fits(size: length) -> bool {
+        return size * 0.55 * w.value-text.character-count
+            + (w.unit != "" ? 6px + root.unit-size(size) * 0.55 * w.unit.character-count : 0px)
+            + (w.trend != 0 ? 30px : 0px) <= root.width;
+    }
+    property <length> stat-size: stat-fits(48px) ? 48px : stat-fits(32px) ? 32px : stat-fits(24px) ? 24px : 18px;
+    property <length> icon-text-size: 24px * 0.55 * w.text.character-count <= root.width - 68px ? 24px : 18px;
+
     VerticalLayout {
         spacing: 8px;
         alignment: w.kind == WidgetKind.clock ? center : start;
@@ -130,14 +144,15 @@ component WidgetView inherits Rectangle {
                 alignment: start;
                 Text {
                     text: w.value-text;
-                    font-size: 48px;
+                    font-size: root.stat-size;
                     color: Theme.text;
                     vertical-alignment: bottom;
+                    overflow: elide;
                 }
 
                 if w.unit != "": Text {
                     text: w.unit;
-                    font-size: 24px;
+                    font-size: root.unit-size(root.stat-size);
                     color: Theme.text-dim;
                     vertical-alignment: bottom;
                 }
@@ -302,10 +317,10 @@ component WidgetView inherits Rectangle {
 
             if w.text != "": Text {
                 text: w.text;
-                font-size: 24px;
+                font-size: root.icon-text-size;
                 color: Theme.text;
                 vertical-alignment: center;
-                wrap: word-wrap;
+                overflow: elide;
             }
         }
 
