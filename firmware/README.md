@@ -66,6 +66,12 @@ scripts/flash.sh                          # flash the app (and speech models whe
 `flash.sh` addresses the board by its serial number (`W7C_PORT` overrides), because other ESP32
 boards may be attached. The speech models go to the `model` partition at `0x910000`.
 
+Build output (`target`, about 4 GB, and ESP-IDF with its tools in `.embuild`, about 4.5 GB) stays
+in `firmware/` unless `W7C_BUILD_DIR` is set, in the environment or in `local.env`: then it goes
+to `$W7C_BUILD_DIR/firmware-target` and `$W7C_BUILD_DIR/embuild`, mounted where the container
+expects them (`scripts/build-dir.sh`). For host builds of the workspace, a gitignored
+`.cargo/config.toml` at the repository root can set `target-dir` the same way.
+
 ### Local settings
 
 `firmware/local.env` (gitignored, `KEY=VALUE` lines) seeds the settings. The Wi-Fi network

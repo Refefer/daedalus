@@ -10,24 +10,25 @@ PROFILE="${PROFILE:-release}"
 MODEL_OFFSET=0x910000   # partitions.csv: model
 [ -e "$PORT" ] || { echo "board not found at $PORT" >&2; exit 1; }
 DEV="$(readlink -f "$PORT")"   # e.g. /dev/ttyACM0; espflash only accepts enumerable port names
+. "$ROOT/firmware/scripts/build-dir.sh"
 
 # The newest esp-idf-sys build output holds the models for the current sdkconfig.
-MODELS="$(ls -t "$FW"/target/xtensa-esp32s3-espidf/"$PROFILE"/build/esp-idf-sys-*/out/build/srmodels/srmodels.bin 2>/dev/null | head -1 || true)"
-STAMP="$FW/target/.srmodels-flashed"
+MODELS="$(ls -t "$TARGET"/xtensa-esp32s3-espidf/"$PROFILE"/build/esp-idf-sys-*/out/build/srmodels/srmodels.bin 2>/dev/null | head -1 || true)"
+STAMP="$TARGET/.srmodels-flashed"
 WRITE_MODELS=""
 if [ -n "$MODELS" ]; then
     SUM="$(sha256sum "$MODELS" | cut -d' ' -f1)"
     if [ "${W7C_FLASH_MODELS:-}" = 1 ] || [ "$(cat "$STAMP" 2>/dev/null)" != "$SUM" ]; then
-        WRITE_MODELS="espflash write-bin --port $DEV $MODEL_OFFSET ${MODELS#$ROOT/}"
-        WRITE_MODELS="${WRITE_MODELS/${ROOT}\//}"
+        # The same file as the container sees it.
+        WRITE_MODELS="espflash write-bin --port $DEV $MODEL_OFFSET /project/firmware/target/${MODELS#$TARGET/}"
     fi
 fi
 
 docker run --rm $( [ -t 0 ] && echo -it ) \
-    -v "$ROOT":/project -w /project/firmware \
+    -v "$ROOT":/project -w /project/firmware "${BUILD_MOUNTS[@]}" \
     --device "$DEV":"$DEV" --group-add "$(stat -c %g "$DEV")" \
     espressif/idf-rust:esp32s3_latest \
-    bash -lc "espflash flash --port $DEV --partition-table partitions.csv $* target/xtensa-esp32s3-espidf/$PROFILE/w7c ${WRITE_MODELS:+&& (cd /project && $WRITE_MODELS)}"
+    bash -lc "espflash flash --port $DEV --partition-table partitions.csv $* target/xtensa-esp32s3-espidf/$PROFILE/w7c ${WRITE_MODELS:+&& $WRITE_MODELS}"
 
 [ -n "$WRITE_MODELS" ] && echo "$SUM" > "$STAMP" && echo "speech models flashed"
 true
