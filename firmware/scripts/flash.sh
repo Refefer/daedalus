@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FW="$ROOT/firmware"
 PORT="${W7C_PORT:-/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_80:45:6B:62:59:EC-if00}"
 PROFILE="${PROFILE:-release}"
-MODEL_OFFSET=0x910000   # partitions.csv: model
+MODEL_OFFSET=0xD10000   # partitions.csv: model (after the 12 MB app)
 [ -e "$PORT" ] || { echo "board not found at $PORT" >&2; exit 1; }
 DEV="$(readlink -f "$PORT")"   # e.g. /dev/ttyACM0; espflash only accepts enumerable port names
 . "$ROOT/firmware/scripts/build-dir.sh"

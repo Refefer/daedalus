@@ -11,6 +11,8 @@ mod confirm;
 #[cfg(feature = "dev-console")]
 mod console;
 mod lists;
+#[cfg_attr(not(feature = "dev-console"), allow(dead_code))]
+mod live;
 mod mcp;
 mod net;
 mod reminders;

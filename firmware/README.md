@@ -64,7 +64,10 @@ scripts/flash.sh                          # flash the app (and speech models whe
 ```
 
 `flash.sh` addresses the board by its serial number (`W7C_PORT` overrides), because other ESP32
-boards may be attached. The speech models go to the `model` partition at `0x910000`.
+boards may be attached. The speech models go to the `model` partition at `0xD10000`, after the 12 MB app (they
+moved from `0x910000` when the app grew, so flash them again once after updating from an older
+layout: `W7C_FLASH_MODELS=1 scripts/flash.sh`). esp-sr maps the whole partition, which must end
+below 16 MB: it is 2 MB (the models are about 0.6 MB).
 
 Build output (`target`, about 4 GB, and ESP-IDF with its tools in `.embuild`, about 4.5 GB) stays
 in `firmware/` unless `W7C_BUILD_DIR` is set, in the environment or in `local.env`: then it goes

@@ -55,6 +55,7 @@ fn run() {
                         }
                         _ if text.starts_with("/line ") => crate::capture::notes::typed::line(&text[6..]),
                         _ if text.starts_with("/say ") => agent::send(Request::Say(text[5..].to_owned())),
+                        _ if text.starts_with("/js ") => js_spike(text[4..].to_owned()),
                         _ => agent::send(Request::Text(text)),
                     }
                 }
@@ -62,5 +63,56 @@ fn run() {
                 _ => {}
             }
         }
+    }
+}
+
+/// Runs a program's `render()` on a thread of its own and logs time and memory (the runtime
+/// spike). Host calls: `echo`, `wait` (300 ms, like a network call) and `calendar` (canned data).
+fn js_spike(source: String) {
+    use std::time::{Duration, Instant};
+    let spawned = crate::task::spawn(c"js-spike", esp_idf_svc::hal::cpu::Core::Core1, 2, crate::task::Stack::Psram(64 * 1024), move || {
+        crate::alloc::prefer_psram();
+        crate::internal_ram("before js");
+        let started = Instant::now();
+        let host = |name: &str, args: &serde_json::Value| -> Result<serde_json::Value, String> {
+            match name {
+                "echo" => Ok(args.clone()),
+                "wait" => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    Ok(serde_json::json!({ "waited_ms": 300 }))
+                }
+                "calendar" => Ok(serde_json::json!({ "events": [
+                    { "title": "Standup", "start": "2026-10-31T09:00", "end": "2026-10-31T09:15" },
+                    { "title": "Dentist", "start": "2026-10-31T15:30", "end": "2026-10-31T16:30" },
+                    { "title": "Dinner with Sam", "start": "2026-10-31T19:00", "end": "2026-10-31T21:00" },
+                ] })),
+                other => Err(format!("no host function {other}")),
+            }
+        };
+        let mut js = match crate::live::js::Js::new(1024 * 1024, 40 * 1024, host) {
+            Ok(js) => js,
+            Err(e) => return println!("js: {e:#}"),
+        };
+        let created = started.elapsed();
+        let run = Instant::now();
+        let result = js.run(&source, "render", &serde_json::json!([{ "now": "2026-10-31T14:00" }]), Duration::from_millis(250));
+        let ran = run.elapsed();
+        log::info!(
+            "js: created in {} ms, ran in {} ms, {} KB held: {}",
+            created.as_millis(),
+            ran.as_millis(),
+            js.memory() / 1024,
+            match &result {
+                Ok(v) => format!("ok {v}"),
+                Err(e) => format!("error {e}"),
+            }
+        );
+        drop(js);
+        crate::internal_ram("after js");
+        // SAFETY: plain query of the running task, which is about to end.
+        crate::alloc::release_task(unsafe { sys::xTaskGetCurrentTaskHandle() }.cast());
+    });
+    if let Err(e) = spawned {
+        println!("js: {e:#}");
     }
 }

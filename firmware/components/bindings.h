@@ -1,5 +1,5 @@
-// Extra C APIs for esp-idf-sys bindgen: audio codecs (esp_codec_dev) and the speech front end
-// (esp-sr: AFE with AEC, VAD and WakeNet).
+// Extra C APIs for esp-idf-sys bindgen: audio codecs (esp_codec_dev), the speech front end
+// (esp-sr: AFE with AEC, VAD and WakeNet), and the JavaScript glue for live programs (w7c_js).
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_afe_sr_iface.h"
@@ -10,5 +10,6 @@
 #include "esp_wn_models.h"
 #include "esp_vadn_models.h"
 #include "w7c_shim.h"
+#include "w7c_js.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"

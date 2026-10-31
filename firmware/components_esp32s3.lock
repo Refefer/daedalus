@@ -71,6 +71,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.8.2
+  espressif/quickjs-ng:
+    component_hash: 51ead31abca34af01a44df24128e9ea10331cf35beb976a18fae62a03d36d6e2
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 0.14.0
   idf:
     source:
       type: idf
@@ -79,6 +89,7 @@ direct_dependencies:
 - espressif/esp-sr
 - espressif/esp_codec_dev
 - espressif/mdns
-manifest_hash: e58b4262a0d384d6662d02ebb659d39ff4357d16db9a7841afe47a43af870d72
+- espressif/quickjs-ng
+manifest_hash: 51097e4b720f695bb23d6022f3fc36421300d18cfca2f73ecd5b1da0aa718456
 target: esp32s3
 version: 2.0.0

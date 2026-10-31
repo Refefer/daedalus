@@ -1,6 +1,6 @@
 # Name,     Type, SubType, Offset,   Size
 nvs,        data, nvs,     0x9000,   0xF7000
 phy_init,   data, phy,     0x100000, 0x1000
-factory,    app,  factory, 0x110000, 8M
-model,      data, spiffs,  ,         6M
-storage,    data, spiffs,  ,         2M
+factory,    app,  factory, 0x110000, 12M
+# esp-sr maps the whole partition (the models are about 0.6 MB); it must end below 16 MB.
+model,      data, spiffs,  ,         2M

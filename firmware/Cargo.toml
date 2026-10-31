@@ -53,7 +53,11 @@ remote_component = { name = "espressif/esp-sr", version = "==2.4.7" }
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/mdns", version = "1.8" }
 
+# A JavaScript engine for live programs (glue in components/w7c_js).
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/quickjs-ng", version = "==0.14.0" }
+
 # Our own C helpers (components/w7c_shim) and the extra bindings.
 [[package.metadata.esp-idf-sys.extra_components]]
-component_dirs = ["components/w7c_shim"]
+component_dirs = ["components/w7c_shim", "components/w7c_js"]
 bindings_header = "components/bindings.h"
