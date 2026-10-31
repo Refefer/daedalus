@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod capture;
 pub mod chat;
+pub mod checks;
 pub mod display_text;
 pub mod html_text;
 pub mod http;
@@ -17,6 +18,7 @@ pub mod scene;
 pub mod settings;
 pub mod settings_web;
 pub mod sse;
+pub mod structured;
 pub mod text;
 pub mod tool_markup;
 pub mod url_guard;

@@ -138,6 +138,12 @@ pub const SCHEMA: &[Field] = &[
             optional("base_url", "Endpoint", text(256), "OpenAI-compatible base URL, including /v1"),
             optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
             optional("chat_model", "Chat model", text(128), ""),
+            optional(
+                "checker_model",
+                "Checker model",
+                text(128),
+                "For quick yes/no checks and structured answers. Empty: the chat model, with thinking off",
+            ),
             optional("stt_model", "Speech-to-text model", text(128), "Empty: the server's default"),
             optional("tts_model", "Text-to-speech model", text(128), "Empty: the server's default"),
             optional("voice", "Voice", text(128), "Empty: the server's default"),

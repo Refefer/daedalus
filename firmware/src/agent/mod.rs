@@ -5,7 +5,7 @@
 //! and speaks the reply sentence by sentence, each sentence's audio requested while the previous
 //! one plays. Then it listens again, until 30 s pass without speech, the user says goodbye
 //! (`end_conversation`) or taps stop. Speech heard after a reply comes without the wake word, so
-//! a quick yes/no request first asks the model whether it was meant for the assistant (people
+//! a quick check (`crate::checker`) first asks whether it was meant for the assistant (people
 //! talk to each other, TVs talk); if not, the conversation closes silently. After
 //! `assistant.follow_ups` answered follow-ups it closes too.
 //!
@@ -16,7 +16,6 @@ pub(crate) mod api;
 pub(crate) mod http;
 mod tools;
 
-use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -24,16 +23,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use esp_idf_svc::hal::cpu::Core;
-use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request, build_request_once};
-use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, addressed, addressed_check, time_line};
+use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request};
+use voice_core::checks::Check;
+use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, time_line};
 use voice_core::scene::{Keep, Scene, ToolAction};
-use voice_core::settings::{Hundredths, Settings, Thinking, TimeoutSecs};
+use voice_core::settings::Settings;
 use voice_core::sse::SseParser;
 use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise};
 use voice_core::tool_markup::{MarkupFilter, RETRY_NUDGE, recover};
 use w7c_ui::{AssistantState, Dictation, Speaker, UiEvent, UiHandle};
 
 use crate::audio::{Audio, Capture, Player, clips, set_capture};
+use crate::checker::Checker;
 use crate::task::{Stack, spawn, stack_left};
 use api::Api;
 
@@ -67,8 +68,6 @@ const DICTATE_WAIT: Duration = Duration::from_secs(8);
 
 /// How long a session listens without hearing speech.
 const IDLE: Duration = Duration::from_secs(30);
-/// The follow-up check's wait for the server; slower counts as "meant for me".
-const CHECK_TIMEOUT: TimeoutSecs = TimeoutSecs::LOWEST;
 /// After speaking, the microphone stays deaf this long (the room's echo).
 const GUARD: Duration = Duration::from_millis(300);
 const HISTORY_EXCHANGES: usize = 20;
@@ -455,7 +454,7 @@ impl Agent {
             log::info!("ignored: {transcript:?}");
             return Outcome::default();
         }
-        if follow_up && !self.meant_for_me(&settings, &transcript) {
+        if follow_up && !self.meant_for_me(&transcript) {
             return Outcome { close: true, ..Outcome::default() };
         }
         if self.scene.as_ref().is_some_and(|s| s.keep() == Keep::Turn) {
@@ -572,35 +571,12 @@ impl Agent {
         outcome
     }
 
-    /// Asks the model whether `heard`, said after a reply without the wake word, was meant for the
-    /// assistant. A failed or slow check counts as yes: it may let room talk through, but never
-    /// ignores the user.
-    fn meant_for_me(&self, settings: &Settings, heard: &str) -> bool {
-        let Some(model) = &settings.assistant.chat_model else { return true };
-        let mut assistant = settings.assistant.clone();
-        assistant.chat.timeout_s = CHECK_TIMEOUT;
-        let Some(api) = Api::new(&assistant) else { return true };
-        let mut options = assistant.chat;
-        options.thinking = Thinking::Off;
-        options.max_tokens = NonZeroU32::new(3);
-        options.temperature = Hundredths::try_from(0.0).ok();
-        let check = [Message::new(Role::User, addressed_check(&self.last_reply, heard))];
-        let started = Instant::now();
-        match api.chat_once(&build_request_once(model.as_str(), &check, &options)) {
-            Ok(answer) => {
-                let yes = addressed(&answer);
-                log::info!(
-                    "follow-up {}: the model said {answer:?} ({} ms)",
-                    if yes { "meant for me" } else { "not meant for me; closing" },
-                    started.elapsed().as_millis()
-                );
-                yes
-            }
-            Err(e) => {
-                log::warn!("follow-up check failed, answering anyway: {e:#}");
-                true
-            }
-        }
+    /// Asks the checker whether `heard`, said after a reply without the wake word, was meant for
+    /// the assistant. A failed or slow check counts as yes: it may let room talk through, but
+    /// never ignores the user.
+    fn meant_for_me(&self, heard: &str) -> bool {
+        let Some(checker) = Checker::new(cancelled) else { return true };
+        checker.check(&Check::Addressed { last_reply: &self.last_reply, heard })
     }
 
     /// Streams one chat round, speaking sentences as they complete. Returns the round's text, its

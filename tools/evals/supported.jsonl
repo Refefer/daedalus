@@ -1,0 +1,10 @@
+{"check": "supported", "claim": "The bread bakes at 230°C.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "yes"}
+{"check": "supported", "claim": "It uses 500 g of bread flour.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "yes"}
+{"check": "supported", "claim": "It serves 8 people.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "yes"}
+{"check": "supported", "claim": "It needs 7 g of dried yeast and warm water.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "yes"}
+{"check": "supported", "claim": "It takes 45 minutes in the oven.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "no"}
+{"check": "supported", "claim": "It contains two eggs.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "no"}
+{"check": "supported", "claim": "It is gluten free.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "no"}
+{"check": "supported", "claim": "Bake at 230°C for 35 minutes with butter brushed on top.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "no"}
+{"check": "supported", "claim": "The recipe uses salt.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "yes"}
+{"check": "supported", "claim": "The dough rises overnight in the fridge.", "source": "Ingredients: 500 g bread flour, 10 g salt, 7 g dried yeast, 350 ml warm water. Bake at 230°C for 35 minutes. Serves 8.", "expect": "no"}

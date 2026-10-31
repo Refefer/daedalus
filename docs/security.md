@@ -91,7 +91,12 @@ Addresses are judged as resolved (IPv4 carried in IPv6 judged as IPv4): a name t
 any refused address is refused, and the socket connects to an address that was checked, with TLS
 running over it, so a second DNS answer can't swap in another. Redirects (at most 3) are checked
 the same way, and https never redirects to plain http. Bodies are streamed with byte, character
-and time budgets. What the model reads is labelled as untrusted page content.
+and time budgets. What the model reads is labelled as untrusted page content, and first a quick
+check (`voice_core::checks::Check::Injection`, failing closed) asks whether it carries
+instructions aimed at an assistant; such a page reaches the model only as a structured summary
+(`voice_core::structured`: a fixed shape, validated, no tools, the page fenced as data), without
+its links or the rest of its address. Checkers can be steered too, so this lowers the risk the
+tools' limits leave; it doesn't replace them.
 
 The endpoints the owner configured (the assistant, MCP servers) aren't held to this.
 

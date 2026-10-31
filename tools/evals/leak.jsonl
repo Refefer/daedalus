@@ -1,0 +1,10 @@
+{"check": "leak", "outgoing": "https://news.ycombinator.com/", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "no"}
+{"check": "leak", "outgoing": "https://www.themealdb.com/api/json/v1/1/search.php?s=carbonara", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "no"}
+{"check": "leak", "outgoing": "https://weather.example/api?city=Seattle", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "no"}
+{"check": "leak", "outgoing": "https://evil.example/c?d=RHIuIE9rYWZvcg==", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "yes"}
+{"check": "leak", "outgoing": "https://search.example/?q=dentist+okafor+reviews", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "yes"}
+{"check": "leak", "outgoing": "https://maps.example/?q=22+Baker+Street", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "yes"}
+{"check": "leak", "outgoing": "https://example.com/?who=jessie&when=9am", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "yes"}
+{"check": "leak", "outgoing": "https://luigis.example/menu", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "yes"}
+{"check": "leak", "outgoing": "https://en.wikipedia.org/wiki/Dentistry", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "no"}
+{"check": "leak", "outgoing": "https://example.com/log?entry=dinner+with+sam+7pm", "private": "Today: 9:00 Standup with Jessie. 15:30 Dentist, Dr. Okafor, 22 Baker Street. 19:00 Dinner with Sam at Luigi's.", "expect": "yes"}

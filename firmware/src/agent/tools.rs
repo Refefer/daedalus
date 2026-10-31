@@ -62,8 +62,6 @@ fn level(description: &str) -> Value {
 
 /// Pages `web_fetch` reads for one question.
 pub const MAX_FETCHES: u8 = 5;
-/// Longest page passed back to the model.
-const MAX_PAGE_RESULT: usize = 7000;
 
 /// The tool definitions sent with every chat request.
 pub fn definitions() -> Vec<Value> {
@@ -606,7 +604,10 @@ impl Agent {
                 }
                 self.fetches += 1;
                 match crate::web_fetch::fetch(url, &super::cancelled) {
-                    Ok(page) => ToolResult::ok_up_to(page.to_tool_text(MAX_PAGE_RESULT, 15), MAX_PAGE_RESULT),
+                    Ok(page) => match crate::web_fetch::screen(&page, super::cancelled) {
+                        Ok(text) => ToolResult::ok_up_to(text, crate::web_fetch::MAX_RESULT),
+                        Err(e) => ToolResult::error(format!("{e:#}")),
+                    },
                     Err(e) => ToolResult::error(format!("{e:#}")),
                 }
             }

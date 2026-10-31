@@ -332,6 +332,8 @@ pub struct Assistant {
     pub base_url: Option<BaseUrl>,
     pub api_key: Option<Secret>,
     pub chat_model: Option<Identifier>,
+    /// For the quick checks and structured answers; unset, the chat model (with thinking off).
+    pub checker_model: Option<Identifier>,
     pub stt_model: Option<Identifier>,
     pub tts_model: Option<Identifier>,
     pub voice: Option<Identifier>,

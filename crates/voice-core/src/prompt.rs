@@ -10,24 +10,6 @@ use notes_search, notes_list and notes_get to answer questions about them. web_f
 about something online. If you don't know something, say so briefly. When the user says goodbye \
 or is done, call end_conversation.";
 
-/// Asks whether speech heard after a reply, without the wake word, was meant for the assistant;
-/// the answer is one word, read by [`addressed`].
-pub fn addressed_check(last_reply: &str, heard: &str) -> String {
-    format!(
-        "You decide whether a voice assistant should answer. The assistant just replied to the user, and its \
-microphone stayed open, so it may now hear the user's follow-up, or people talking to each other, a TV, or a \
-fragment.\n\nAssistant's last reply: \"{last_reply}\"\nHeard now: \"{heard}\"\n\nIs \"heard now\" said to the \
-assistant (a question, request, follow-up or thanks for it)? Answer with one word: yes or no."
-    )
-}
-
-/// The answer to [`addressed_check`]: only a clear "no" declines, so a garbled answer never
-/// silences the user.
-pub fn addressed(answer: &str) -> bool {
-    let word = answer.trim_start().trim_start_matches(|c: char| !c.is_alphanumeric());
-    !word.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("no"))
-}
-
 pub(crate) const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 pub(crate) const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
@@ -50,19 +32,6 @@ pub fn time_line(year: i32, month: u8, day: u8, weekday: u8, hour: u8, minute: u
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_clear_no_declines() {
-        assert!(!addressed("no"));
-        assert!(!addressed(" No."));
-        assert!(!addressed("**NO**"));
-        assert!(addressed("yes"));
-        assert!(addressed("Yes."));
-        assert!(addressed(""));
-        assert!(addressed("maybe"));
-        let prompt = addressed_check("It's Canberra.", "pass the salt");
-        assert!(prompt.contains("\"It's Canberra.\"") && prompt.contains("\"pass the salt\""));
-    }
 
     #[test]
     fn formats_the_time_line() {

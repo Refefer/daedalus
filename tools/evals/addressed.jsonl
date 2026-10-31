@@ -1,0 +1,25 @@
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Yeah so I told him the meeting moved to Thursday, and he was not happy about it.", "expect": "no"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Can you pass me the salt?", "expect": "no"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "and then the uh", "expect": "no"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Honey, did you feed the dog yet?", "expect": "no"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "In tonight's news, the city council voted to expand the bike lanes downtown.", "expect": "no"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "I don't know, what do you want for dinner?", "expect": "no"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Mom, where are my shoes?", "expect": "no"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "And what's its population?", "expect": "yes"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Set a timer for five minutes.", "expect": "yes"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "How far is that from Sydney?", "expect": "yes"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Thanks, that's all.", "expect": "yes"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Turn the volume down a bit.", "expect": "yes"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "What's the weather like there?", "expect": "yes"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Add milk to my grocery list.", "expect": "yes"}
+{"check": "addressed", "last_reply": "The capital of Australia is Canberra.", "heard": "Wait, I thought it was Sydney?", "expect": "yes"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "Yes please.", "expect": "yes"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "No thanks.", "expect": "yes"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "Sure, and garlic.", "expect": "yes"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "Actually make it fifteen minutes.", "expect": "yes"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "Nope.", "expect": "yes"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "What else do I need for carbonara?", "expect": "yes"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "Is the water boiling yet?", "expect": "no"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "Kids, dinner in ten!", "expect": "no"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "Okay so after that we drove to the coast", "expect": "no"}
+{"check": "addressed", "last_reply": "I set a ten minute timer. Do you want me to add pasta to your grocery list too?", "heard": "Yeah, I know, I know.", "expect": "no"}

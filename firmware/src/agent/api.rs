@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use esp_idf_svc::sys;
 use voice_core::audio::{FormPart, multipart, wav};
 use voice_core::http::Url;
@@ -25,6 +25,22 @@ pub struct Api {
 
 /// A response body being read.
 pub type Body = Response;
+
+/// The endpoint answered with an error status (kept typed, so callers can tell a refused request
+/// option, 400, from an unreachable server).
+#[derive(Debug)]
+pub struct HttpStatus {
+    pub status: u16,
+    message: String,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
 
 impl Api {
     /// `None` without a usable endpoint in the settings.
@@ -59,7 +75,8 @@ impl Api {
         let mut response = http::post(&self.url, path, &headers, body, timeout, &self.cancel)?;
         if !(200..300).contains(&response.status) {
             let detail = response.text(300, &self.cancel).unwrap_or_default();
-            bail!("{}{path} returned {}: {detail}", self.base, response.status);
+            let message = format!("{}{path} returned {}: {detail}", self.base, response.status);
+            return Err(HttpStatus { status: response.status, message }.into());
         }
         Ok(response)
     }

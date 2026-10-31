@@ -125,7 +125,13 @@ speak the text for its own microphone to hear, which tests recordings and the no
   (cloud metadata) and the like are never read, whatever the settings; hosts on the local network
   only when listed under Settings → Web pages → LAN hosts; a block list too. Every address a
   name resolves to is checked, and the connection goes to a checked one (TLS runs over that
-  socket).
+  socket). Before the model sees a page, the checker asks whether it carries instructions aimed
+  at an assistant; if so (or if the check can't run), the model gets a checked summary of plain
+  facts instead (`checker.rs`, a structured answer), without the page's links.
+- **Checker model** (Settings → Assistant, optional): quick yes/no checks and structured answers
+  (the follow-up check, page screening) go to it; empty, to the chat model with thinking off.
+  The follow-up check gives up after 5 s (and answers); the others wait like any request. Cases
+  and a runner for these checks are in `tools/evals`.
 - **Lists:** "Computer, add milk and eggs to my groceries list", "I got the eggs", "what's on my
   to-do list?" (`lists_get`, `list_show`, `list_add`, `list_check`, `list_edit`, `list_remove`,
   `list_delete`), or the lists button: tap an item to check it off, ✕ to remove it, hold it to
