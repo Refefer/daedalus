@@ -273,8 +273,13 @@ pub fn preview(draft: Draft, cancel: fn() -> bool) -> Result<String> {
 }
 
 fn preview_now(draft: Draft) -> String {
-    // A draft revised in the same session keeps the tools already allowed for it.
+    // A draft revised in the same session keeps the tools already allowed for it, and so does a
+    // saved program being changed (same name).
     let grants = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).map(|p| p.grants.clone());
+    let grants = grants.or_else(|| {
+        let programs = PROGRAMS.lock().expect("live lock");
+        programs.iter().find(|e| e.program.name == draft.name).map(|e| e.program.grants.clone())
+    });
     let program = Program::new(ProgramId::from_name("preview"), draft.clone(), grants.unwrap_or_default(), Placement::Card);
     let report = run::run(&program, Mode::Preview, "{}", draft.llm_per_hour.get().max(1), never);
     // SAFETY: hardware RNG.
@@ -498,6 +503,13 @@ fn find(programs: &[Entry], query: &str) -> Result<usize> {
             (matches.len() == 1).then(|| matches[0])
         })
         .ok_or_else(|| anyhow!("there is no live program called {query:?}"))
+}
+
+/// A saved program as a draft to change (`live_edit`), and where it shows.
+pub fn draft_of(query: &str) -> Result<(Draft, Placement)> {
+    let programs = PROGRAMS.lock().expect("live lock");
+    let entry = &programs[find(&programs, query)?];
+    Ok((entry.program.draft(), entry.program.placement))
 }
 
 /// Pauses or resumes a program; its name.

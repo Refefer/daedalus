@@ -347,6 +347,12 @@ fn live_tools(authoring: bool) -> Vec<Value> {
              for something like that; it gives you the instructions for writing one.",
             json!({ "type": "object", "properties": { "goal": { "type": "string", "description": "What the user wants on screen" } }, "required": ["goal"] }),
         ),
+        function_tool(
+            "live_edit",
+            "Change a live program the user already has (what it shows, how it looks, how often): gives you its \
+             current program and the instructions; then call live_preview with the changes.",
+            name(),
+        ),
         function_tool("live_list", "The live programs: what each shows, how often, and how its last run went.", no_parameters()),
         function_tool("live_pause", "Pause a live program.", name()),
         function_tool("live_resume", "Resume a paused live program.", name()),
@@ -700,9 +706,30 @@ impl Agent {
                     8000,
                 )
             }
+            "live_edit" => {
+                let Some(query) = text("name") else { return ToolResult::error("name is required") };
+                let (draft, placement) = match crate::live::draft_of(query) {
+                    Ok(found) => found,
+                    Err(e) => return ToolResult::error(format!("{e:#}")),
+                };
+                self.authoring = true;
+                let current = serde_json::to_string_pretty(&draft).unwrap_or_default();
+                ToolResult::ok_up_to(
+                    format!(
+                        "Editing \"{}\" (shown {}). Keep its name: approving the test round replaces it, and it keeps \
+                         the tools it was allowed. Change what the user asked and nothing else, then call live_preview \
+                         with the whole program. Its current program:\n{current}\n\nInstructions:\n{}",
+                        draft.name.as_str(),
+                        if placement == voice_core::live::Placement::Home { "as the home screen" } else { "as a card on home" },
+                        voice_core::live::AUTHORING_GUIDE
+                    ),
+                    // The script (up to 16 KB) and the guide.
+                    24_000,
+                )
+            }
             "live_preview" => {
                 if !self.authoring {
-                    return ToolResult::error("call live_start first");
+                    return ToolResult::error("call live_start (a new program) or live_edit (a saved one) first");
                 }
                 let draft = match voice_core::live::Draft::parse(&Value::Object(args.clone())) {
                     Ok(draft) => draft,
@@ -886,6 +913,7 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         "set_theme" => format!("Theme set to {}", get("theme")),
         "screen_off" => "Screen turned off".into(),
         "screen_look" => "Looked at the screen".into(),
+        "live_edit" => format!("Opened {} to change it", get("name")),
         "ui_show" => match args.get("title").and_then(Value::as_str) {
             Some(title) => format!("Showed: {title}"),
             None => "Showed a card".into(),

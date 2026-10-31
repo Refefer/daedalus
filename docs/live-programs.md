@@ -27,7 +27,9 @@ It may look at the data first (call the tool, read the page), then drafts the pr
 4. A tap on one of the first two saves the program to the card and starts it. Only a tap can
    approve: the buttons carry a reserved action with a random id, answered by the UI directly.
 
-"What live programs are there?", "pause the recipe card", "run the calendar now", "why does the
+"Show the days of the week instead of the dates" (`live_edit`: the assistant gets the saved
+program, changes it, and runs a test round; approving it replaces the program under the same
+name, keeping the tools it was allowed). "What live programs are there?", "pause the recipe card", "run the calendar now", "why does the
 weather card fail?" (`live_list`, `live_pause`, `live_resume`, `live_run_now`, `live_log`) and
 "delete the recipe card" (`live_delete`, confirmed on screen) manage them; so does the web page's
 Tools tab (run log included).

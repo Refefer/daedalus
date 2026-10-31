@@ -20,7 +20,7 @@ pub const MAX_STATE: usize = 2048;
 pub const MAX_GRANTS: usize = 16;
 
 /// What the assistant sends for a test round (`live_preview`).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
     pub name: Name,
@@ -82,6 +82,19 @@ impl Program {
             llm_per_hour: draft.llm_per_hour,
             script: draft.script,
             enabled: true,
+        }
+    }
+
+    /// The program as a draft, for changing it: `live_preview` with the same name replaces it.
+    pub fn draft(&self) -> Draft {
+        Draft {
+            name: self.name.clone(),
+            purpose: self.purpose.clone(),
+            every_minutes: self.every_minutes,
+            level: self.level,
+            fetch_hosts: self.fetch_hosts.clone(),
+            llm_per_hour: self.llm_per_hour,
+            script: self.script.clone(),
         }
     }
 
@@ -414,6 +427,15 @@ mod tests {
         let mut bad = draft();
         bad["extra"] = json!(1);
         assert!(Draft::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn a_program_becomes_the_draft_it_came_from() {
+        let d = Draft::parse(&draft()).unwrap();
+        let p = Program::new(ProgramId::from_name(d.name.as_str()), d.clone(), Grants::default(), Placement::Card);
+        assert_eq!(p.draft(), d);
+        // What the assistant gets back parses as a draft again.
+        assert_eq!(Draft::parse(&serde_json::to_value(p.draft()).unwrap()).unwrap(), d);
     }
 
     #[test]

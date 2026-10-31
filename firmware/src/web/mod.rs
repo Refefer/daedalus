@@ -235,6 +235,14 @@ fn routes(server: &mut Server) -> Result<()> {
     )?;
     server.route(Method::Post, "/api/scene", authed(post_scene))?;
     server.route(Method::Post, "/api/touch", authed(post_touch))?;
+    server.route(
+        Method::Post,
+        "/api/bench",
+        authed(|req| match crate::ui::membench::bench() {
+            Ok(results) => req.json(200, &Value::Array(results.iter().map(|(name, ms)| json!({ "what": name, "ms": ms })).collect())),
+            Err(e) => req.json(500, &json!({ "error": format!("{e:#}") })),
+        }),
+    )?;
     server.route(Method::Get, "/api/schema", authed(|req| req.json(200, &settings_web::schema())))?;
     server.route(Method::Get, "/api/settings", authed(|req| req.json(200, &settings_document())))?;
     server.route(Method::Post, "/api/settings", authed(post_settings))?;

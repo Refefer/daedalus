@@ -6,6 +6,7 @@ mod damage;
 mod line_copy;
 mod platform;
 pub use platform::last_frame;
+pub mod membench;
 pub mod remote;
 pub mod snapshot;
 

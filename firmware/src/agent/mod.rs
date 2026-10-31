@@ -7,8 +7,8 @@
 //! (`end_conversation`) or taps stop. Speech heard after a reply comes without the wake word, so
 //! a quick check (`crate::checker`) first asks whether it was meant for the assistant (people
 //! talk to each other, TVs talk); if not, the conversation closes silently. After
-//! `assistant.follow_ups` answered follow-ups it closes too, unless the reply asked the user
-//! something (`voice_core::checks::asks_question`): then it waits for the answer.
+//! `assistant.follow_ups` answered follow-ups it closes too; a reply that asked the user something
+//! (`voice_core::checks::asks_question`) waits for the answer, up to `QUESTION_GRACE` more.
 //!
 //! Interrupting doesn't wait for the agent thread: [`send`] cancels the running turn and
 //! flushes playback itself, so a wake word or a tap stops the voice at once.
@@ -73,6 +73,10 @@ static IMAGES_REFUSED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn images_refused() -> bool {
     IMAGES_REFUSED.load(Ordering::Relaxed)
 }
+
+/// Follow-ups past `assistant.follow_ups` allowed when the reply asked the user something: enough
+/// to answer it, but a run of question-ending replies to room talk still closes.
+const QUESTION_GRACE: u8 = 2;
 
 /// How long a session listens without hearing speech.
 const IDLE: Duration = Duration::from_secs(30);
@@ -449,7 +453,10 @@ impl Agent {
         } else if outcome.close && !asked {
             log::info!("closing the conversation: {}", if outcome.answered { "end_conversation" } else { "not meant for me" });
             self.close_session();
-        } else if outcome.answered && self.follow_ups >= follow_ups && !self.authoring && !asked {
+        } else if outcome.answered
+            && !self.authoring
+            && self.follow_ups >= follow_ups.saturating_add(if asked { QUESTION_GRACE } else { 0 })
+        {
             log::info!("{} follow-ups without the wake word; closing the conversation", self.follow_ups);
             self.close_session();
         } else {
