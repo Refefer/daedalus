@@ -140,6 +140,11 @@ speak the text for its own microphone to hear, which tests recordings and the no
   the screen each time and does nothing without a tap (45 s). Results are screened like web
   pages. Sessions are kept per server and restarted when they expire; a server that can't be
   reached is skipped for 2 minutes (`mcp.rs`, `confirm.rs`, `web/mcp.rs`).
+- **Web search:** "Computer, what's the best way to store fresh basil?" (`web_search`, at most 3 a
+  question): DuckDuckGo's results (titles, links, snippets), read like a browser would ask for
+  them, then `web_fetch` for a page. When DuckDuckGo answers with its "are you a person" check on
+  both its pages, the device waits 5 minutes before searching again; searches are at least 3 s
+  apart and cached for 10 minutes. Off under Settings → Web pages.
 - **Checker model** (Settings → Assistant, optional): quick yes/no checks and structured answers
   (the follow-up check, page screening) go to it; empty, to the chat model with thinking off.
   The follow-up check gives up after 5 s (and answers); the others wait like any request. Cases

@@ -22,6 +22,7 @@ mod timers;
 mod ui;
 mod web;
 mod web_fetch;
+mod web_search;
 
 #[global_allocator]
 static ALLOCATOR: alloc::RoutingAlloc = alloc::RoutingAlloc;

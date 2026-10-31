@@ -997,6 +997,8 @@ impl<const MAX: usize> From<HostList<MAX>> for Vec<Hostname> {
 #[serde(default, deny_unknown_fields)]
 pub struct Fetch {
     pub enabled: bool,
+    /// The assistant can search the web (DuckDuckGo).
+    pub search: bool,
     /// Hosts on the local network the assistant may read (names or addresses).
     pub lan_hosts: HostList<16>,
     /// Hosts never read, with their subdomains.
@@ -1005,7 +1007,7 @@ pub struct Fetch {
 
 impl Default for Fetch {
     fn default() -> Self {
-        Self { enabled: true, lan_hosts: HostList::default(), blocked_hosts: HostList::default() }
+        Self { enabled: true, search: true, lan_hosts: HostList::default(), blocked_hosts: HostList::default() }
     }
 }
 

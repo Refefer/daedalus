@@ -311,6 +311,7 @@ pub const SCHEMA: &[Field] = &[
         "Web pages",
         Kind::Object(&[
             field("enabled", "The assistant can read web pages", Kind::Bool),
+            helped("search", "The assistant can search the web", Kind::Bool, "With DuckDuckGo"),
             helped(
                 "lan_hosts",
                 "LAN hosts",

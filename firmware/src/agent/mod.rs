@@ -168,6 +168,8 @@ struct Agent {
     last_reply: String,
     /// Pages read with `web_fetch` this turn.
     fetches: u8,
+    /// Searches made with `web_search` this turn.
+    searches: u8,
     /// MCP tools offered to the model this turn.
     offered: Vec<crate::mcp::Offered>,
     last_activity: Instant,
@@ -195,6 +197,7 @@ impl Agent {
             follow_ups: 0,
             last_reply: String::new(),
             fetches: 0,
+            searches: 0,
             offered: Vec::new(),
             last_activity: Instant::now(),
             dictation: None,
@@ -379,6 +382,7 @@ impl Agent {
         self.spoken.clear();
         self.speech_failed = None;
         self.fetches = 0;
+        self.searches = 0;
         self.ui.send(UiEvent::Assistant(AssistantState::Thinking));
 
         let follow_up = matches!(input, Input::Speech(_)) && !self.addressed;

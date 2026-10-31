@@ -727,12 +727,12 @@ impl Tag {
 }
 
 /// Whitespace collapsed to single spaces, trimmed.
-fn collapse(s: &str) -> String {
+pub(crate) fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Replaces the entities in `s` (used for titles and attribute values).
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }
