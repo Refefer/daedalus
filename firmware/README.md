@@ -107,7 +107,11 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the
   microphone, then talk; the assistant answers out loud, sentence by sentence, and listens for a
   follow-up (30 s). Say "Computer" again or tap the stop button to interrupt; "goodbye" ends the
-  conversation. Swipe up for the whole transcript.
+  conversation. Swipe up for the whole transcript. A follow-up comes without the wake word, so a
+  quick yes/no request (about 0.2 s) first asks the model whether it was meant for the assistant;
+  room talk, a TV or a fragment closes the conversation silently and isn't shown. After three
+  answered follow-ups (Settings → Assistant → Follow-ups without the wake word, 0–10) the wake
+  word is needed again.
 - **Lists:** "Computer, add milk and eggs to my groceries list", "I got the eggs", "what's on my
   to-do list?" (`lists_get`, `list_show`, `list_add`, `list_check`, `list_edit`, `list_remove`,
   `list_delete`), or the lists button: tap an item to check it off, ✕ to remove it, hold it to

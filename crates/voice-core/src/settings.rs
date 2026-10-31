@@ -338,6 +338,7 @@ pub struct Assistant {
     pub system_prompt: Option<LongText>,
     /// How chat requests are made (the same knobs as ai-town's endpoints).
     pub chat: ChatOptions,
+    pub follow_ups: FollowUps,
 }
 
 /// A value in hundredths, 0..=`MAX` (stored and written as a decimal: 0.7).
@@ -458,6 +459,7 @@ macro_rules! bounded {
         impl $name {
             pub const MIN: $int = $min;
             pub const MAX: $int = $max;
+            pub const LOWEST: Self = Self($min);
 
             pub fn get(self) -> $int {
                 self.0
@@ -497,6 +499,12 @@ bounded!(
     /// How many model rounds in one turn may call tools. One more round, offered no tools, makes
     /// the model answer in words; 0 turns tools off.
     ToolRounds(u8), 0..=16, default 6, "tool rounds must be 0–16"
+);
+
+bounded!(
+    /// How many questions in a row are answered without the wake word: after that many follow-ups
+    /// the conversation closes and the wake word is needed again. 0: after every answer.
+    FollowUps(u8), 0..=10, default 3, "follow-ups must be 0–10"
 );
 
 /// Request options for chat completions. Unset options are left out of the request, so the
@@ -1196,6 +1204,15 @@ mod tests {
         assert!(!networks.remove(&"net5".try_into().unwrap()));
         let duplicate = r#"[{"ssid":"a","password":""},{"ssid":"a","password":""}]"#;
         assert!(serde_json::from_str::<WifiNetworks>(duplicate).is_err());
+    }
+
+    #[test]
+    fn follow_ups_default_and_bounds() {
+        let assistant: Assistant = serde_json::from_str("{}").unwrap();
+        assert_eq!(assistant.follow_ups.get(), 3);
+        let assistant: Assistant = serde_json::from_str(r#"{"follow_ups":0}"#).unwrap();
+        assert_eq!(assistant.follow_ups.get(), 0);
+        assert!(serde_json::from_str::<Assistant>(r#"{"follow_ups":11}"#).is_err());
     }
 
     #[test]

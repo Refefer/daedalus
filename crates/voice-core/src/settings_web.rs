@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::settings::{
-    Corrections, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
+    Corrections, FollowUps, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
 };
 
 /// What a set secret looks like on the page; posting it back keeps the stored value.
@@ -146,6 +146,12 @@ pub const SCHEMA: &[Field] = &[
                 "System prompt",
                 Kind::Text { max: 4096, multiline: true, suggestions: &[] },
                 "Empty: the built-in prompt",
+            ),
+            helped(
+                "follow_ups",
+                "Follow-ups without the wake word",
+                int(FollowUps::MIN as i64, FollowUps::MAX as i64, ""),
+                "Questions answered in a row before the wake word is needed again (0: every time)",
             ),
             field(
                 "chat",

@@ -4,7 +4,10 @@
 //! over each utterance. A turn transcribes it, streams a chat completion (running tool calls),
 //! and speaks the reply sentence by sentence, each sentence's audio requested while the previous
 //! one plays. Then it listens again, until 30 s pass without speech, the user says goodbye
-//! (`end_conversation`) or taps stop.
+//! (`end_conversation`) or taps stop. Speech heard after a reply comes without the wake word, so
+//! a quick yes/no request first asks the model whether it was meant for the assistant (people
+//! talk to each other, TVs talk); if not, the conversation closes silently. After
+//! `assistant.follow_ups` answered follow-ups it closes too.
 //!
 //! Interrupting doesn't wait for the agent thread: [`send`] cancels the running turn and
 //! flushes playback itself, so a wake word or a tap stops the voice at once.
@@ -13,6 +16,7 @@ pub(crate) mod api;
 pub(crate) mod http;
 mod tools;
 
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -20,10 +24,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use esp_idf_svc::hal::cpu::Core;
-use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request};
-use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, time_line};
+use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request, build_request_once};
+use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, addressed, addressed_check, time_line};
 use voice_core::scene::{Keep, Scene, ToolAction};
-use voice_core::settings::Settings;
+use voice_core::settings::{Hundredths, Settings, Thinking, TimeoutSecs};
 use voice_core::sse::SseParser;
 use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise};
 use voice_core::tool_markup::{MarkupFilter, RETRY_NUDGE, recover};
@@ -63,6 +67,8 @@ const DICTATE_WAIT: Duration = Duration::from_secs(8);
 
 /// How long a session listens without hearing speech.
 const IDLE: Duration = Duration::from_secs(30);
+/// The follow-up check's wait for the server; slower counts as "meant for me".
+const CHECK_TIMEOUT: TimeoutSecs = TimeoutSecs::LOWEST;
 /// After speaking, the microphone stays deaf this long (the room's echo).
 const GUARD: Duration = Duration::from_millis(300);
 const HISTORY_EXCHANGES: usize = 20;
@@ -142,7 +148,10 @@ enum Input {
 /// How a turn ended.
 #[derive(Default)]
 struct Outcome {
-    end_conversation: bool,
+    /// Close the conversation: the user is done, or the speech wasn't meant for the assistant.
+    close: bool,
+    /// The model answered (in words or with tools), so the next utterance is a follow-up.
+    answered: bool,
     /// The endpoint failed in a way speech can't report: shown on screen instead.
     error: Option<String>,
 }
@@ -152,6 +161,12 @@ struct Agent {
     ui: UiHandle,
     history: History,
     session: bool,
+    /// The next utterance follows the wake word (or a tap), rather than a reply.
+    addressed: bool,
+    /// Utterances answered since the wake word.
+    follow_ups: u8,
+    /// What the assistant last said, for the follow-up check.
+    last_reply: String,
     last_activity: Instant,
     /// Waiting for a phrase to dictate, since when.
     dictation: Option<(Dictation, Instant)>,
@@ -173,6 +188,9 @@ impl Agent {
             ui: UiHandle,
             history: History::new(HISTORY_EXCHANGES, HISTORY_TTL),
             session: false,
+            addressed: false,
+            follow_ups: 0,
+            last_reply: String::new(),
             last_activity: Instant::now(),
             dictation: None,
             notes: Vec::new(),
@@ -317,6 +335,8 @@ impl Agent {
 
     fn open_session(&mut self) {
         self.last_activity = Instant::now();
+        self.addressed = true;
+        self.follow_ups = 0;
         if self.session && crate::audio::capture_mode() == Capture::Listening {
             return; // already listening (e.g. after an interrupt)
         }
@@ -355,7 +375,8 @@ impl Agent {
         self.speech_failed = None;
         self.ui.send(UiEvent::Assistant(AssistantState::Thinking));
 
-        let outcome = self.converse(input);
+        let follow_up = matches!(input, Input::Speech(_)) && !self.addressed;
+        let outcome = self.converse(input, follow_up);
 
         let cancelled = cancelled();
         if !cancelled {
@@ -378,9 +399,19 @@ impl Agent {
             self.last_activity = Instant::now();
             return;
         }
+        if outcome.answered {
+            self.addressed = false;
+            if follow_up {
+                self.follow_ups = self.follow_ups.saturating_add(1);
+            }
+        }
+        let follow_ups = crate::settings::current().assistant.follow_ups.get();
         if let Some(error) = outcome.error {
             self.fail_session(&error);
-        } else if outcome.end_conversation || !self.session {
+        } else if outcome.close || !self.session {
+            self.close_session();
+        } else if outcome.answered && self.follow_ups >= follow_ups {
+            log::info!("{} follow-ups without the wake word; closing the conversation", self.follow_ups);
             self.close_session();
         } else {
             set_capture(Capture::Listening);
@@ -389,7 +420,7 @@ impl Agent {
         }
     }
 
-    fn converse(&mut self, input: Input) -> Outcome {
+    fn converse(&mut self, input: Input, follow_up: bool) -> Outcome {
         let settings = crate::settings::current();
         let Some(api) = Api::new(&settings.assistant) else {
             return Outcome { error: Some("No assistant endpoint is set.".into()), ..Outcome::default() };
@@ -419,6 +450,9 @@ impl Agent {
         if is_noise(&transcript) || cancelled() {
             log::info!("ignored: {transcript:?}");
             return Outcome::default();
+        }
+        if follow_up && !self.meant_for_me(&settings, &transcript) {
+            return Outcome { close: true, ..Outcome::default() };
         }
         if self.scene.as_ref().is_some_and(|s| s.keep() == Keep::Turn) {
             self.scene = None;
@@ -499,7 +533,7 @@ impl Agent {
             for call in calls {
                 let result = self.call_tool(&call.name, &call.arguments);
                 log::info!("tool {}({}) -> {}", call.name, call.arguments, result.content);
-                outcome.end_conversation |= result.end_conversation;
+                outcome.close |= result.end_conversation;
                 exchange.push(Message::tool_result(call.id, result.content));
             }
             answered = true;
@@ -518,8 +552,10 @@ impl Agent {
             }
         }
         if !self.spoken.is_empty() {
-            self.ui.send(UiEvent::Transcript { speaker: Speaker::Assistant, text: self.spoken.join(" ") });
+            self.last_reply = self.spoken.join(" ");
+            self.ui.send(UiEvent::Transcript { speaker: Speaker::Assistant, text: self.last_reply.clone() });
         }
+        outcome.answered = answered || !self.spoken.is_empty();
         if !llm_failed && !self.spoken.is_empty() {
             if cancelled() {
                 // Keep only what was heard.
@@ -530,6 +566,37 @@ impl Agent {
         }
         log::info!("<< {reply:?} ({} ms)", self.turn_started.elapsed().as_millis());
         outcome
+    }
+
+    /// Asks the model whether `heard`, said after a reply without the wake word, was meant for the
+    /// assistant. A failed or slow check counts as yes: it may let room talk through, but never
+    /// ignores the user.
+    fn meant_for_me(&self, settings: &Settings, heard: &str) -> bool {
+        let Some(model) = &settings.assistant.chat_model else { return true };
+        let mut assistant = settings.assistant.clone();
+        assistant.chat.timeout_s = CHECK_TIMEOUT;
+        let Some(api) = Api::new(&assistant) else { return true };
+        let mut options = assistant.chat;
+        options.thinking = Thinking::Off;
+        options.max_tokens = NonZeroU32::new(3);
+        options.temperature = Hundredths::try_from(0.0).ok();
+        let check = [Message::new(Role::User, addressed_check(&self.last_reply, heard))];
+        let started = Instant::now();
+        match api.chat_once(&build_request_once(model.as_str(), &check, &options)) {
+            Ok(answer) => {
+                let yes = addressed(&answer);
+                log::info!(
+                    "follow-up {}: the model said {answer:?} ({} ms)",
+                    if yes { "meant for me" } else { "not meant for me; closing" },
+                    started.elapsed().as_millis()
+                );
+                yes
+            }
+            Err(e) => {
+                log::warn!("follow-up check failed, answering anyway: {e:#}");
+                true
+            }
+        }
     }
 
     /// Streams one chat round, speaking sentences as they complete. Returns the round's text, its
