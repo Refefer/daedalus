@@ -11,6 +11,7 @@ mod confirm;
 #[cfg(feature = "dev-console")]
 mod console;
 mod lists;
+mod logbook;
 mod live;
 mod mcp;
 mod net;
@@ -76,7 +77,7 @@ pub fn internal_ram(step: &str) {
 
 fn main() -> Result<()> {
     sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
+    logbook::init();
     log::info!("w7c firmware {} starting", env!("CARGO_PKG_VERSION"));
 
     let peripherals = Peripherals::take()?;

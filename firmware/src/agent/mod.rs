@@ -7,7 +7,8 @@
 //! (`end_conversation`) or taps stop. Speech heard after a reply comes without the wake word, so
 //! a quick check (`crate::checker`) first asks whether it was meant for the assistant (people
 //! talk to each other, TVs talk); if not, the conversation closes silently. After
-//! `assistant.follow_ups` answered follow-ups it closes too.
+//! `assistant.follow_ups` answered follow-ups it closes too, unless the reply asked the user
+//! something (`voice_core::checks::asks_question`): then it waits for the answer.
 //!
 //! Interrupting doesn't wait for the agent thread: [`send`] cancels the running turn and
 //! flushes playback itself, so a wake word or a tap stops the voice at once.
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use esp_idf_svc::hal::cpu::Core;
 use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request};
-use voice_core::checks::Check;
+use voice_core::checks::{Check, asks_question};
 use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, time_line};
 use voice_core::scene::{Keep, Scene, ToolAction};
 use voice_core::settings::Settings;
@@ -432,11 +433,16 @@ impl Agent {
             }
         }
         let follow_ups = crate::settings::current().assistant.follow_ups.get();
+        // A reply that asks the user something waits for the answer, whatever else says to close.
+        let asked = outcome.answered && asks_question(&self.last_reply);
         if let Some(error) = outcome.error {
             self.fail_session(&error);
-        } else if outcome.close || !self.session {
+        } else if !self.session {
             self.close_session();
-        } else if outcome.answered && self.follow_ups >= follow_ups && !self.authoring {
+        } else if outcome.close && !asked {
+            log::info!("closing the conversation: {}", if outcome.answered { "end_conversation" } else { "not meant for me" });
+            self.close_session();
+        } else if outcome.answered && self.follow_ups >= follow_ups && !self.authoring && !asked {
             log::info!("{} follow-ups without the wake word; closing the conversation", self.follow_ups);
             self.close_session();
         } else {

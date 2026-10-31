@@ -183,9 +183,34 @@ pub fn leaks(outgoing: &str, private: &[&str]) -> Option<String> {
     None
 }
 
+/// Whether a spoken reply ends by asking the user something: a question, followed by at most a
+/// short remark ("Which cuisine? I can do any."). The conversation then waits for the answer
+/// instead of closing (on `end_conversation` or the follow-up cap).
+pub fn asks_question(reply: &str) -> bool {
+    const AFTER: usize = 80;
+    let reply = reply.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '*' | '\u{201d}'));
+    reply.rfind(['?', '\u{ff1f}']).is_some_and(|at| {
+        let after = reply[at..].chars().skip(1).collect::<String>();
+        after.trim().chars().count() <= AFTER
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_ending_in_a_question_asks() {
+        assert!(asks_question("Which cuisine would you like?"));
+        assert!(asks_question("Shall I put it on the home screen?\n"));
+        assert!(asks_question("Want the recipe card? I can also do desserts."));
+        assert!(asks_question("Should I call it \"Dinner ideas?\""));
+        assert!(!asks_question("Done. It's on the home screen."));
+        assert!(!asks_question(""));
+        assert!(!asks_question(
+            "Is it raining? It is: light rain until about four, then clearing, with a high of twelve and wind from the west."
+        ));
+    }
 
     #[test]
     fn verdicts_are_one_clear_word() {

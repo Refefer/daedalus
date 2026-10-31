@@ -220,6 +220,11 @@ fn routes(server: &mut Server) -> Result<()> {
     server.route(Method::Get, "/app.js", |req| req.respond(200, "text/javascript; charset=utf-8", PAGE_JS.as_bytes()))?;
     server.route(Method::Get, "/app.css", |req| req.respond(200, "text/css; charset=utf-8", PAGE_CSS.as_bytes()))?;
     server.route(Method::Get, "/api/status", authed(|req| req.json(200, &status())))?;
+    server.route(
+        Method::Get,
+        "/api/log",
+        authed(|req| req.respond(200, "text/plain; charset=utf-8", crate::logbook::text().as_bytes())),
+    )?;
     server.route(Method::Get, "/api/schema", authed(|req| req.json(200, &settings_web::schema())))?;
     server.route(Method::Get, "/api/settings", authed(|req| req.json(200, &settings_document())))?;
     server.route(Method::Post, "/api/settings", authed(post_settings))?;
