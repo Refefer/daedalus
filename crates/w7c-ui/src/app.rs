@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use voice_core::display_text::sanitize;
+use voice_core::live::Placement;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
@@ -116,6 +117,10 @@ pub struct App {
     home: RefCell<Scene>,
     /// A scene shown over the home scene.
     overlay: RefCell<Option<Scene>>,
+    /// Live programs' scenes, by program id, in the order they arrived.
+    live: RefCell<Vec<(String, Placement, Scene)>>,
+    /// What the canvas shows: the agent's scene, a live program's home, or home with live cards.
+    canvas: RefCell<Scene>,
     /// The notes on the notes screen, and whether the screen is open.
     notes: RefCell<Option<NotesShown>>,
     notes_open: Cell<bool>,
@@ -167,6 +172,8 @@ impl App {
             settings: RefCell::new(settings),
             home: RefCell::new(home),
             overlay: RefCell::new(None),
+            live: RefCell::new(Vec::new()),
+            canvas: RefCell::new(Scene::default_home()),
             notes: RefCell::new(None),
             notes_open: Cell::new(false),
             lists: RefCell::default(),
@@ -320,6 +327,23 @@ impl App {
                     self.render_scene();
                 }
             }
+            UiEvent::LiveScene { id, placement, scene } => {
+                {
+                    let mut live = self.live.borrow_mut();
+                    match live.iter_mut().find(|(i, _, _)| *i == id) {
+                        Some(entry) => *entry = (id, placement, *scene),
+                        None => live.push((id, placement, *scene)),
+                    }
+                }
+                self.render_scene();
+            }
+            UiEvent::ClearLive { id } => {
+                let before = self.live.borrow().len();
+                self.live.borrow_mut().retain(|(i, _, _)| *i != id);
+                if self.live.borrow().len() != before {
+                    self.render_scene();
+                }
+            }
             UiEvent::Notes(shown) => {
                 let opens = shown.live && self.notes.borrow().as_ref().is_none_or(|n| n.id != shown.id);
                 let replaced = self.notes.borrow().as_ref().is_none_or(|n| n.id != shown.id);
@@ -458,13 +482,28 @@ impl App {
         }
     }
 
-    /// Calls `f` with the scene on the canvas: the agent's, else home.
+    /// Calls `f` with the scene on the canvas.
     fn with_scene<R>(&self, f: impl FnOnce(&Scene) -> R) -> R {
-        let (overlay, home) = (self.overlay.borrow(), self.home.borrow());
-        f(overlay.as_ref().unwrap_or(&home))
+        f(&self.canvas.borrow())
+    }
+
+    /// The agent's scene; else a live program shown as home; else home with live programs'
+    /// cards after its own.
+    fn compose_canvas(&self) -> Scene {
+        if let Some(overlay) = self.overlay.borrow().as_ref() {
+            return overlay.clone();
+        }
+        let live = self.live.borrow();
+        if let Some((_, _, scene)) = live.iter().find(|(_, p, _)| *p == Placement::Home) {
+            return scene.clone();
+        }
+        let cards: Vec<_> = live.iter().filter(|(_, p, _)| *p == Placement::Card).flat_map(|(_, _, s)| s.cards().to_vec()).collect();
+        let home = self.home.borrow();
+        if cards.is_empty() { home.clone() } else { home.compose(&cards).0 }
     }
 
     fn render_scene(&self) {
+        *self.canvas.borrow_mut() = self.compose_canvas();
         let rows = self.with_scene(|scene| scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut()));
         self.window.set_rows(rows);
         self.show_screens();

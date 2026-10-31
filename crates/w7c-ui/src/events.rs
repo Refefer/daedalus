@@ -168,6 +168,11 @@ pub enum UiEvent {
     Scene(Box<Scene>),
     /// Back to the home scene.
     ClearScene,
+    /// A live program's scene: the home screen while it runs (`Placement::Home`), or cards after
+    /// the home screen's own. Never stored.
+    LiveScene { id: String, placement: voice_core::live::Placement, scene: Box<Scene> },
+    /// A live program stopped or was removed.
+    ClearLive { id: String },
     /// Notes to show: the note taker's as they grow (opening the notes screen when a session
     /// starts), or a session opened from the memory card.
     Notes(Box<NotesShown>),

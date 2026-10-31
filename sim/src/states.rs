@@ -20,6 +20,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("home", "idle home screen (dark)"),
     ("home-light", "idle home screen (light theme)"),
     ("home-pinned", "a home scene the agent pinned: clock, weather, timers"),
+    ("live-card", "a live program's card after the home screen's clock"),
     ("listening", "after the wake word"),
     ("speaking", "an answer with a scene"),
     ("transcript", "the transcript sheet, swiped up"),
@@ -82,6 +83,9 @@ const PINNED: &str = r#"{"keep":"home","cards":[
   {"span":2,"title":"Next up","widgets":[{"type":"list","items":[{"text":"Dentist","detail":"Tomorrow 9:30"},{"text":"Bins out","detail":"Friday"}]}]},
   {"span":2,"title":"Timers","widgets":[{"type":"countdown","label":"Bread","seconds":1260}]}]}"#;
 
+const LIVE_CALENDAR: &str = r#"{"title":"Today","cards":[
+  {"span":2,"title":"Today","widgets":[{"type":"list","items":[{"text":"Standup","detail":"09:00"},{"text":"Dentist","detail":"15:30"},{"text":"Dinner with Sam","detail":"19:00"}]}]}]}"#;
+
 const WEATHER: &str = r#"{"title":"Weather","cards":[
   {"span":2,"widgets":[{"type":"icon","name":"rain","label":"Showers from 3 pm"},{"type":"stat","label":"High","value":"16","unit":"°C","trend":"down"}]},
   {"span":2,"title":"Chance of rain","widgets":[{"type":"chart","style":"bars","points":[5,10,20,60,80,70,40,20]}]}]}"#;
@@ -133,6 +137,11 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             let chips = vec![TimerChip { label: "Bread".into(), end_s: 1260 }];
             app.window().global::<Status>().set_timers(ModelRc::new(VecModel::from(chips)));
         }
+        "live-card" => app.handle(UiEvent::LiveScene {
+            id: "todays-calendar".into(),
+            placement: voice_core::live::Placement::Card,
+            scene: scene(LIVE_CALENDAR),
+        }),
         "listening" => {
             app.handle(UiEvent::Assistant(AssistantState::Listening));
             app.handle(UiEvent::MicLevel(0.7));

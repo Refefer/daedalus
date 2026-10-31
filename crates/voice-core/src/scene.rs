@@ -513,6 +513,17 @@ pub struct Scene {
     cards: Vec<Card>,
 }
 
+/// `card` with its widgets' ids removed.
+fn without_ids(card: &Card) -> Option<Card> {
+    let mut value = serde_json::to_value(card).ok()?;
+    for widget in value.get_mut("widgets")?.as_array_mut()? {
+        if let Some(object) = widget.as_object_mut() {
+            object.remove("id");
+        }
+    }
+    serde_json::from_value(value).ok()
+}
+
 /// A card's place in the packed layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
@@ -651,6 +662,27 @@ impl Scene {
     }
 
     /// JSON for storage; [`Scene::parse`] reads it back.
+    /// This scene (the home scene) with `extra` cards after its own, as many as fit within the
+    /// caps; their widget ids are dropped, so cards from different sources can't clash. Also how
+    /// many were left out.
+    pub fn compose(&self, extra: &[Card]) -> (Scene, usize) {
+        let mut cards = self.cards.clone();
+        let mut left_out = 0;
+        for card in extra {
+            let Some(card) = without_ids(card) else {
+                left_out += 1;
+                continue;
+            };
+            let mut trial = cards.clone();
+            trial.push(card);
+            match Scene::new(self.title.clone(), self.keep, trial) {
+                Ok(scene) => cards = scene.cards,
+                Err(_) => left_out += 1,
+            }
+        }
+        (Scene { title: self.title.clone(), keep: self.keep, cards }, left_out)
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("scenes serialise")
     }
@@ -779,6 +811,17 @@ fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composes_extra_cards_within_the_caps() {
+        let home = Scene::parse(r#"{"keep":"home","cards":[{"span":4,"widgets":[{"type":"clock","id":"c"}]}]}"#).unwrap();
+        let live = Scene::parse(r#"{"cards":[{"span":2,"title":"Today","widgets":[{"type":"list","id":"c","items":["Standup"]}]}]}"#).unwrap();
+        let (scene, left_out) = home.compose(live.cards());
+        assert_eq!((scene.cards().len(), left_out, scene.keep()), (2, 0, Keep::Home));
+        let many: Vec<Card> = std::iter::repeat_n(live.cards()[0].clone(), 9).collect();
+        let (scene, left_out) = home.compose(&many);
+        assert_eq!((scene.cards().len(), left_out), (MAX_CARDS, 9 - (MAX_CARDS - 1)));
+    }
 
     const SHOPPING: &str = r#"{"title":"Shopping","keep":"session","cards":[
         {"span":2,"title":"Groceries","widgets":[{"type":"list","id":"items","checkable":true,
