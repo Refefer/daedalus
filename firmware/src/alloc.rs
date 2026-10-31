@@ -13,7 +13,13 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use esp_idf_svc::sys;
 
 /// Tasks that allocate from PSRAM.
-static PSRAM_TASKS: [AtomicPtr<c_void>; 12] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 12];
+static PSRAM_TASKS: [AtomicPtr<c_void>; 16] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 16];
+
+/// How many tasks allocate from PSRAM, and how many could.
+pub fn psram_tasks() -> (usize, usize) {
+    let used = PSRAM_TASKS.iter().filter(|slot| !slot.load(Ordering::Relaxed).is_null()).count();
+    (used, PSRAM_TASKS.len())
+}
 
 /// Makes the calling task's allocations come from PSRAM (falling back to internal RAM). Calling
 /// it again from the same task changes nothing.

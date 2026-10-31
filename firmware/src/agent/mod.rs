@@ -167,6 +167,8 @@ struct Agent {
     follow_ups: u8,
     /// What the assistant last said, for the follow-up check.
     last_reply: String,
+    /// Pages read with `web_fetch` this turn.
+    fetches: u8,
     last_activity: Instant,
     /// Waiting for a phrase to dictate, since when.
     dictation: Option<(Dictation, Instant)>,
@@ -191,6 +193,7 @@ impl Agent {
             addressed: false,
             follow_ups: 0,
             last_reply: String::new(),
+            fetches: 0,
             last_activity: Instant::now(),
             dictation: None,
             notes: Vec::new(),
@@ -373,6 +376,7 @@ impl Agent {
         self.first_audio = false;
         self.spoken.clear();
         self.speech_failed = None;
+        self.fetches = 0;
         self.ui.send(UiEvent::Assistant(AssistantState::Thinking));
 
         let follow_up = matches!(input, Input::Speech(_)) && !self.addressed;

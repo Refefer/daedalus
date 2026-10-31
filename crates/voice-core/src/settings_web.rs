@@ -299,6 +299,21 @@ pub const SCHEMA: &[Field] = &[
             ],
         },
     ),
+    helped(
+        "fetch",
+        "Web pages",
+        Kind::Object(&[
+            field("enabled", "The assistant can read web pages", Kind::Bool),
+            helped(
+                "lan_hosts",
+                "LAN hosts",
+                Kind::Strings { max_items: 16 },
+                "Hosts on your network it may read too, e.g. homeassistant.local",
+            ),
+            helped("blocked_hosts", "Blocked hosts", Kind::Strings { max_items: 32 }, "Never read, with their subdomains"),
+        ]),
+        "The device itself, loopback and link-local addresses are never read",
+    ),
     field(
         "web",
         "Web page",

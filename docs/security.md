@@ -77,6 +77,24 @@ stored in NVS without encryption. Anyone with
 the device and a USB cable can read them. Flash encryption is a possible later hardening step;
 it complicates USB reflashing. Secrets never appear in logs (`Debug` redacts them).
 
+## Web pages the model asks for
+
+`web_fetch` makes the device fetch a URL a model wrote, from inside the home network, so the
+URL may come from a page the model read before (prompt injection) or be aimed at the network
+itself (SSRF). `voice_core::url_guard` holds every such request to a floor no setting removes:
+http and https only, no user names or passwords in URLs, no numeric-host tricks (`127.1`,
+`0x7f.0.0.1`), and never loopback, link-local (including cloud metadata at `169.254.169.254`),
+unspecified, multicast, broadcast, reserved or documentation ranges, or the device's own address.
+Private networks (RFC 1918, carrier-grade NAT, IPv6 unique local) are refused unless the host is
+listed under Settings → Web pages → LAN hosts; a block list removes hosts and their subdomains.
+Addresses are judged as resolved (IPv4 carried in IPv6 judged as IPv4): a name that resolves to
+any refused address is refused, and the socket connects to an address that was checked, with TLS
+running over it, so a second DNS answer can't swap in another. Redirects (at most 3) are checked
+the same way, and https never redirects to plain http. Bodies are streamed with byte, character
+and time budgets. What the model reads is labelled as untrusted page content.
+
+The endpoints the owner configured (the assistant, MCP servers) aren't held to this.
+
 ## Model and tool output
 
 Text from the model and from MCP servers is shown, not executed. The agent's scenes are validated

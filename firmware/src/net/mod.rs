@@ -56,6 +56,14 @@ pub fn describe() -> String {
     }
 }
 
+/// The device's own address on the network, if connected (never fetched for a model).
+pub fn own_address() -> Option<std::net::IpAddr> {
+    match &*STATUS.lock().expect("status lock") {
+        Some(WifiStatus::Connected { ip, .. }) => ip.parse().ok(),
+        _ => None,
+    }
+}
+
 fn command(c: Command) {
     match COMMANDS.get() {
         Some(tx) => {

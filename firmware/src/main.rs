@@ -16,6 +16,7 @@ mod task;
 mod timers;
 mod ui;
 mod web;
+mod web_fetch;
 
 #[global_allocator]
 static ALLOCATOR: alloc::RoutingAlloc = alloc::RoutingAlloc;
@@ -55,13 +56,15 @@ pub fn internal_ram(step: &str) {
         )
     };
     log::info!(
-        "internal RAM after {step}: {} KB free (min {} KB), largest block {} KB | PSRAM {} KB free (min {} KB), largest {} KB",
+        "internal RAM after {step}: {} KB free (min {} KB), largest block {} KB | PSRAM {} KB free (min {} KB), largest {} KB | {}/{} tasks on PSRAM",
         free / 1024,
         min / 1024,
         largest / 1024,
         psram / 1024,
         psram_min / 1024,
-        psram_largest / 1024
+        psram_largest / 1024,
+        alloc::psram_tasks().0,
+        alloc::psram_tasks().1
     );
 }
 

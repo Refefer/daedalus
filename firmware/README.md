@@ -118,6 +118,14 @@ speak the text for its own microphone to hear, which tests recordings and the no
   room talk, a TV or a fragment closes the conversation silently and isn't shown. After three
   answered follow-ups (Settings → Assistant → Follow-ups without the wake word, 0–10) the wake
   word is needed again.
+- **Web pages:** "Computer, what's on the front page of Hacker News?" or "read example.com"
+  (`web_fetch`, at most 5 pages a question): the device reads the page itself, following up to 3
+  redirects (never https → http), and passes the model its title, main text, embedded structured
+  data and links, marked as untrusted. Addresses on the device itself, loopback, link-local
+  (cloud metadata) and the like are never read, whatever the settings; hosts on the local network
+  only when listed under Settings → Web pages → LAN hosts; a block list too. Every address a
+  name resolves to is checked, and the connection goes to a checked one (TLS runs over that
+  socket).
 - **Lists:** "Computer, add milk and eggs to my groceries list", "I got the eggs", "what's on my
   to-do list?" (`lists_get`, `list_show`, `list_add`, `list_check`, `list_edit`, `list_remove`,
   `list_delete`), or the lists button: tap an item to check it off, ✕ to remove it, hold it to

@@ -41,13 +41,19 @@ impl Url {
     }
 }
 
-/// A request head with a body of `content_length` bytes.
-pub fn request_head(method: &str, url: &Url, path: &str, headers: &[(&str, &str)], content_length: usize) -> Vec<u8> {
-    let mut head = format!(
-        "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {content_length}\r\nConnection: close\r\n",
-        url.path,
-        url.host_header()
-    );
+/// A request head; `content_length` is `None` for a request without a body (GET).
+pub fn request_head(
+    method: &str,
+    url: &Url,
+    path: &str,
+    headers: &[(&str, &str)],
+    content_length: Option<usize>,
+) -> Vec<u8> {
+    let mut head = format!("{method} {}{path} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_header());
+    if let Some(n) = content_length {
+        head.push_str(&format!("Content-Length: {n}\r\n"));
+    }
+    head.push_str("Connection: close\r\n");
     for (name, value) in headers {
         head.push_str(name);
         head.push_str(": ");
@@ -64,7 +70,42 @@ pub const MAX_HEAD: usize = 8 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResponseHead {
     pub status: u16,
+    pub headers: ResponseHeaders,
     pub body: BodyDecoder,
+}
+
+/// The response headers the device acts on. Longer values than [`MAX_HEADER_VALUE`] are dropped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponseHeaders {
+    pub content_type: Option<String>,
+    /// A redirect's target, as written (resolve it against the request URL).
+    pub location: Option<String>,
+    pub retry_after: Option<String>,
+    /// The MCP session a server assigned (Streamable HTTP).
+    pub mcp_session_id: Option<String>,
+    /// How the server wants the client to authenticate.
+    pub www_authenticate: Option<String>,
+}
+
+/// Longest header value kept.
+pub const MAX_HEADER_VALUE: usize = 2048;
+
+impl ResponseHeaders {
+    /// The media type without parameters, lowercased: `text/html` for `text/html; charset=utf-8`.
+    pub fn media_type(&self) -> Option<String> {
+        let ct = self.content_type.as_deref()?;
+        Some(ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase())
+    }
+
+    /// The `charset` parameter of the content type, lowercased.
+    pub fn charset(&self) -> Option<String> {
+        self.content_type.as_deref()?.split(';').skip(1).find_map(|param| {
+            let (name, value) = param.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim().trim_matches('"').to_ascii_lowercase())
+        })
+    }
 }
 
 /// Parses a response head from the start of `buf`: `Ok(None)` until it is complete, then the
@@ -84,13 +125,25 @@ pub fn parse_head(buf: &[u8]) -> Result<Option<(ResponseHead, usize)>, String> {
     let status = code.parse::<u16>().map_err(|_| format!("bad status line: {status_line:.60}"))?;
     let mut chunked = false;
     let mut length = None;
+    let mut headers = ResponseHeaders::default();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { continue };
         let value = value.trim();
+        let keep = || (value.len() <= MAX_HEADER_VALUE).then(|| value.to_owned());
         if name.eq_ignore_ascii_case("transfer-encoding") {
             chunked = value.to_ascii_lowercase().split(',').any(|v| v.trim() == "chunked");
         } else if name.eq_ignore_ascii_case("content-length") {
             length = Some(value.parse::<u64>().map_err(|_| "bad content-length".to_string())?);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            headers.content_type = keep();
+        } else if name.eq_ignore_ascii_case("location") {
+            headers.location = keep();
+        } else if name.eq_ignore_ascii_case("retry-after") {
+            headers.retry_after = keep();
+        } else if name.eq_ignore_ascii_case("mcp-session-id") {
+            headers.mcp_session_id = keep();
+        } else if name.eq_ignore_ascii_case("www-authenticate") {
+            headers.www_authenticate = keep();
         }
     }
     let body = if status == 204 || status == 304 || (100..200).contains(&status) {
@@ -102,7 +155,7 @@ pub fn parse_head(buf: &[u8]) -> Result<Option<(ResponseHead, usize)>, String> {
     } else {
         BodyDecoder::UntilClose
     };
-    Ok(Some((ResponseHead { status, body }, end + 4)))
+    Ok(Some((ResponseHead { status, headers, body }, end + 4)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,11 +276,33 @@ mod tests {
     #[test]
     fn builds_request_heads() {
         let u = Url::parse("http://h:1/v1").unwrap();
-        let head = request_head("POST", &u, "/chat", &[("Content-Type", "application/json")], 5);
+        let head = request_head("POST", &u, "/chat", &[("Content-Type", "application/json")], Some(5));
         assert_eq!(
             String::from_utf8(head).unwrap(),
             "POST /v1/chat HTTP/1.1\r\nHost: h:1\r\nContent-Length: 5\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
         );
+        let head = request_head("GET", &Url::parse("https://example.com").unwrap(), "/a?b=1", &[], None);
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn keeps_the_headers_the_device_acts_on() {
+        let raw = b"HTTP/1.1 302 Found\r\nContent-Type: text/html; Charset=\"UTF-8\"\r\nlocation: /next\r\n\
+            Retry-After: 30\r\nMcp-Session-Id: abc\r\nWWW-Authenticate: Bearer realm=x\r\nContent-Length: 0\r\n\r\n";
+        let (head, _) = parse_head(raw).unwrap().unwrap();
+        let h = &head.headers;
+        assert_eq!(h.media_type().as_deref(), Some("text/html"));
+        assert_eq!(h.charset().as_deref(), Some("utf-8"));
+        assert_eq!(h.location.as_deref(), Some("/next"));
+        assert_eq!(h.retry_after.as_deref(), Some("30"));
+        assert_eq!(h.mcp_session_id.as_deref(), Some("abc"));
+        assert_eq!(h.www_authenticate.as_deref(), Some("Bearer realm=x"));
+        let long = format!("HTTP/1.1 200 OK\r\nLocation: /{}\r\n\r\n", "a".repeat(MAX_HEADER_VALUE));
+        let (head, _) = parse_head(long.as_bytes()).unwrap().unwrap();
+        assert_eq!(head.headers.location, None);
     }
 
     #[test]

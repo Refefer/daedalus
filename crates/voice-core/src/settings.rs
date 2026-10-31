@@ -957,12 +957,63 @@ pub fn time_zone_name(tz: &TzString) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
+/// Host names or IPv4 addresses, unique (case-insensitively), at most `MAX`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Hostname>", into = "Vec<Hostname>")]
+pub struct HostList<const MAX: usize>(Vec<Hostname>);
+
+impl<const MAX: usize> HostList<MAX> {
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(Hostname::as_str)
+    }
+}
+
+impl<const MAX: usize> TryFrom<Vec<Hostname>> for HostList<MAX> {
+    type Error = Invalid;
+    fn try_from(hosts: Vec<Hostname>) -> Result<Self, Invalid> {
+        if hosts.len() > MAX {
+            return invalid(format!("at most {MAX} hosts"));
+        }
+        for (i, h) in hosts.iter().enumerate() {
+            if hosts[..i].iter().any(|g| g.as_str().eq_ignore_ascii_case(h.as_str())) {
+                return invalid(format!("{:?} is listed twice", h.as_str()));
+            }
+        }
+        Ok(Self(hosts))
+    }
+}
+
+impl<const MAX: usize> From<HostList<MAX>> for Vec<Hostname> {
+    fn from(value: HostList<MAX>) -> Self {
+        value.0
+    }
+}
+
+/// Reading web pages for the assistant (`web_fetch`). Addresses on the device itself, loopback,
+/// link-local and the like are never read; private-network hosts only when listed here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fetch {
+    pub enabled: bool,
+    /// Hosts on the local network the assistant may read (names or addresses).
+    pub lan_hosts: HostList<16>,
+    /// Hosts never read, with their subdomains.
+    pub blocked_hosts: HostList<32>,
+}
+
+impl Default for Fetch {
+    fn default() -> Self {
+        Self { enabled: true, lan_hosts: HostList::default(), blocked_hosts: HostList::default() }
+    }
+}
+
 /// Everything the device stores.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     pub wifi: WifiNetworks,
     pub assistant: Assistant,
     pub mcp: McpServers,
+    pub fetch: Fetch,
     pub display: Display,
     pub audio: Audio,
     pub time: Time,
@@ -977,6 +1028,7 @@ struct Stored<'a> {
     wifi: &'a WifiNetworks,
     assistant: &'a Assistant,
     mcp: &'a McpServers,
+    fetch: &'a Fetch,
     display: &'a Display,
     audio: &'a Audio,
     time: &'a Time,
@@ -1015,6 +1067,7 @@ impl Settings {
             wifi: &self.wifi,
             assistant: &self.assistant,
             mcp: &self.mcp,
+            fetch: &self.fetch,
             display: &self.display,
             audio: &self.audio,
             time: &self.time,
@@ -1066,6 +1119,7 @@ impl Settings {
             wifi: take("wifi", section("wifi"), &mut warnings),
             assistant: take("assistant", section("assistant"), &mut warnings),
             mcp: take("mcp", section("mcp"), &mut warnings),
+            fetch: take("fetch", section("fetch"), &mut warnings),
             display: take("display", section("display"), &mut warnings),
             audio: take("audio", section("audio"), &mut warnings),
             time: take("time", section("time"), &mut warnings),
@@ -1090,6 +1144,8 @@ impl Settings {
             assistant: Assistant,
             #[serde(default)]
             mcp: McpServers,
+            #[serde(default)]
+            fetch: Fetch,
             #[serde(default)]
             display: Display,
             #[serde(default)]
@@ -1119,6 +1175,7 @@ impl Settings {
             wifi: doc.wifi,
             assistant: doc.assistant,
             mcp: doc.mcp,
+            fetch: doc.fetch,
             display: doc.display,
             audio: doc.audio,
             time: doc.time,
@@ -1204,6 +1261,18 @@ mod tests {
         assert!(!networks.remove(&"net5".try_into().unwrap()));
         let duplicate = r#"[{"ssid":"a","password":""},{"ssid":"a","password":""}]"#;
         assert!(serde_json::from_str::<WifiNetworks>(duplicate).is_err());
+    }
+
+    #[test]
+    fn fetch_host_lists_validate() {
+        let fetch: Fetch = serde_json::from_str("{}").unwrap();
+        assert!(fetch.enabled);
+        let fetch: Fetch = serde_json::from_str(r#"{"lan_hosts":["homeassistant.local","192.168.8.20"]}"#).unwrap();
+        assert_eq!(fetch.lan_hosts.iter().collect::<Vec<_>>(), ["homeassistant.local", "192.168.8.20"]);
+        assert!(serde_json::from_str::<Fetch>(r#"{"lan_hosts":["a.local","A.local"]}"#).is_err());
+        assert!(serde_json::from_str::<Fetch>(r#"{"blocked_hosts":["not a host"]}"#).is_err());
+        let many: Vec<String> = (0..17).map(|i| format!("h{i}.local")).collect();
+        assert!(serde_json::from_value::<Fetch>(serde_json::json!({ "lan_hosts": many })).is_err());
     }
 
     #[test]

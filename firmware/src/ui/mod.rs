@@ -58,8 +58,9 @@ pub fn run(
         .map_err(|e| anyhow!("setting the Slint platform: {e:?}"))?;
 
     let backend = Rc::new(FirmwareBackend::new(expander, audio, &settings));
-    // Pinned home scenes are stored from M2; until then the default.
-    let app = App::new(backend, settings, Scene::default_home()).map_err(|e| anyhow!("creating the UI: {e:?}"))?;
+    // The pinned home scene, if one was saved.
+    let home = crate::settings::home().unwrap_or_else(Scene::default_home);
+    let app = App::new(backend, settings, home).map_err(|e| anyhow!("creating the UI: {e:?}"))?;
     *slot.borrow_mut() = Rc::downgrade(&app);
     app.handle(UiEvent::About(vec![("Firmware".into(), env!("CARGO_PKG_VERSION").into())]));
 
