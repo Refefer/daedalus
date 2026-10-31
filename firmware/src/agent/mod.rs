@@ -168,6 +168,8 @@ struct Agent {
     last_reply: String,
     /// Pages read with `web_fetch` this turn.
     fetches: u8,
+    /// MCP tools offered to the model this turn.
+    offered: Vec<crate::mcp::Offered>,
     last_activity: Instant,
     /// Waiting for a phrase to dictate, since when.
     dictation: Option<(Dictation, Instant)>,
@@ -193,6 +195,7 @@ impl Agent {
             follow_ups: 0,
             last_reply: String::new(),
             fetches: 0,
+            offered: Vec::new(),
             last_activity: Instant::now(),
             dictation: None,
             notes: Vec::new(),
@@ -474,7 +477,8 @@ impl Agent {
         let mut messages = vec![Message::new(Role::System, system_prompt(&settings))];
         messages.extend(self.history.snapshot(Instant::now()));
         let mut exchange = vec![Message::new(Role::User, user)];
-        let tool_definitions = tools::definitions();
+        self.offered = crate::mcp::offered(&cancelled);
+        let tool_definitions = tools::definitions(&self.offered);
         // Rounds that may call tools; one more, without tools, makes the model answer in words.
         let tool_rounds = usize::from(settings.assistant.chat.max_tool_rounds.get());
 

@@ -9,6 +9,7 @@ pub mod display_text;
 pub mod html_text;
 pub mod http;
 pub mod lists;
+pub mod mcp;
 pub mod notes;
 pub mod page;
 pub mod portal;

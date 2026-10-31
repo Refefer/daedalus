@@ -1,5 +1,7 @@
 //! Settings storage: one JSON blob (`voice_core::settings`) in NVS, namespace `w7c`, plus the
-//! pinned home scene and the web page's credentials (certificate, key, token).
+//! pinned home scene, the owner's MCP tool approvals and the web page's credentials (certificate,
+//! key, token). Approvals are kept apart from the settings document, so posting settings can't
+//! approve tools: only the approval page's own requests can.
 //!
 //! The current settings live here, shared by every thread. Changes are applied with [`update`]
 //! and written by the main thread ([`Store::run`]), debounced, because a flash write needs the
@@ -15,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
+use voice_core::mcp::ToolGrants;
 use voice_core::scene::Scene;
 use voice_core::settings::{BaseUrl, ChatOptions, Identifier, Secret, Settings, WifiNetwork};
 use voice_core::web::Token;
@@ -24,6 +27,8 @@ const NAMESPACE: &str = "w7c";
 const KEY: &str = "settings";
 /// The pinned home scene (JSON), when the agent has pinned one.
 const HOME_KEY: &str = "home";
+/// The approved MCP tools (JSON, `voice_core::mcp::ToolGrants`).
+const GRANTS_KEY: &str = "mcp_grants";
 /// The web page's certificate and private key (PEM) and access token.
 const WEB_CERT_KEY: &str = "web_cert";
 const WEB_PRIVATE_KEY: &str = "web_key";
@@ -33,6 +38,7 @@ const DEBOUNCE: Duration = Duration::from_secs(2);
 
 static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
 static HOME: Mutex<Option<String>> = Mutex::new(None);
+static GRANTS: Mutex<Option<ToolGrants>> = Mutex::new(None);
 static SAVES: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 static WEB: Mutex<Option<WebKeys>> = Mutex::new(None);
 /// Counts changes, so an editor can tell its copy is stale.
@@ -79,6 +85,25 @@ pub fn save_home(scene: &Scene) {
     schedule_save();
 }
 
+/// The approved MCP tools, for servers still configured.
+pub fn grants() -> ToolGrants {
+    let mut grants = GRANTS.lock().expect("grants lock").clone().unwrap_or_default();
+    let settings = current();
+    let names: Vec<&str> = settings.mcp.iter().map(|s| s.name.as_str()).collect();
+    grants.retain_servers(&names);
+    grants
+}
+
+/// Changes the approved MCP tools and schedules a save.
+pub fn update_grants<R>(edit: impl FnOnce(&mut ToolGrants) -> R) -> R {
+    let result = {
+        let mut grants = GRANTS.lock().expect("grants lock");
+        edit(grants.get_or_insert_with(ToolGrants::default))
+    };
+    schedule_save();
+    result
+}
+
 fn schedule_save() {
     if let Some(saves) = SAVES.get() {
         saves.lock().expect("save channel").send(()).ok();
@@ -118,7 +143,15 @@ pub struct Store {
     nvs: EspNvs<NvsDefault>,
     saves: Receiver<()>,
     /// What was last written, to skip unchanged blobs.
-    written: (String, Option<String>, Option<WebKeys>),
+    written: Written,
+}
+
+#[derive(Default)]
+struct Written {
+    settings: String,
+    home: Option<String>,
+    grants: Option<String>,
+    web: Option<WebKeys>,
 }
 
 impl Store {
@@ -128,7 +161,7 @@ impl Store {
         let nvs = EspNvs::new(partition, NAMESPACE, true).context("opening NVS")?;
         let (tx, saves) = mpsc::channel();
         SAVES.set(Mutex::new(tx)).ok();
-        let mut store = Self { nvs, saves, written: (String::new(), None, None) };
+        let mut store = Self { nvs, saves, written: Written::default() };
         let (mut settings, seeded) = match store.read() {
             Ok(Some(settings)) => (settings, false),
             Ok(None) => {
@@ -143,13 +176,18 @@ impl Store {
         let filled = fill_from_build_env(&mut settings);
         // Debug output redacts secrets.
         log::info!("settings: {settings:?}");
-        store.written.0 = if seeded || filled { String::new() } else { settings.to_json() };
+        store.written.settings = if seeded || filled { String::new() } else { settings.to_json() };
         *CURRENT.lock().expect("settings lock") = Some(settings);
         let home = store.read_home();
-        store.written.1 = home.clone();
+        store.written.home = home.clone();
         *HOME.lock().expect("home lock") = home;
+        let grants = store.read_text(GRANTS_KEY);
+        *GRANTS.lock().expect("grants lock") = grants.as_deref().and_then(|json| {
+            serde_json::from_str(json).map_err(|e| log::warn!("stored tool approvals: {e}; none kept")).ok()
+        });
+        store.written.grants = grants;
         let web = store.read_web();
-        store.written.2 = web.clone();
+        store.written.web = web.clone();
         *WEB.lock().expect("web keys lock") = web;
         if seeded || filled {
             schedule_save();
@@ -187,7 +225,7 @@ impl Store {
     }
 
     fn write_web(&mut self, keys: &WebKeys) -> Result<()> {
-        let old = self.written.2.as_ref();
+        let old = self.written.web.as_ref();
         if old.is_none_or(|o| o.cert != keys.cert || o.key != keys.key) {
             self.nvs.set_blob(WEB_CERT_KEY, keys.cert.as_bytes())?;
             self.nvs.set_blob(WEB_PRIVATE_KEY, keys.key.as_bytes())?;
@@ -213,35 +251,47 @@ impl Store {
                 }
             }
             let json = current().to_json();
-            if json != self.written.0 {
+            if json != self.written.settings {
                 match self.nvs.set_blob(KEY, json.as_bytes()) {
                     Ok(()) => {
                         log::info!("settings saved ({} bytes)", json.len());
-                        self.written.0 = json;
+                        self.written.settings = json;
                     }
                     Err(e) => log::error!("saving settings: {e:#}"),
                 }
             }
             let home = HOME.lock().expect("home lock").clone();
-            if home != self.written.1
+            if home != self.written.home
                 && let Some(json) = &home
             {
                 match self.nvs.set_blob(HOME_KEY, json.as_bytes()) {
                     Ok(()) => {
                         log::info!("home scene saved ({} bytes)", json.len());
-                        self.written.1 = home;
+                        self.written.home = home;
                     }
                     Err(e) => log::error!("saving the home scene: {e:#}"),
                 }
             }
+            let grants = GRANTS.lock().expect("grants lock").as_ref().and_then(|g| serde_json::to_string(g).ok());
+            if grants != self.written.grants
+                && let Some(json) = &grants
+            {
+                match self.nvs.set_blob(GRANTS_KEY, json.as_bytes()) {
+                    Ok(()) => {
+                        log::info!("tool approvals saved ({} bytes)", json.len());
+                        self.written.grants = grants;
+                    }
+                    Err(e) => log::error!("saving the tool approvals: {e:#}"),
+                }
+            }
             let web = web_keys();
-            if web != self.written.2
+            if web != self.written.web
                 && let Some(keys) = &web
             {
                 match self.write_web(keys) {
                     Ok(()) => {
                         log::info!("web credentials saved");
-                        self.written.2 = web;
+                        self.written.web = web;
                     }
                     Err(e) => log::error!("saving the web credentials: {e:#}"),
                 }

@@ -128,6 +128,15 @@ speak the text for its own microphone to hear, which tests recordings and the no
   socket). Before the model sees a page, the checker asks whether it carries instructions aimed
   at an assistant; if so (or if the check can't run), the model gets a checked summary of plain
   facts instead (`checker.rs`, a structured answer), without the page's links.
+- **MCP servers** (Settings → MCP servers: a Streamable HTTP URL and a bearer token): their
+  tools reach the assistant only once approved on the web page's Tools tab (one by one, or all
+  after confirming the count), as `<server>__<tool>`, at most 24 tools at a time. Approvals are
+  stored apart from the settings and tied to each tool's definition: a tool whose description or
+  parameters change is held back until approved again. A tool that may delete or overwrite
+  something (`destructiveHint`, true unless the server says otherwise) shows Approve / Cancel on
+  the screen each time and does nothing without a tap (45 s). Results are screened like web
+  pages. Sessions are kept per server and restarted when they expire; a server that can't be
+  reached is skipped for 2 minutes (`mcp.rs`, `confirm.rs`, `web/mcp.rs`).
 - **Checker model** (Settings → Assistant, optional): quick yes/no checks and structured answers
   (the follow-up check, page screening) go to it; empty, to the chat model with thinking off.
   The follow-up check gives up after 5 s (and answers); the others wait like any request. Cases

@@ -1,6 +1,6 @@
 // The device's web page: sign in with the access code, ask questions (answered here, silently),
-// record and download, edit settings (a form built from /api/schema), see status. No build step,
-// no libraries.
+// record and download, approve MCP servers' tools, edit settings (a form built from /api/schema),
+// see status. No build step, no libraries.
 'use strict';
 
 const TOKEN_KEY = 'w7c.token';
@@ -87,7 +87,7 @@ $('signin-form').addEventListener('submit', (e) => {
 $('signout').addEventListener('click', () => signOut(''));
 for (const b of document.querySelectorAll('#tabs button')) b.addEventListener('click', () => show(b.dataset.tab));
 
-const loaders = { ask: loadAsk, recordings: loadRecordings, settings: loadSettings, status: loadStatus };
+const loaders = { ask: loadAsk, recordings: loadRecordings, tools: loadTools, settings: loadSettings, status: loadStatus };
 
 function show(tab) {
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.tab === tab);
@@ -505,6 +505,88 @@ $('capture-stop').addEventListener('click', async () => {
   $('capture-message').textContent = ok ? '' : data.error;
   loadRecordings();
 });
+
+// ---- Tools (MCP approvals) ----
+
+async function loadTools() {
+  const { data } = await api('/api/mcp');
+  const list = $('tools-list');
+  if (!data.servers.length) {
+    list.replaceChildren(el('p', { class: 'help', text: 'No MCP servers yet. Add one under Settings → MCP servers.' }));
+    return;
+  }
+  list.replaceChildren(...data.servers.map(serverPanel));
+}
+
+function serverPanel(server) {
+  const count = el('span', { class: 'unit' });
+  const body = el('div');
+  const panel = el('div', { class: 'panel' },
+    el('div', { class: 'row' }, el('h3', { text: server.name }), count,
+      el('button', { type: 'button', class: 'quiet', text: 'Refresh', onclick: () => fill(true) })),
+    body);
+  const counted = (n) => { count.textContent = `${n} approved${server.enabled ? '' : ' · server disabled'}`; };
+  counted(server.approved);
+
+  async function fill(refresh) {
+    body.replaceChildren(el('p', { class: 'help', text: 'Asking the server for its tools…' }));
+    const { ok, data } = await api(`/api/mcp/${encodeURIComponent(server.name)}${refresh ? '?refresh=1' : ''}`);
+    if (!ok) {
+      body.replaceChildren(el('p', { class: 'error', text: data.error || 'The server did not answer.' }));
+      return;
+    }
+    counted(data.tools.filter((t) => t.state === 'approved').length);
+    const boxes = new Map();
+    const rows = data.tools.map((t) => {
+      const box = el('input', { type: 'checkbox', checked: t.state === 'approved', disabled: !t.usable });
+      boxes.set(t.name, box);
+      const badges = [
+        t.access === 'read' ? 'reads' : 'changes things',
+        t.destructive ? 'asks on screen first' : null,
+        t.state === 'changed' ? 'changed since you approved it' : null,
+        t.state === 'new' ? 'new' : null,
+        t.usable ? null : 'name the assistant can’t use',
+      ].filter(Boolean);
+      return el('label', { class: 'tool' + (t.state === 'changed' ? ' changed' : '') }, box,
+        el('div', {},
+          el('b', { text: t.title || t.name }), el('span', { class: 'badges', text: ' ' + badges.join(' · ') }),
+          t.title ? el('div', { class: 'help', text: t.name }) : null,
+          el('div', { class: 'help', text: t.description })));
+    });
+    const message = el('span', { class: 'help' });
+    const done = (res) => {
+      message.textContent = res.ok ? 'Saved.' : (res.data.error || 'Not saved');
+      if (res.ok) fill(false);
+    };
+    const save = el('button', {
+      type: 'button', text: 'Save approvals',
+      onclick: async () => {
+        const approve = [], revoke = [];
+        for (const t of data.tools) {
+          const on = boxes.get(t.name).checked;
+          if (on && t.state !== 'approved') approve.push(t.name);
+          if (!on && t.state !== 'new') revoke.push(t.name);
+        }
+        done(await api(`/api/mcp/${encodeURIComponent(server.name)}`, { method: 'POST', json: { approve, revoke } }));
+      },
+    });
+    const all = el('button', {
+      type: 'button', class: 'quiet', text: 'Approve all…',
+      onclick: async () => {
+        const n = data.tools.length, writes = data.tools.filter((t) => t.access === 'write').length;
+        if (!confirm(`Approve all ${n} tools of ${server.name}?\n\nThe assistant could then use every one of them; ` +
+          `${writes} of them can change things (those that may delete or overwrite still ask on the device's screen).`)) return;
+        done(await api(`/api/mcp/${encodeURIComponent(server.name)}`, { method: 'POST', json: { all: true, confirm: n } }));
+      },
+    });
+    const limit = data.tools.length > data.limit
+      ? el('p', { class: 'help', text: `At most ${data.limit} tools (from all servers) are offered to the assistant at once; approve the ones you need.` })
+      : null;
+    body.replaceChildren(...rows, limit, el('div', { class: 'row tool-actions' }, message, all, save));
+  }
+  fill(false);
+  return panel;
+}
 
 // ---- Status ----
 

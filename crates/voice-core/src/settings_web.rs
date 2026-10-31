@@ -292,7 +292,7 @@ pub const SCHEMA: &[Field] = &[
             ],
         },
     ),
-    field(
+    helped(
         "mcp",
         "MCP servers",
         Kind::List {
@@ -304,6 +304,7 @@ pub const SCHEMA: &[Field] = &[
                 field("enabled", "Enabled", Kind::Bool),
             ],
         },
+        "Streamable HTTP endpoints; approve the tools the assistant may use on the Tools tab",
     ),
     helped(
         "fetch",

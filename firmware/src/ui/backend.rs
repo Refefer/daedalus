@@ -231,6 +231,7 @@ impl Backend for FirmwareBackend {
         };
         match action {
             Some(Action::Say(say)) => agent::send(Request::Text(say.say.clone())),
+            Some(Action::Tool(tool)) if crate::confirm::answer(tool) => {}
             Some(Action::Tool(tool)) => agent::send(Request::WidgetTool(tool.clone(), value)),
             None => {}
         }

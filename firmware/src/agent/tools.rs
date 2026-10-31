@@ -63,8 +63,9 @@ fn level(description: &str) -> Value {
 /// Pages `web_fetch` reads for one question.
 pub const MAX_FETCHES: u8 = 5;
 
-/// The tool definitions sent with every chat request.
-pub fn definitions() -> Vec<Value> {
+/// The tool definitions sent with every chat request: the device's own, then the approved tools
+/// of MCP servers (`offered`).
+pub fn definitions(offered: &[crate::mcp::Offered]) -> Vec<Value> {
     let mut tools = vec![
         function_tool(
             "get_device_status",
@@ -294,6 +295,15 @@ pub fn definitions() -> Vec<Value> {
                 "required": ["url"],
             }),
         ));
+    }
+    for o in offered {
+        let description = format!("[{}] {}", o.server, o.tool.title.as_deref().unwrap_or(&o.tool.description));
+        let description = if o.tool.title.is_some() && !o.tool.description.is_empty() {
+            format!("{description}: {}", o.tool.description)
+        } else {
+            description
+        };
+        tools.push(function_tool(&o.name, &description, o.tool.input_schema.clone()));
     }
     tools
 }
@@ -611,7 +621,40 @@ impl Agent {
                     Err(e) => ToolResult::error(format!("{e:#}")),
                 }
             }
-            other => ToolResult::error(format!("unknown tool {other}")),
+            other => match self.offered.iter().find(|o| o.name == other).cloned() {
+                Some(offered) => self.call_connector(&offered, args),
+                None => ToolResult::error(format!("unknown tool {other}")),
+            },
+        }
+    }
+
+    /// An MCP server's tool: confirmed on screen first when it may change or delete something,
+    /// and its result screened like a web page.
+    fn call_connector(&mut self, offered: &crate::mcp::Offered, args: &Map<String, Value>) -> ToolResult {
+        use crate::confirm::{self, Answer};
+        let arguments = Value::Object(args.clone());
+        if offered.tool.destructive {
+            let what = offered.tool.title.clone().unwrap_or_else(|| offered.tool.name.replace('_', " "));
+            let mut detail = format!("{} → {}\n{}", offered.server, offered.tool.name, arguments);
+            if detail.len() > 600 {
+                detail = detail.chars().take(600).collect::<String>() + "…";
+            }
+            match confirm::ask(&what, &detail, super::cancelled) {
+                Answer::Approved => {}
+                Answer::Declined => return ToolResult::ok("The user declined on screen; it was not done."),
+                Answer::NoAnswer => return ToolResult::ok("The user didn't confirm on screen; it was not done."),
+            }
+        }
+        match crate::mcp::call(offered, arguments, &super::cancelled) {
+            Ok((text, failed)) => match crate::checker::screen(&text, super::cancelled) {
+                Ok(screened) => {
+                    let text = screened.unwrap_or(text);
+                    let text = if text.trim().is_empty() { "(no output)".to_owned() } else { text };
+                    if failed { ToolResult::error(text) } else { ToolResult::ok(text) }
+                }
+                Err(e) => ToolResult::error(format!("the result: {e:#}")),
+            },
+            Err(e) => ToolResult::error(format!("{e:#}")),
         }
     }
 

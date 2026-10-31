@@ -12,6 +12,7 @@
   <nav id="tabs" hidden>
     <button data-tab="ask">Ask</button>
     <button data-tab="recordings">Recordings</button>
+    <button data-tab="tools">Tools</button>
     <button data-tab="settings">Settings</button>
     <button data-tab="status">Status</button>
   </nav>
@@ -70,6 +71,13 @@
       <p id="card" class="help"></p>
     </div>
     <div id="recording-list"></div>
+  </section>
+
+  <section id="tools" class="tab" hidden>
+    <p class="help">The assistant can use an MCP server's tools only once you approve them here. A tool whose
+      description or parameters change is held back until you approve it again. Tools that may delete or
+      overwrite something also ask on the device's screen each time.</p>
+    <div id="tools-list"></div>
   </section>
 
   <section id="status" class="tab" hidden>

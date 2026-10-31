@@ -7,9 +7,11 @@ mod board;
 mod capture;
 mod checker;
 mod clock;
+mod confirm;
 #[cfg(feature = "dev-console")]
 mod console;
 mod lists;
+mod mcp;
 mod net;
 mod reminders;
 mod settings;

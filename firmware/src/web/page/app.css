@@ -74,3 +74,10 @@ td:first-child { color: var(--dim); width: 35%; }
 #ask-question { min-height: 3em; font-family: inherit; font-size: 16px; }
 .ask-controls { margin-top: 8px; justify-content: flex-end; }
 .ask-controls label { margin-right: auto; }
+.panel h3 { margin: 0; font-size: 17px; flex: 1; }
+.tool { display: flex; gap: 12px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line); }
+.tool input { margin-top: 4px; }
+.tool .badges { color: var(--dim); font-size: 13px; }
+.tool.changed .badges { color: var(--error); }
+.tool-actions { justify-content: flex-end; margin-top: 8px; }
+.tool-actions .help { margin-right: auto; }

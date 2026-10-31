@@ -104,5 +104,14 @@ The endpoints the owner configured (the assistant, MCP servers) aren't held to t
 
 Text from the model and from MCP servers is shown, not executed. The agent's scenes are validated
 against a fixed widget vocabulary with size caps (`voice_core::scene`). Widget actions call tools
-the agent could call anyway; tools an MCP server marks destructive will ask for an on-screen
-confirmation (M3).
+the agent could call anyway.
+
+MCP tools reach the model only once the owner approved them on the web page's Tools tab.
+Approvals are stored apart from the settings document, so posting settings can't approve
+anything, and approving every tool of a server needs the tool count the page showed. Each
+approval holds a hash of the tool's name, description and input schema: a server that changes a
+tool afterwards (a "rug pull") has it withheld until it is approved again. A tool that may delete
+or overwrite (MCP's `destructiveHint`, true unless the server says otherwise) asks on the
+device's screen every time: Approve / Cancel buttons carry a random id and are answered by the
+UI directly, so a scene the model writes can't approve on the owner's behalf. Tool results are
+screened for instructions aimed at the assistant, like web pages.
