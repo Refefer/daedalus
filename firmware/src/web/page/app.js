@@ -692,6 +692,13 @@ async function loadStatus() {
     ['Brightness', `${data.brightness}%`],
     ['Free memory', `${Math.round(data.memory.internal_free / 1024)} KB internal, ${mb(data.memory.psram_free)} PSRAM`],
   ];
+  const a = data.audio;
+  if (a) {
+    const m = a.last_minute;
+    rows.push(['Microphone (last minute)', m ? `peak ${m.mic_peak}, rms ${m.mic_rms}, noise floor ${m.noise_floor}, lost audio ${m.overflows}` : 'measuring…']);
+    rows.push(['Wake word', `${a.wake_words} since start${a.s_since_wake_word != null ? `, last ${a.s_since_wake_word} s ago` : ''}`]);
+    rows.push(['Speech processing', `${a.ms_since_afe_fetch > 2000 ? `STALLED for ${a.ms_since_afe_fetch} ms` : 'running'} · ${a.capture} · echo cancel ${a.aec ? 'on' : 'off'} · voice detect ${a.vad ? 'on' : 'off'}`]);
+  }
   $('status-table').replaceChildren(...rows.map(([k, v]) => el('tr', {}, el('td', { text: k }), el('td', { text: String(v) }))));
 }
 

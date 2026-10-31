@@ -9,7 +9,7 @@ use voice_core::audio::{EndpointConfig, Endpoint, Endpointer};
 use w7c_ui::{UiEvent, UiHandle};
 
 use super::afe::Afe;
-use super::{Capture, FORCED_STAGES, NOT_FORCED, STAGE_AEC, STAGE_VAD, capture_mode, set_capture, take_mic_level};
+use super::{Capture, FORCED_STAGES, NOT_FORCED, STAGE_AEC, STAGE_VAD, STAGES_ON, capture_mode, heard_wake_word, set_capture, take_mic_level};
 use crate::agent::{self, Request};
 use crate::task::stack_left;
 
@@ -42,6 +42,7 @@ pub fn run(afe: &Afe) {
             afe.set_aec(wanted & STAGE_AEC != 0);
             log::info!("AFE stages: VAD {}, AEC {}", wanted & STAGE_VAD != 0, wanted & STAGE_AEC != 0);
             stages = wanted;
+            STAGES_ON.store(stages, Ordering::Relaxed);
         }
         if mode != last_mode {
             endpointer.reset();
@@ -49,6 +50,7 @@ pub fn run(afe: &Afe) {
         }
 
         let Some(frame) = afe.fetch() else { continue };
+        super::fetched();
         fetched += 1;
         ring_free_min = ring_free_min.min(frame.ring_free);
         if fetched == 1 || fetched % 3000 == 0 {
@@ -66,6 +68,7 @@ pub fn run(afe: &Afe) {
                 continue;
             }
             log::info!("wake word");
+            heard_wake_word();
             agent::send(Request::Wake);
             continue;
         }

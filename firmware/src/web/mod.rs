@@ -303,6 +303,7 @@ fn status() -> Value {
         "volume": settings.audio.volume.get(),
         "brightness": settings.display.brightness.get(),
         "memory": { "internal_free": internal, "psram_free": psram },
+        "audio": crate::audio::health(),
         "capture": crate::capture::status().map(|(meta, running_s, dropped_s)| json!({
             "meta": meta, "running_s": running_s, "dropped_s": dropped_s,
         })),

@@ -73,6 +73,52 @@ pub fn set_stages(stages: u8) {
 /// Peak mic level since the speech thread last read it (0..=i16::MAX).
 static MIC_PEAK: AtomicU32 = AtomicU32::new(0);
 
+/// Audio health for the web page's Status tab, readable without restarting the device: the last
+/// minute's levels, wake words, and whether the speech thread keeps fetching from the AFE.
+static LAST_MINUTE: std::sync::Mutex<Option<(i16, u32, u32, u32)>> = std::sync::Mutex::new(None);
+static WAKE_WORDS: AtomicU32 = AtomicU32::new(0);
+static LAST_WAKE_MS: AtomicU32 = AtomicU32::new(0);
+static LAST_FETCH_MS: AtomicU32 = AtomicU32::new(0);
+/// The AFE stages running (bit 0: VAD, bit 1: AEC).
+static STAGES_ON: AtomicU8 = AtomicU8::new(0);
+/// The speech thread is this late fetching from the AFE: something is wrong.
+const FETCH_STALL_MS: u32 = 2000;
+
+fn now_ms() -> u32 {
+    // SAFETY: plain timer query.
+    (unsafe { esp_idf_svc::sys::esp_timer_get_time() } / 1000) as u32
+}
+
+/// The speech thread fetched a frame.
+fn fetched() {
+    LAST_FETCH_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+/// The speech thread heard the wake word.
+fn heard_wake_word() {
+    WAKE_WORDS.fetch_add(1, Ordering::Relaxed);
+    LAST_WAKE_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+/// The audio pipeline's state, for the web page.
+pub fn health() -> serde_json::Value {
+    let now = now_ms();
+    let last = *LAST_MINUTE.lock().expect("levels lock");
+    let wake = LAST_WAKE_MS.load(Ordering::Relaxed);
+    let stages = STAGES_ON.load(Ordering::Relaxed);
+    serde_json::json!({
+        "last_minute": last.map(|(peak, rms, floor, overflows)| serde_json::json!({
+            "mic_peak": peak, "mic_rms": rms, "noise_floor": floor, "overflows": overflows,
+        })),
+        "ms_since_afe_fetch": now.saturating_sub(LAST_FETCH_MS.load(Ordering::Relaxed)),
+        "wake_words": WAKE_WORDS.load(Ordering::Relaxed),
+        "s_since_wake_word": (wake != 0).then(|| now.saturating_sub(wake) / 1000),
+        "vad": stages & STAGE_VAD != 0,
+        "aec": stages & STAGE_AEC != 0,
+        "capture": format!("{:?}", capture_mode()),
+    })
+}
+
 // The Xtensa backend fails ("Undefined temporary symbol") on some atomic read-modify-write
 // operations (`swap`, `fetch_max`), so these use compare-exchange, which it handles.
 
@@ -135,6 +181,7 @@ fn capture(codec: &Codec, afe: &Afe) {
     let mut feed = Vec::with_capacity(afe.feed_samples() * 2);
     let mut levels = Levels::default();
     let mut failures = 0u32;
+    let mut stall_logged = false;
     // Overflows before this point are from init, when nothing was reading yet.
     let overflows_at_start = rx_overflows();
 
@@ -154,6 +201,13 @@ fn capture(codec: &Codec, afe: &Afe) {
             ref_in.push(frame[1]);
         }
         levels.add(&mic_in, &ref_in, rx_overflows() - overflows_at_start);
+        let since_fetch = now_ms().saturating_sub(LAST_FETCH_MS.load(Ordering::Relaxed));
+        if since_fetch > FETCH_STALL_MS && LAST_FETCH_MS.load(Ordering::Relaxed) != 0 && !stall_logged {
+            log::error!("the speech thread hasn't fetched audio for {since_fetch} ms: wake words can't be heard");
+            stall_logged = true;
+        } else if since_fetch <= FETCH_STALL_MS {
+            stall_logged = false;
+        }
         let peak = mic_in.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         raise_peak(u32::from(peak));
         mic_rs.process(&mic_in, &mut mic_16k);
@@ -173,7 +227,8 @@ fn capture(codec: &Codec, afe: &Afe) {
     }
 }
 
-/// Mic and reference peak/RMS, logged every minute.
+/// Mic and reference peak/RMS, logged every minute, with the mic's noise floor: the quietest
+/// second's RMS, which talking doesn't raise (electrical noise does; it masks the wake word).
 #[derive(Default)]
 struct Levels {
     started: Option<Instant>,
@@ -181,6 +236,9 @@ struct Levels {
     ref_peak: i16,
     mic_sq: f64,
     count: usize,
+    second_sq: f64,
+    second_count: usize,
+    floor: Option<f64>,
 }
 
 impl Levels {
@@ -190,14 +248,25 @@ impl Levels {
             self.mic_peak = self.mic_peak.max(m.saturating_abs());
             self.ref_peak = self.ref_peak.max(r.saturating_abs());
             self.mic_sq += f64::from(m) * f64::from(m);
+            self.second_sq += f64::from(m) * f64::from(m);
         }
         self.count += mic.len();
+        self.second_count += mic.len();
+        if self.second_count >= SAMPLE_RATE as usize {
+            let rms = (self.second_sq / self.second_count as f64).sqrt();
+            self.floor = Some(self.floor.map_or(rms, |f| f.min(rms)));
+            self.second_sq = 0.0;
+            self.second_count = 0;
+        }
         if started.elapsed() >= Duration::from_secs(60) {
             let rms = (self.mic_sq / self.count.max(1) as f64).sqrt();
+            *LAST_MINUTE.lock().expect("levels lock") =
+                Some((self.mic_peak, rms as u32, self.floor.unwrap_or(0.0) as u32, overflows));
             log::info!(
-                "levels: mic peak {} rms {:.0}, reference peak {} | mic overflows {} | capture stack left {} B",
+                "levels: mic peak {} rms {:.0} floor {:.0}, reference peak {} | mic overflows {} | capture stack left {} B",
                 self.mic_peak,
                 rms,
+                self.floor.unwrap_or(0.0),
                 self.ref_peak,
                 overflows,
                 stack_left()
