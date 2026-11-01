@@ -1,0 +1,472 @@
+//! Charts: one to three series of numbers as lines, filled areas or bars, with x labels under
+//! their points, a y axis (a chosen or a rounded automatic range) and optional value labels.
+
+use serde::{Deserialize, Serialize};
+
+use super::style::Color;
+use super::{MAX_CHART_POINTS, WidgetId};
+
+pub const MAX_SERIES: usize = 3;
+/// Bytes per x label and per series name.
+pub const MAX_LABEL: usize = 24;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartStyle {
+    #[default]
+    Line,
+    /// A line with the area under it filled.
+    Area,
+    Bars,
+}
+
+/// The plot's height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartHeight {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl ChartHeight {
+    pub fn pixels(self) -> u32 {
+        match self {
+            Self::Small => 72,
+            Self::Medium => 120,
+            Self::Large => 180,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Series {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub points: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+}
+
+/// A validated chart: 1–[`MAX_SERIES`] series of the same length (2–[`MAX_CHART_POINTS`]),
+/// labels one per point or none, and a y range with `min < max` when given.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawChart", into = "RawChart")]
+pub struct Chart {
+    pub id: Option<WidgetId>,
+    /// The caption above the plot.
+    pub label: Option<String>,
+    pub style: ChartStyle,
+    pub series: Vec<Series>,
+    /// One per point, or empty.
+    pub labels: Vec<String>,
+    pub y_min: Option<f32>,
+    pub y_max: Option<f32>,
+    /// Appended to the axis's numbers ("°", "%").
+    pub unit: Option<String>,
+    pub grid: bool,
+    /// Each point's value written at it.
+    pub values: bool,
+    pub height: ChartHeight,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// The JSON the agent writes: `points` (one series) or `series`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RawChart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<WidgetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default)]
+    style: ChartStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    points: Option<Vec<f32>>,
+    /// With `points`: the line's or bars' colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    series: Option<Vec<Series>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    y_min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    y_max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    grid: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    values: bool,
+    #[serde(default)]
+    height: ChartHeight,
+}
+
+impl TryFrom<RawChart> for Chart {
+    type Error = String;
+    fn try_from(raw: RawChart) -> Result<Self, String> {
+        let series = match (raw.points, raw.series) {
+            (Some(points), None) => vec![Series { name: None, points, color: raw.color }],
+            (None, Some(_)) if raw.color.is_some() => return Err("color: give each series its own color".into()),
+            (None, Some(series)) => series,
+            (Some(_), Some(_)) => return Err("give points (one series) or series, not both".into()),
+            (None, None) => return Err("points: a chart needs points (or series)".into()),
+        };
+        if series.is_empty() || series.len() > MAX_SERIES {
+            return Err(format!("series: 1–{MAX_SERIES} series"));
+        }
+        let count = series[0].points.len();
+        for (i, s) in series.iter().enumerate() {
+            let at = if series.len() == 1 { "points".to_owned() } else { format!("series[{i}].points") };
+            if !(2..=MAX_CHART_POINTS).contains(&s.points.len()) {
+                return Err(format!("{at}: must have 2–{MAX_CHART_POINTS} values"));
+            }
+            if s.points.len() != count {
+                return Err(format!("{at}: every series needs the same number of points ({count})"));
+            }
+            if s.points.iter().any(|p| !p.is_finite()) {
+                return Err(format!("{at}: must all be numbers"));
+            }
+            if s.name.as_ref().is_some_and(|n| n.len() > MAX_LABEL) {
+                return Err(format!("series[{i}].name: at most {MAX_LABEL} bytes"));
+            }
+        }
+        if !raw.labels.is_empty() && raw.labels.len() != count {
+            return Err(format!("labels: one per point ({count}), got {}", raw.labels.len()));
+        }
+        if let Some(i) = raw.labels.iter().position(|l| l.len() > MAX_LABEL) {
+            return Err(format!("labels[{i}]: at most {MAX_LABEL} bytes"));
+        }
+        for (name, v) in [("y_min", raw.y_min), ("y_max", raw.y_max)] {
+            if v.is_some_and(|v| !v.is_finite()) {
+                return Err(format!("{name}: must be a number"));
+            }
+        }
+        if let (Some(lo), Some(hi)) = (raw.y_min, raw.y_max)
+            && lo >= hi
+        {
+            return Err("y_max: must be above y_min".into());
+        }
+        Ok(Chart {
+            id: raw.id,
+            label: raw.label,
+            style: raw.style,
+            series,
+            labels: raw.labels,
+            y_min: raw.y_min,
+            y_max: raw.y_max,
+            unit: raw.unit,
+            grid: raw.grid,
+            values: raw.values,
+            height: raw.height,
+        })
+    }
+}
+
+impl From<Chart> for RawChart {
+    fn from(c: Chart) -> Self {
+        let plain = c.series.len() == 1 && c.series[0].name.is_none();
+        let (points, color, series) = if plain {
+            let only = c.series.into_iter().next().expect("one");
+            (Some(only.points), only.color, None)
+        } else {
+            (None, None, Some(c.series))
+        };
+        RawChart {
+            id: c.id,
+            label: c.label,
+            style: c.style,
+            points,
+            color,
+            series,
+            labels: c.labels,
+            y_min: c.y_min,
+            y_max: c.y_max,
+            unit: c.unit,
+            grid: c.grid,
+            values: c.values,
+            height: c.height,
+        }
+    }
+}
+
+impl Chart {
+    pub fn point_count(&self) -> usize {
+        self.series[0].points.len()
+    }
+
+    pub(super) fn text_len(&self) -> usize {
+        self.label.as_ref().map_or(0, String::len)
+            + self.unit.as_ref().map_or(0, String::len)
+            + self.labels.iter().map(String::len).sum::<usize>()
+            + self.series.iter().filter_map(|s| s.name.as_ref()).map(String::len).sum::<usize>()
+    }
+
+    /// Points outside a given `y_min`..`y_max` (drawn cut off at the edge).
+    pub fn points_outside(&self) -> usize {
+        let (lo, hi) = (self.y_min.unwrap_or(f32::MIN), self.y_max.unwrap_or(f32::MAX));
+        self.series.iter().flat_map(|s| &s.points).filter(|&&p| p < lo || p > hi).count()
+    }
+}
+
+/// Estimated width of `text` at 14 px (Noto Sans runs about 0.55 em a character).
+pub fn small_text_width(text: &str) -> f32 {
+    text.chars().count() as f32 * 14.0 * 0.55
+}
+
+/// Space kept free above and below the plotted range (half a tick label).
+const INSET_Y: f32 = 8.0;
+/// Space kept free left and right of the first and last point of a line.
+const INSET_X: f32 = 6.0;
+/// Between x labels.
+const LABEL_GAP: f32 = 6.0;
+/// The card's padding right of the plot (`content_width` in the parent module).
+const CARD_PADDING: f32 = 16.0;
+
+/// Where everything in a chart goes, in pixels, for a card `content_width` wide.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Geometry {
+    /// The y axis: its range and step.
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+    /// Ticks bottom to top: (y within the plot, text).
+    pub ticks: Vec<(f32, String)>,
+    /// The tick column left of the plot.
+    pub axis_width: u32,
+    pub plot_width: u32,
+    pub height: u32,
+    /// Each point's x within the plot (a bar group's centre).
+    pub xs: Vec<f32>,
+    /// Bars: each bar's width (series side by side within a group).
+    pub bar_width: f32,
+    /// Every `label_stride`-th x label is shown.
+    pub label_stride: usize,
+    /// x labels: (left within the plot, width, text).
+    pub labels: Vec<(f32, f32, String)>,
+    /// Value labels: (centre x, top y, text), within the plot.
+    pub values: Vec<(f32, f32, String)>,
+}
+
+impl Geometry {
+    /// The y within the plot for `v` (clamped to the plot).
+    pub fn y(&self, v: f32) -> f32 {
+        let span = (self.height as f32 - 2.0 * INSET_Y).max(1.0);
+        let t = ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0);
+        self.height as f32 - INSET_Y - t * span
+    }
+
+    /// Bar `series` of point `i`: (left, width) within the plot.
+    pub fn bar(&self, i: usize, series: usize, of: usize) -> (f32, f32) {
+        let group = self.bar_width * of as f32;
+        (self.xs[i] - group / 2.0 + series as f32 * self.bar_width, self.bar_width)
+    }
+}
+
+/// The smallest of 1, 2 and 5 times a power of ten that is at least `raw`.
+fn nice_step(raw: f32) -> f32 {
+    let raw = raw.max(f32::MIN_POSITIVE);
+    let power = 10f32.powf(raw.log10().floor());
+    [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * power).find(|&s| s >= raw * 0.999).unwrap_or(10.0 * power)
+}
+
+/// A rounded axis range for data in `lo..=hi` (`include_zero` for bars), honouring a given
+/// `y_min`/`y_max`: (min, max, step) with about four steps.
+pub fn nice_range(lo: f32, hi: f32, include_zero: bool, y_min: Option<f32>, y_max: Option<f32>) -> (f32, f32, f32) {
+    let (mut lo, mut hi) = if include_zero { (lo.min(0.0), hi.max(0.0)) } else { (lo, hi) };
+    if let Some(m) = y_min {
+        lo = m;
+    }
+    if let Some(m) = y_max {
+        hi = m;
+    }
+    if hi <= lo {
+        let pad = if lo == 0.0 { 1.0 } else { lo.abs() * 0.1 };
+        (lo, hi) = (lo - pad, lo + pad);
+    }
+    let step = nice_step((hi - lo) / 4.0);
+    let min = y_min.unwrap_or((lo / step).floor() * step);
+    let max = y_max.unwrap_or((hi / step).ceil() * step);
+    (min, max, step)
+}
+
+/// Decimals that show `step` exactly (0 for whole steps).
+fn decimals(step: f32) -> usize {
+    if step >= 1.0 { 0 } else { (-step.log10().floor()) as usize }
+}
+
+/// A number as an axis or value label: `decimals` places, no "-0", then `unit`.
+pub fn number_text(v: f32, decimals: usize, unit: &str) -> String {
+    let mut text = format!("{v:.decimals$}");
+    if text.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') {
+        text = text.trim_start_matches('-').to_owned();
+    }
+    format!("{text}{unit}")
+}
+
+impl Chart {
+    /// The layout for a card `content_width` wide.
+    pub fn geometry(&self, content_width: u32) -> Geometry {
+        let all = self.series.iter().flat_map(|s| s.points.iter().copied());
+        let (lo, hi) = all.fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        let bars = self.style == ChartStyle::Bars;
+        let (min, max, step) = nice_range(lo, hi, bars, self.y_min, self.y_max);
+        let unit = self.unit.as_deref().unwrap_or("");
+        let places = decimals(step);
+        let height = self.height.pixels();
+
+        let mut tick_values = Vec::new();
+        let mut v = (min / step).ceil() * step;
+        while v <= max + step * 0.001 && tick_values.len() < 8 {
+            tick_values.push(v);
+            v += step;
+        }
+        let tick_texts: Vec<String> = tick_values.iter().map(|&v| number_text(v, places, unit)).collect();
+        let axis_width = tick_texts.iter().map(|t| small_text_width(t)).fold(0.0, f32::max).ceil() as u32 + 8;
+        let plot_width = content_width.saturating_sub(axis_width).max(40);
+        let n = self.point_count();
+        let w = plot_width as f32;
+
+        let (xs, spacing): (Vec<f32>, f32) = if bars {
+            let slot = w / n as f32;
+            ((0..n).map(|i| (i as f32 + 0.5) * slot).collect(), slot)
+        } else {
+            let spacing = (w - 2.0 * INSET_X) / (n - 1) as f32;
+            ((0..n).map(|i| INSET_X + i as f32 * spacing).collect(), spacing)
+        };
+        let bar_width = if bars { (spacing * 0.7 / self.series.len() as f32).max(2.0) } else { 0.0 };
+
+        let widest = self.labels.iter().map(|l| small_text_width(l)).fold(0.0, f32::max) + LABEL_GAP;
+        let label_stride = if self.labels.is_empty() { 1 } else { (widest / spacing).ceil().max(1.0) as usize };
+        // A label may run into the card's padding past the plot's right edge, and into the
+        // axis column on the left.
+        let box_width = (spacing * label_stride as f32).max(widest);
+        let labels = self
+            .labels
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % label_stride == 0)
+            .map(|(i, text)| {
+                // The box is the label's whole slot (so it never elides needlessly); only the text
+                // in its middle must stay on the card.
+                let centre = xs[i].clamp(widest / 2.0 - axis_width as f32, w + CARD_PADDING - widest / 2.0);
+                (centre - box_width / 2.0, box_width, text.clone())
+            })
+            .collect();
+
+        let mut geometry = Geometry {
+            min,
+            max,
+            step,
+            ticks: Vec::new(),
+            axis_width,
+            plot_width,
+            height,
+            xs,
+            bar_width,
+            label_stride,
+            labels,
+            values: Vec::new(),
+        };
+        geometry.ticks = tick_values.iter().zip(tick_texts).map(|(&v, t)| (geometry.y(v), t)).collect();
+        if self.values {
+            let value_places = places.max(usize::from(self.series.iter().flat_map(|s| &s.points).any(|p| p.fract() != 0.0)));
+            for (s, series) in self.series.iter().enumerate() {
+                for (i, &p) in series.points.iter().enumerate().filter(|(i, _)| i % label_stride == 0) {
+                    let x = if bars {
+                        let (left, width) = geometry.bar(i, s, self.series.len());
+                        left + width / 2.0
+                    } else {
+                        geometry.xs[i]
+                    };
+                    let top = if bars && p < 0.0 { geometry.y(p) + 2.0 } else { geometry.y(p) - 18.0 };
+                    geometry.values.push((x, top.max(0.0), number_text(p, value_places.min(2), "")));
+                }
+            }
+        }
+        geometry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chart(json: &str) -> Chart {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn ranges_are_rounded() {
+        assert_eq!(nice_range(0.0, 9.3, false, None, None), (0.0, 10.0, 5.0));
+        assert_eq!(nice_range(46.0, 75.0, false, None, None), (40.0, 80.0, 10.0));
+        assert_eq!(nice_range(46.0, 75.0, true, None, None), (0.0, 80.0, 20.0));
+        assert_eq!(nice_range(-3.0, 2.0, true, None, None), (-4.0, 2.0, 2.0));
+        assert_eq!(nice_range(5.0, 5.0, false, None, None), (4.5, 5.5, 0.5));
+        assert_eq!(nice_range(46.0, 75.0, false, Some(30.0), Some(90.0)), (30.0, 90.0, 20.0));
+        assert_eq!(number_text(-0.0, 0, "°"), "0°");
+        assert_eq!(number_text(2.5, 1, "%"), "2.5%");
+    }
+
+    #[test]
+    fn labels_sit_under_their_points() {
+        let c = chart(r#"{"style":"bars","points":[63,65,71,75,74],"labels":["Sun","Mon","Tue","Wed","Thu"],"unit":"°"}"#);
+        let g = c.geometry(744);
+        assert_eq!(g.label_stride, 1);
+        for ((left, width, _), x) in g.labels.iter().zip(&g.xs) {
+            assert!((left + width / 2.0 - x).abs() < 0.01, "label centred on its bar");
+        }
+        assert_eq!(g.ticks.first().map(|t| t.1.as_str()), Some("0°"));
+        assert_eq!(g.ticks.last().map(|t| t.1.as_str()), Some("80°"));
+        assert!(g.ticks[0].0 > g.ticks[1].0, "ticks run bottom to top");
+        assert_eq!(g.axis_width + g.plot_width, 744);
+    }
+
+    #[test]
+    fn crowded_labels_are_thinned() {
+        let points: Vec<String> = (0..24).map(|i| i.to_string()).collect();
+        let labels: Vec<String> = (0..24).map(|i| format!("\"{i:02}:00\"")).collect();
+        let c = chart(&format!(r#"{{"points":[{}],"labels":[{}]}}"#, points.join(","), labels.join(",")));
+        let g = c.geometry(153);
+        assert!(g.label_stride > 1);
+        assert_eq!(g.labels.len(), 24usize.div_ceil(g.label_stride));
+        let g = c.geometry(744);
+        assert!(g.label_stride <= 2, "{}", g.label_stride);
+    }
+
+    #[test]
+    fn series_and_shorthand() {
+        let c = chart(r#"{"series":[{"name":"High","points":[1,2]},{"name":"Low","points":[0,1],"color":"info"}]}"#);
+        assert_eq!(c.series.len(), 2);
+        let back: Chart = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(serde_json::to_value(chart(r#"{"points":[1,2]}"#)).unwrap()["points"], serde_json::json!([1.0, 2.0]));
+        let err = |json: &str| serde_json::from_str::<Chart>(json).unwrap_err().to_string();
+        assert!(err(r#"{"points":[1,2],"series":[]}"#).contains("not both"));
+        assert!(err(r#"{"series":[{"points":[1,2]},{"points":[1]}]}"#).contains("series[1].points"));
+        assert!(err(r#"{"points":[1,2],"labels":["a"]}"#).contains("one per point"));
+        assert!(err(r#"{"points":[1,2],"y_min":5,"y_max":5}"#).contains("above y_min"));
+        assert!(err(r#"{"label":"x"}"#).contains("needs points"));
+    }
+
+    #[test]
+    fn bars_group_series_within_their_slot() {
+        let c = chart(r#"{"style":"bars","series":[{"points":[1,2,3]},{"points":[3,2,1]}]}"#);
+        let g = c.geometry(300);
+        let slot = g.plot_width as f32 / 3.0;
+        let (left0, w) = g.bar(1, 0, 2);
+        let (left1, _) = g.bar(1, 1, 2);
+        assert!(left0 >= slot && left1 + w <= 2.0 * slot);
+        assert!((left0 + w - left1).abs() < 0.01, "side by side");
+    }
+}

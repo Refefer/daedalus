@@ -27,6 +27,12 @@ pub const ALL: &[(&str, &str)] = &[
     ("transcript", "the transcript sheet, swiped up"),
     ("demo", "every widget kind"),
     ("demo-light", "every widget kind (light theme)"),
+    ("widgets-charts", "charts: bars with labels and values, two named series, an area with a set range"),
+    ("widgets-charts-light", "the charts in the light theme"),
+    ("widgets-tables", "tables: columns with a header, striped; key/value; centred titles"),
+    ("widgets-tiles", "a week of tiles and an agenda"),
+    ("widgets-gauges", "gauges, chips, a divider and a stat with a trend line"),
+    ("widgets-hex", "custom colours allowed (the same scene off shows tones)"),
     ("offline", "no network, low battery"),
     ("settings-display", "settings: display"),
     ("settings-time", "settings: time"),
@@ -88,6 +94,38 @@ const PINNED: &str = r#"{"keep":"home","cards":[
 /// What a weather program drew (2026-10-31): four narrow cards, then a chart below.
 const LIVE_NARROW: &str = r#"{"title":"Washington DC","cards":[{"span":1,"title":"Today","widgets":[{"type":"icon","name":"cloud","label":"Overcast"},{"type":"stat","label":"High / Low","value":"63° / 46°"},{"type":"stat","label":"Rain","value":"1","unit":"%"}]},{"span":1,"title":"11/01/2026","widgets":[{"type":"icon","name":"cloud","label":"Overcast"},{"type":"stat","label":"High / Low","value":"64° / 46°"},{"type":"stat","label":"Rain","value":"3","unit":"%"}]},{"span":1,"title":"11/02/2026","widgets":[{"type":"icon","name":"cloud","label":"Overcast"},{"type":"stat","label":"High / Low","value":"63° / 47°"},{"type":"stat","label":"Rain","value":"2","unit":"%"}]},{"span":1,"title":"11/03/2026","widgets":[{"type":"icon","name":"cloud","label":"Overcast"},{"type":"stat","label":"High / Low","value":"71° / 52°"},{"type":"stat","label":"Rain","value":"0","unit":"%"}]},{"title":"7-day outlook","widgets":[{"type":"chart","label":"Highs °F","points":[63,64,63,71,68,60,58]}]}]}"#;
 
+const WIDGETS_CHARTS: &str = r#"{"title":"Charts","cards":[
+  {"span":2,"title":"Highs this week","widgets":[{"type":"chart","style":"bars","points":[63,65,71,75,74],"labels":["Sun","Mon","Tue","Wed","Thu"],"y_min":40,"unit":"°","values":true}]},
+  {"span":2,"title":"Temperature","title_align":"center","widgets":[{"type":"chart","series":[{"name":"High","points":[63,65,71,75,74]},{"name":"Low","points":[46,45,46,56,62],"color":"info"}],"labels":["Sun","Mon","Tue","Wed","Thu"],"unit":"°"}]},
+  {"span":4,"widgets":[{"type":"chart","label":"Energy today (kWh)","style":"area","height":"small","points":[0.2,0.1,0.1,0.3,0.9,1.4,1.1,0.8,0.7,1.6,2.1,1.2],"labels":["0","2","4","6","8","10","12","14","16","18","20","22"],"y_min":0,"y_max":2.5,"color":"warn"}]}]}"#;
+
+const WIDGETS_TABLES: &str = r#"{"title":"Tables","cards":[
+  {"span":3,"title":"Forecast","title_align":"center","widgets":[{"type":"table","columns":[{"label":"Day"},{"label":"Sky"},{"label":"High"},{"label":"Low"},{"label":"Rain"}],
+    "rows":[["Sunday","Overcast","62°","46°","1%"],["Monday","Overcast","65°","45°","3%"],["Tuesday","Fog","71°","46°","0%"],["Wednesday","Showers","75°","56°","60%"]],"striped":true}]},
+  {"span":1,"title":"Sun","title_align":"end","widgets":[{"type":"table","rows":[["Rise","6:58"],["Set","5:12"],["Day","10h 14m"]]}]},
+  {"span":4,"widgets":[{"type":"text","text":"Centred text, in the warn tone.","align":"center","color":"warn"}]}]}"#;
+
+const WIDGETS_TILES: &str = r#"{"title":"Week","cards":[
+  {"span":4,"title":"This week","title_align":"center","widgets":[{"type":"tiles","tiles":[
+    {"label":"Sun","icon":"cloud","value":"62°","detail":"46°"},{"label":"Mon","icon":"cloud","value":"65°","detail":"45°"},
+    {"label":"Tue","icon":"wind","value":"71°","detail":"46°"},{"label":"Wed","icon":"rain","value":"75°","detail":"56°","color":"info"},
+    {"label":"Thu","icon":"sun","value":"74°","detail":"62°","color":"warn"},{"label":"Fri","icon":"storm","value":"68°","detail":"55°","color":"danger"},
+    {"label":"Sat","icon":"sun","value":"70°","detail":"52°","color":"warn"}]}]},
+  {"span":2,"title":"Today","widgets":[{"type":"agenda","events":[
+    {"time":"8:00","title":"Gym","state":"past"},{"time":"9:30","end":"10:00","title":"Standup","detail":"Room 2","state":"now"},
+    {"time":"13:00","title":"Lunch with Sam","state":"next","color":"good"}]}]},
+  {"span":2,"title":"Rooms","widgets":[{"type":"tiles","tiles":[{"label":"Kitchen","value":"21°"},{"label":"Office","value":"19°","color":"info"},{"label":"Garage","value":"8°","color":"danger"}]}]}]}"#;
+
+const WIDGETS_GAUGES: &str = r#"{"title":"Gauges","cards":[
+  {"span":1,"title":"CPU","title_align":"center","widgets":[{"type":"gauge","value":42,"unit":"%"}]},
+  {"span":1,"title":"Humidity","title_align":"center","widgets":[{"type":"gauge","value":71,"unit":"%","color":"info","label":"Indoor"}]},
+  {"span":2,"title":"Server","widgets":[{"type":"stat","label":"Requests / min","value":"1,284","trend":"up","color":"good","points":[3,4,4,6,5,7,9,8,11,12]},
+    {"type":"divider","label":"Tags"},{"type":"chips","chips":["home",{"text":"urgent","color":"danger"},{"text":"waiting","color":"warn"},{"text":"done","color":"good"},"later","groceries"]}]}]}"#;
+
+const WIDGETS_HEX: &str = r##"{"title":"Colours","cards":[
+  {"span":2,"title":"Custom","widgets":[{"type":"stat","label":"Orange","value":"42","color":"#ff8000"},{"type":"progress","label":"Purple","value":0.6,"color":"#9b59b6"}]},
+  {"span":2,"title":"Chart","widgets":[{"type":"chart","style":"bars","series":[{"name":"Pink","points":[3,5,4],"color":"#ff4f9a"},{"name":"Teal","points":[2,4,6],"color":"#00a39b"}],"labels":["A","B","C"]}]}]}"##;
+
 const LIVE_CALENDAR: &str = r#"{"title":"Today","cards":[
   {"span":2,"title":"Today","widgets":[{"type":"list","items":[{"text":"Standup","detail":"09:00"},{"text":"Dentist","detail":"15:30"},{"text":"Dinner with Sam","detail":"19:00"}]}]}]}"#;
 
@@ -147,6 +185,20 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             placement: voice_core::live::Placement::Card,
             scene: scene(LIVE_CALENDAR),
         }),
+        "widgets-charts" => app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS))),
+        "widgets-charts-light" => {
+            light(app);
+            app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS)));
+        }
+        "widgets-tables" => app.handle(UiEvent::Scene(scene(WIDGETS_TABLES))),
+        "widgets-tiles" => app.handle(UiEvent::Scene(scene(WIDGETS_TILES))),
+        "widgets-gauges" => app.handle(UiEvent::Scene(scene(WIDGETS_GAUGES))),
+        "widgets-hex" => {
+            let mut s = settings();
+            s.display.custom_colors = true;
+            app.handle(UiEvent::Settings(Box::new(s)));
+            app.handle(UiEvent::Scene(scene(WIDGETS_HEX)));
+        }
         "live-narrow" => app.handle(UiEvent::LiveScene {
             id: "weekly-weather".into(),
             placement: voice_core::live::Placement::Home,

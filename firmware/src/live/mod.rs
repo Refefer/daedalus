@@ -292,11 +292,16 @@ fn preview_now(draft: Draft) -> String {
         Some(e) => format!("The test round failed: {e}"),
     };
     match &report.scene {
-        Some(scene) => out.push_str(&format!(
-            "\nIt rendered {} card(s){}.",
-            scene.cards().len(),
-            scene.title().map(|t| format!(" titled \"{t}\"")).unwrap_or_default()
-        )),
+        Some(scene) => {
+            out.push_str(&format!(
+                "\nIt rendered {} card(s){}.",
+                scene.cards().len(),
+                scene.title().map(|t| format!(" titled \"{t}\"")).unwrap_or_default()
+            ));
+            for note in scene.notes(crate::settings::current().display.custom_colors) {
+                out.push_str(&format!("\nNote: {note}."));
+            }
+        }
         None if report.error.is_none() => out.push_str("\nrender() returned null: nothing would show."),
         None => {}
     }

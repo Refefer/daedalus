@@ -51,6 +51,23 @@ A program defines `render(ctx, state)` and returns a scene, the same JSON as `ui
 
 `ctx` holds `now`, `today`, `weekday`, `hour`, `minute`, `clock_24h` and `first_run`.
 
+The scene can use every widget `ui_show` has (see `crates/w7c-ui/README.md`). The ones made for
+programs:
+
+- **A week or a few places side by side:** one `tiles` widget in a span-4 card:
+  `{"type":"tiles","tiles":[{"label":"Mon","icon":"sun","value":"63°","detail":"46°"}, ...]}` (2–7).
+- **Numbers over time:** a `chart` with one label per point, drawn under it, and an axis range:
+  `{"type":"chart","style":"bars","points":[63,65,71],"labels":["Sun","Mon","Tue"],"y_min":40,"unit":"°","values":true}`;
+  up to three named `series` (`{"name":"High","points":[...],"color":"danger"}`) share the axes.
+- **A day's calendar:** `agenda` events `{time, end, title, detail, state}` with `state` past,
+  now or next, worked out from `ctx`.
+- **Several values a row:** a `table` with `columns` (`[{"label":"Day"},{"label":"High"}]`).
+
+Colours are theme tones (`accent`, `good`, `warn`, `danger`, `info`, `neutral`); `#rrggbb` is
+drawn only when the owner allows custom colours. The test round's report adds a `Note:` line
+for anything the device had to change: labels thinned, colours replaced, points outside the
+axis range.
+
 ## Running
 
 Programs live on the memory card (`/sdcard/w7c/live-<id>.json`, `.state.json`, `.log`) and run

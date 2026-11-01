@@ -19,6 +19,8 @@ export global Theme {
     out property <color> speaking: dark ? #f2a65a : #c46a12;
     out property <color> danger: dark ? #ff7a6e : #c8372b;
     out property <color> good: dark ? #7fd18b : #2f8f3e;
+    out property <color> warn: dark ? #f2c14e : #a87800;
+    out property <color> info: dark ? #6aa8ff : #2f6fd1;
     out property <color> scrim: dark ? #000000a0 : #00000060;
 
     // Type scale (px). 14 small/meta, 18 body, 24 large, 32 title, 48 numbers, 112 clock.
@@ -34,4 +36,14 @@ export global Theme {
     out property <length> pad: 16px;
     out property <length> bar-height: 40px;
     out property <length> line-height: 56px;
+}
+
+// The colours scenes name (voice_core::scene::Tone), as w7c_ui::scene_view encodes them.
+export global Tones {
+    // -2: the context's own colour (`fallback`); -1: `custom`; 0..5: accent, good, warn, danger,
+    // info, neutral.
+    public pure function pick(tone: int, custom: color, fallback: color) -> color {
+        return tone == -1 ? custom : tone == 0 ? Theme.accent : tone == 1 ? Theme.good : tone == 2 ? Theme.warn
+            : tone == 3 ? Theme.danger : tone == 4 ? Theme.info : tone == 5 ? Theme.text-dim : fallback;
+    }
 }

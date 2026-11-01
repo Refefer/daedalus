@@ -153,6 +153,8 @@ pub struct App {
     ticker: slint::Timer,
     /// Bumped whenever the controller changes what the canvas shows (see [`CanvasView`]).
     canvas_generation: Cell<u32>,
+    /// The (dark theme, custom colours) the scene was last drawn with.
+    drawn_style: Cell<Option<(bool, bool)>>,
 }
 
 /// Where the canvas is on the screen and how far its content is scrolled: a platform that
@@ -215,6 +217,7 @@ impl App {
             off_by_agent: Cell::new(false),
             ticker: slint::Timer::default(),
             canvas_generation: Cell::new(0),
+            drawn_style: Cell::new(None),
         });
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
         app.connect();
@@ -336,6 +339,7 @@ impl App {
                 *self.settings.borrow_mut() = *settings;
                 self.shown_minute.set(None);
                 self.apply_settings();
+                self.restyle();
                 self.tick();
             }
             UiEvent::Setup(setup) => self.apply_setup(setup),
@@ -539,9 +543,41 @@ impl App {
     fn render_scene(&self) {
         self.canvas_changed();
         *self.canvas.borrow_mut() = self.compose_canvas();
-        let rows = self.with_scene(|scene| scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut()));
+        let style = self.scene_style();
+        self.drawn_style.set(Some((self.window.global::<Theme>().get_dark(), style.custom_colors)));
+        let rows = self.with_scene(|scene| scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut(), &style));
         self.window.set_rows(rows);
         self.show_screens();
+    }
+
+    /// Colours for the scene: the setting, and the theme's colours for images.
+    fn scene_style(&self) -> scene_view::Style {
+        let theme = self.window.global::<Theme>();
+        let rgb = |c: slint::Color| [c.red(), c.green(), c.blue()];
+        scene_view::Style {
+            custom_colors: self.settings.borrow().display.custom_colors,
+            palette: crate::chart::Palette {
+                tones: [
+                    rgb(theme.get_accent()),
+                    rgb(theme.get_good()),
+                    rgb(theme.get_warn()),
+                    rgb(theme.get_danger()),
+                    rgb(theme.get_info()),
+                    rgb(theme.get_text_dim()),
+                ],
+                line: rgb(theme.get_line()),
+                track: rgb(theme.get_surface_high()),
+            },
+        }
+    }
+
+    /// Redraws the scene when the theme or the colour setting changed since it was drawn
+    /// (charts and gauges are images in the theme's colours).
+    fn restyle(&self) {
+        let now = (self.window.global::<Theme>().get_dark(), self.settings.borrow().display.custom_colors);
+        if self.drawn_style.get().is_some_and(|drawn| drawn != now) {
+            self.render_scene();
+        }
     }
 
     fn canvas_changed(&self) {
@@ -833,6 +869,7 @@ impl App {
                 let theme = if i == 1 { ThemeChoice::Light } else { ThemeChoice::Dark };
                 app.change(Change::Theme, |s| s.display.theme = theme);
                 app.window.global::<Theme>().set_dark(theme == ThemeChoice::Dark);
+                app.restyle();
             }
         });
         let weak = Rc::downgrade(self);

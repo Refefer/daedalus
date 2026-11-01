@@ -865,6 +865,9 @@ pub struct Display {
     pub theme: Theme,
     pub sleep_after: SleepAfter,
     pub night: NightMode,
+    /// The assistant may colour widgets with any `#rrggbb`; otherwise only theme tones (see
+    /// `scene::Color::resolve`).
+    pub custom_colors: bool,
 }
 
 impl Default for Display {
@@ -874,6 +877,7 @@ impl Default for Display {
             theme: Theme::default(),
             sleep_after: SleepAfter::default(),
             night: NightMode::default(),
+            custom_colors: false,
         }
     }
 }

@@ -314,8 +314,9 @@ fn post_scene(req: &mut Request) -> Result<()> {
     }
     match voice_core::scene::Scene::parse(&body) {
         Ok(scene) => {
+            let notes = scene.notes(crate::settings::current().display.custom_colors);
             UiHandle.send(UiEvent::Scene(Box::new(scene)));
-            req.json(200, &json!({ "ok": true }))
+            req.json(200, &json!({ "ok": true, "notes": notes }))
         }
         Err(e) => req.json(400, &json!({ "error": e.to_string() })),
     }

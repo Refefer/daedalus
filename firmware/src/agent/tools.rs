@@ -92,7 +92,7 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
             "ui_show",
             "Show cards on the screen: lists, numbers, timers, charts, QR codes, buttons. Replaces what the \
              assistant showed before. Keep the spoken reply short when the screen holds the details.",
-            scene::schema(),
+            scene::schema(crate::settings::current().display.custom_colors),
         ),
         function_tool(
             "ui_update",
@@ -458,8 +458,9 @@ impl Agent {
                         } else {
                             self.scene = Some(scene.clone());
                         }
+                        let notes = scene.notes(crate::settings::current().display.custom_colors);
                         self.ui.send(UiEvent::Scene(Box::new(scene)));
-                        ToolResult::ok("shown")
+                        ToolResult::ok(with_notes("shown", &notes))
                     }
                     Err(e) => ToolResult::error(format!("{e}. {}", scene::EXAMPLES)),
                 }
@@ -471,8 +472,9 @@ impl Agent {
                 match in_overlay {
                     Some(Ok(())) => {
                         let scene = self.scene.clone().expect("checked");
+                        let notes = scene.notes(crate::settings::current().display.custom_colors);
                         self.ui.send(UiEvent::Scene(Box::new(scene)));
-                        ToolResult::ok("updated")
+                        ToolResult::ok(with_notes("updated", &notes))
                     }
                     _ => match self.home.update(id, fields) {
                         Ok(()) => {
@@ -480,7 +482,7 @@ impl Agent {
                             if self.scene.is_none() {
                                 self.ui.send(UiEvent::Scene(Box::new(self.home.clone())));
                             }
-                            ToolResult::ok("updated")
+                            ToolResult::ok(with_notes("updated", &self.home.notes(crate::settings::current().display.custom_colors)))
                         }
                         Err(e) => ToolResult::error(match in_overlay {
                             Some(Err(overlay_error)) if !overlay_error.starts_with("id:") => overlay_error,
@@ -943,3 +945,12 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
     }
 }
 
+
+/// A scene tool's result with what the agent should know about how it was drawn.
+fn with_notes(done: &str, notes: &[String]) -> String {
+    if notes.is_empty() {
+        done.to_owned()
+    } else {
+        format!("{done}. Note: {}.", notes.join("; "))
+    }
+}

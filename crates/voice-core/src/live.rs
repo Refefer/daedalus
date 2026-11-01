@@ -372,14 +372,33 @@ The program defines function render(ctx, state) and returns a scene, the same JS
 - log(...) for the report; save(state) keeps a small object (2 KB) for the next run.
 Throw an Error with a short message when something is wrong; the screen then keeps the last good result.
 
+Pick widgets that fit the data, and let the device do the layout:
+- A week or a few places side by side: one "tiles" widget ({label, icon, value, detail, color} per tile, up to 7) in a span-4 card, not one card per day.
+- Numbers over time: "chart" with "labels" (one per point, drawn under it), a sensible "y_min"/"y_max" and "unit" ("°", "%"); "style" line, area or bars; up to 3 named "series" for highs and lows; "values": true writes each value.
+- A day's events: "agenda" ({time, end, title, detail, state: past|now|next}); compute state from ctx.
+- Rows with several values: "table" with "columns" ([{label, align}]) and rows of cells; figures align right by themselves.
+- One reading against a range: "gauge"; tags: "chips"; a separator: "divider"; a stat can carry "points" for a small trend line.
+- Cards take "title_align" (start, center, end); text, stat, icon and tiles take "align". Colours are theme tones: accent, good, warn, danger, info, neutral (custom #rrggbb only if the report doesn't say they're off).
+The report's "Note:" lines say what the device had to change (labels thinned, colours replaced, points cut off): fix those.
+
 live_preview takes {name, purpose (one sentence: what it shows and does), every_minutes, level ("restricted" unless agent() is needed), fetch_hosts: [hosts], llm_per_hour, script}. Prefer an API (json) over a page, and plain code over ask().
 
 Example, a calendar card:
 function render(ctx) {
   const r = tool("gcal__list_events", { date: ctx.today });
   const events = (r.json && r.json.events) || [];
-  const items = events.map((e) => (e.start || "").slice(11, 16) + "  " + e.summary);
-  return { title: "Today", cards: [{ span: 2, title: "Today", widgets: [{ type: "list", items: items.length ? items : ["Nothing today"] }] }] };
+  const now = ctx.now.slice(11, 16);
+  let nextMarked = false;
+  const rows = events.slice(0, 12).map((e) => {
+    const start = (e.start || "").slice(11, 16), end = (e.end || "").slice(11, 16);
+    let state;
+    if (end && end <= now) state = "past";
+    else if (start && start <= now) state = "now";
+    else if (!nextMarked) { state = "next"; nextMarked = true; }
+    return { time: start || "All day", end, title: e.summary, detail: e.location, state };
+  });
+  const widgets = rows.length ? [{ type: "agenda", events: rows }] : [{ type: "text", text: "Nothing today", align: "center" }];
+  return { title: "Today", cards: [{ span: 2, title: "Today", widgets }] };
 }
 
 Example, a recipe every hour from an API, remembering what was shown:

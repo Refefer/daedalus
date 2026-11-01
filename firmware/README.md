@@ -174,9 +174,14 @@ speak the text for its own microphone to hear, which tests recordings and the no
   Reminders on the lists screen (✕ cancels). One missed while the device was off goes off once
   when it's back. Timers stay for up to 24 hours (and don't survive a restart).
 - **Agent tools:** volume, brightness, theme, screen off, device status, timers, and the screen
-  itself (`ui_show`/`ui_update`/`ui_clear`: cards of lists, numbers, charts, countdowns, QR codes,
-  buttons). A scene pinned with `keep: home` becomes the idle screen and survives reboots.
-- **Settings:** brightness, theme, screen sleep, volume, time zone and 12/24-hour clock, Wi-Fi
+  itself (`ui_show`/`ui_update`/`ui_clear`: cards of lists, numbers, tables, charts with axes
+  and labels, tiles, agendas, gauges, chips, countdowns, QR codes, buttons; see
+  `../crates/w7c-ui/README.md`). The tool's reply notes what the device changed (custom colours
+  shown as tones, chart labels thinned). A scene pinned with `keep: home` becomes the idle screen
+  and survives reboots. The prompt names the live programs on screen, so "make the highs red"
+  goes to `live_edit`.
+- **Settings:** brightness, theme, screen sleep, whether the assistant may use custom colours
+  (web page: Display; off, it uses the theme's tones), volume, time zone and 12/24-hour clock, Wi-Fi
   networks (forget, or add one through the setup hotspot), assistant endpoint (read-only), the
   web page, about.
 - **Recording:** "Computer, record this meeting" (the `recording_start` tool), the notes button in

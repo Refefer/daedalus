@@ -255,6 +255,12 @@ pub const SCHEMA: &[Field] = &[
                 ]),
                 "During these hours an idle screen turns off instead of dimming; a touch wakes it",
             ),
+            helped(
+                "custom_colors",
+                "Let the assistant use any colour",
+                Kind::Bool,
+                "Off: widgets use the theme's colours (accent, good, warn, danger, info, neutral), which read well in both themes",
+            ),
         ]),
     ),
     field("audio", "Audio", Kind::Object(&[field("volume", "Volume", int(0, 100, "%"))])),

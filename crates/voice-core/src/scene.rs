@@ -10,6 +10,16 @@
 
 use serde::{Deserialize, Serialize};
 
+mod chart;
+mod parts;
+mod style;
+mod table;
+
+pub use chart::{Chart, ChartHeight, ChartStyle, Geometry, MAX_SERIES, Series, number_text, small_text_width};
+pub use parts::{Chip, Event, EventState, MAX_CHIPS, MAX_EVENTS, MAX_TILES, MIN_TILES, Tile};
+pub use style::{Align, Color, Resolved, Tone};
+pub use table::{Column, MAX_COLUMNS, Table, TableLayout, is_numeric};
+
 pub const COLUMNS: u8 = 4;
 pub const MAX_CARDS: usize = 8;
 pub const MAX_WIDGETS: usize = 40;
@@ -19,6 +29,10 @@ pub const MAX_LIST_ITEMS: usize = 20;
 pub const MAX_TABLE_ROWS: usize = 12;
 pub const MAX_CHART_POINTS: usize = 64;
 pub const MAX_COUNTDOWN_SECONDS: u32 = 7 * 24 * 3600;
+/// A stat's trend line.
+pub const MAX_SPARK_POINTS: usize = 32;
+/// Charts drawn [`ChartHeight::Large`] per scene (each is a large image in memory).
+pub const MAX_LARGE_CHARTS: usize = 2;
 
 /// How long a scene stays up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,14 +130,6 @@ pub enum Trend {
     Up,
     Down,
     Flat,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChartStyle {
-    #[default]
-    Line,
-    Bars,
 }
 
 /// Built-in icons (the firmware embeds one image per name).
@@ -276,6 +282,10 @@ pub enum Widget {
         text: String,
         #[serde(default)]
         size: TextSize,
+        #[serde(default)]
+        align: Align,
+        #[serde(default)]
+        color: Option<Color>,
     },
     /// A headline number.
     Stat {
@@ -288,6 +298,14 @@ pub enum Widget {
         unit: Option<String>,
         #[serde(default)]
         trend: Option<Trend>,
+        #[serde(default)]
+        align: Align,
+        /// Colours the value.
+        #[serde(default)]
+        color: Option<Color>,
+        /// A small trend line under the value.
+        #[serde(default)]
+        points: Option<Vec<f32>>,
     },
     List {
         #[serde(default)]
@@ -296,12 +314,7 @@ pub enum Widget {
         #[serde(default)]
         checkable: bool,
     },
-    /// Key/value rows.
-    Table {
-        #[serde(default)]
-        id: Option<WidgetId>,
-        rows: Vec<[String; 2]>,
-    },
+    Table(Table),
     Progress {
         #[serde(default)]
         id: Option<WidgetId>,
@@ -310,16 +323,10 @@ pub enum Widget {
         value: f32,
         #[serde(default = "one")]
         max: f32,
+        #[serde(default)]
+        color: Option<Color>,
     },
-    Chart {
-        #[serde(default)]
-        id: Option<WidgetId>,
-        #[serde(default)]
-        label: Option<String>,
-        #[serde(default)]
-        style: ChartStyle,
-        points: Vec<f32>,
-    },
+    Chart(Chart),
     /// Counts down on the device from when the scene is shown.
     Countdown {
         #[serde(default)]
@@ -334,6 +341,10 @@ pub enum Widget {
         name: IconName,
         #[serde(default)]
         label: Option<String>,
+        #[serde(default)]
+        align: Align,
+        #[serde(default)]
+        color: Option<Color>,
     },
     Qr {
         #[serde(default)]
@@ -368,6 +379,47 @@ pub enum Widget {
         #[serde(default)]
         action: Option<Action>,
     },
+    /// Equal columns side by side: a week of weather, rooms, scores.
+    Tiles {
+        #[serde(default)]
+        id: Option<WidgetId>,
+        tiles: Vec<Tile>,
+    },
+    /// Events in time order: a day's calendar.
+    Agenda {
+        #[serde(default)]
+        id: Option<WidgetId>,
+        events: Vec<Event>,
+    },
+    /// A ring filled from min to max.
+    Gauge {
+        #[serde(default)]
+        id: Option<WidgetId>,
+        #[serde(default)]
+        label: Option<String>,
+        value: f32,
+        #[serde(default)]
+        min: f32,
+        #[serde(default = "one_hundred")]
+        max: f32,
+        #[serde(default)]
+        unit: Option<String>,
+        #[serde(default)]
+        color: Option<Color>,
+    },
+    /// Tags in a row, wrapping.
+    Chips {
+        #[serde(default)]
+        id: Option<WidgetId>,
+        chips: Vec<Chip>,
+    },
+    /// A line between widgets, with an optional caption.
+    Divider {
+        #[serde(default)]
+        id: Option<WidgetId>,
+        #[serde(default)]
+        label: Option<String>,
+    },
 }
 
 impl Widget {
@@ -377,15 +429,36 @@ impl Widget {
             | Self::Text { id, .. }
             | Self::Stat { id, .. }
             | Self::List { id, .. }
-            | Self::Table { id, .. }
+            | Self::Table(Table { id, .. })
             | Self::Progress { id, .. }
-            | Self::Chart { id, .. }
+            | Self::Chart(Chart { id, .. })
             | Self::Countdown { id, .. }
             | Self::Icon { id, .. }
             | Self::Qr { id, .. }
             | Self::Button { id, .. }
             | Self::Toggle { id, .. }
-            | Self::Slider { id, .. } => id.as_ref(),
+            | Self::Slider { id, .. }
+            | Self::Tiles { id, .. }
+            | Self::Agenda { id, .. }
+            | Self::Gauge { id, .. }
+            | Self::Chips { id, .. }
+            | Self::Divider { id, .. } => id.as_ref(),
+        }
+    }
+
+    /// The colours it uses.
+    fn colors(&self) -> Vec<Color> {
+        match self {
+            Self::Text { color, .. }
+            | Self::Stat { color, .. }
+            | Self::Progress { color, .. }
+            | Self::Icon { color, .. }
+            | Self::Gauge { color, .. } => color.iter().copied().collect(),
+            Self::Chart(chart) => chart.series.iter().filter_map(|s| s.color).collect(),
+            Self::Tiles { tiles, .. } => tiles.iter().filter_map(|t| t.color).collect(),
+            Self::Agenda { events, .. } => events.iter().filter_map(|e| e.color).collect(),
+            Self::Chips { chips, .. } => chips.iter().filter_map(|c| c.color).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -402,8 +475,14 @@ impl Widget {
             Self::List { items, .. } if items.is_empty() || items.len() > MAX_LIST_ITEMS => {
                 Err(("items", format!("must have 1–{MAX_LIST_ITEMS} entries")))
             }
-            Self::Table { rows, .. } if rows.is_empty() || rows.len() > MAX_TABLE_ROWS => {
-                Err(("rows", format!("must have 1–{MAX_TABLE_ROWS} rows")))
+            Self::Stat { points: Some(points), .. } => {
+                if !(2..=MAX_SPARK_POINTS).contains(&points.len()) {
+                    Err(("points", format!("must have 2–{MAX_SPARK_POINTS} values")))
+                } else if points.iter().any(|p| !p.is_finite()) {
+                    Err(("points", "must all be numbers".into()))
+                } else {
+                    Ok(())
+                }
             }
             Self::Progress { value, max, .. } => {
                 finite("value", *value)?;
@@ -412,15 +491,6 @@ impl Widget {
                     Err(("max", "must be above 0".into()))
                 } else if !(0.0..=*max).contains(value) {
                     Err(("value", format!("must be between 0 and max ({max})")))
-                } else {
-                    Ok(())
-                }
-            }
-            Self::Chart { points, .. } => {
-                if !(2..=MAX_CHART_POINTS).contains(&points.len()) {
-                    Err(("points", format!("must have 2–{MAX_CHART_POINTS} values")))
-                } else if points.iter().any(|p| !p.is_finite()) {
-                    Err(("points", "must all be numbers".into()))
                 } else {
                     Ok(())
                 }
@@ -447,6 +517,21 @@ impl Widget {
                     Ok(())
                 }
             }
+            Self::Tiles { tiles, .. } if !(MIN_TILES..=MAX_TILES).contains(&tiles.len()) => {
+                Err(("tiles", format!("must have {MIN_TILES}–{MAX_TILES} tiles")))
+            }
+            Self::Agenda { events, .. } if events.is_empty() || events.len() > MAX_EVENTS => {
+                Err(("events", format!("must have 1–{MAX_EVENTS} events (show the next ones)")))
+            }
+            Self::Chips { chips, .. } if chips.is_empty() || chips.len() > MAX_CHIPS => {
+                Err(("chips", format!("must have 1–{MAX_CHIPS} chips")))
+            }
+            Self::Gauge { value, min, max, .. } => {
+                finite("value", *value)?;
+                finite("min", *min)?;
+                finite("max", *max)?;
+                if min >= max { Err(("max", "must be above min".into())) } else { Ok(()) }
+            }
             Self::Button {
                 action: Action::Tool(t),
                 ..
@@ -471,11 +556,16 @@ impl Widget {
                 .iter()
                 .map(|i| i.text().len() + i.detail().map_or(0, str::len))
                 .sum(),
-            Self::Table { rows, .. } => rows.iter().map(|[k, v]| k.len() + v.len()).sum(),
+            Self::Table(table) => table.text_len(),
+            Self::Chart(chart) => chart.text_len(),
             Self::Progress { label, .. }
-            | Self::Chart { label, .. }
             | Self::Countdown { label, .. }
-            | Self::Icon { label, .. } => opt(label),
+            | Self::Icon { label, .. }
+            | Self::Divider { label, .. } => opt(label),
+            Self::Gauge { label, unit, .. } => opt(label) + opt(unit),
+            Self::Tiles { tiles, .. } => tiles.iter().map(Tile::text_len).sum(),
+            Self::Agenda { events, .. } => events.iter().map(Event::text_len).sum(),
+            Self::Chips { chips, .. } => chips.iter().map(|c| c.text.len()).sum(),
             Self::Qr { payload, label, .. } => payload.len() + opt(label),
             Self::Button { label, .. }
             | Self::Toggle { label, .. }
@@ -491,6 +581,8 @@ pub struct Card {
     pub span: Span,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub title_align: Align,
     pub widgets: Vec<Widget>,
 }
 
@@ -584,6 +676,14 @@ impl Scene {
                     ids.push(id);
                 }
             }
+        }
+        let large = cards
+            .iter()
+            .flat_map(|c| &c.widgets)
+            .filter(|w| matches!(w, Widget::Chart(c) if c.height == ChartHeight::Large))
+            .count();
+        if large > MAX_LARGE_CHARTS {
+            return Err(format!("at most {MAX_LARGE_CHARTS} large charts in a scene"));
         }
         if text > MAX_TEXT_BYTES {
             return Err(format!(
@@ -695,12 +795,72 @@ impl Scene {
             cards: vec![Card {
                 span: Span::FULL,
                 title: None,
+                title_align: Align::default(),
                 widgets: vec![Widget::Clock {
                     id: None,
                     date: true,
                 }],
             }],
         }
+    }
+
+    /// What the agent should know about how this scene is drawn: custom colours shown as tones,
+    /// chart points cut off by the y range, labels or tiles too crowded for their card.
+    pub fn notes(&self, custom_colors: bool) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !custom_colors {
+            let mut shown: Vec<String> = Vec::new();
+            for color in self.cards.iter().flat_map(|c| &c.widgets).flat_map(Widget::colors) {
+                if let Color::Rgb(_) = color
+                    && let Resolved::Tone(tone) = color.resolve(false)
+                {
+                    let line = format!("{} as {}", String::from(color), tone.name());
+                    if !shown.contains(&line) {
+                        shown.push(line);
+                    }
+                }
+            }
+            if !shown.is_empty() {
+                notes.push(format!(
+                    "custom colours are off in the device's settings, so theme tones were used ({}); use accent, good, warn, danger, info or neutral",
+                    shown.join(", ")
+                ));
+            }
+        }
+        for placement in self.rows().into_iter().flatten() {
+            let card = &self.cards[placement.card];
+            let width = content_width(placement.span);
+            for (w, widget) in card.widgets.iter().enumerate() {
+                let at = format!("cards[{}].widgets[{w}]", placement.card);
+                match widget {
+                    Widget::Chart(chart) => {
+                        let outside = chart.points_outside();
+                        if outside > 0 {
+                            notes.push(format!("{at}: {outside} points are outside y_min..y_max and are cut off at the edge"));
+                        }
+                        let geometry = chart.geometry(width);
+                        if geometry.label_stride > 1 {
+                            notes.push(format!(
+                                "{at}: the labels don't all fit, so every {} is shown; use shorter labels or a wider card",
+                                ordinal(geometry.label_stride)
+                            ));
+                        }
+                    }
+                    Widget::Tiles { tiles, .. } if width / tiles.len() as u32 <= MIN_TILE_WIDTH => {
+                        notes.push(format!(
+                            "{at}: {} tiles are cramped in a {}-column card; use a wider span or fewer tiles",
+                            tiles.len(),
+                            placement.span
+                        ));
+                    }
+                    Widget::Gauge { value, min, max, .. } if value < min || value > max => {
+                        notes.push(format!("{at}: value {value} is outside {min}..{max}; the ring shows it at the end"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        notes
     }
 
     /// The default home with its clock at half width, leaving room beside it for live cards.
@@ -711,11 +871,42 @@ impl Scene {
     }
 }
 
+/// The canvas grid (`ui/canvas.slint` and `ui/theme.slint` in w7c-ui): an 800 px canvas in four
+/// columns with 12 px gaps, cards padded by 16 px.
+const CANVAS_WIDTH: u32 = 800;
+const GAP: u32 = 12;
+const CARD_PADDING: u32 = 16;
+/// Narrower tiles can't show a figure legibly.
+const MIN_TILE_WIDTH: u32 = 56;
+
+/// The width inside a card spanning `span` columns.
+pub fn content_width(span: u8) -> u32 {
+    let span = u32::from(span.clamp(1, COLUMNS));
+    let column = (CANVAS_WIDTH - 5 * GAP) / 4;
+    column * span + GAP * (span - 1) - 2 * CARD_PADDING
+}
+
+fn ordinal(n: usize) -> String {
+    match n {
+        2 => "second".into(),
+        3 => "third".into(),
+        n => format!("{n}th"),
+    }
+}
+
 /// JSON Schema for one widget: every field any widget kind takes, so servers that constrain
-/// tool arguments to the schema still let the model write them.
-fn widget_schema() -> serde_json::Value {
+/// tool arguments to the schema still let the model write them. `custom_colors`: whether
+/// `#rrggbb` colours are drawn (otherwise only tones are offered).
+fn widget_schema(custom_colors: bool) -> serde_json::Value {
     use serde_json::json;
     let icons: Vec<serde_json::Value> = IconName::ALL.iter().map(|n| serde_json::to_value(n).expect("icon names")).collect();
+    let tones: Vec<&str> = Tone::ALL.iter().map(|t| t.name()).collect();
+    let color = if custom_colors {
+        json!({ "type": "string", "description": format!("A theme tone ({}) or #rrggbb.", tones.join(", ")) })
+    } else {
+        json!({ "type": "string", "enum": tones, "description": "A theme tone; reads well in light and dark themes." })
+    };
+    let align = json!({ "type": "string", "enum": ["start", "center", "end"] });
     let action = json!({
         "type": "object",
         "description": "{\"say\": text} acts as if the user said it; {\"tool\": name, \"args\": {...}, \"value_arg\": name} calls a tool, passing a toggle or slider value as value_arg.",
@@ -726,57 +917,132 @@ fn widget_schema() -> serde_json::Value {
             "value_arg": { "type": "string" }
         }
     });
+    let points = json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": MAX_CHART_POINTS });
+    let tiles = json!({
+        "type": "array",
+        "minItems": MIN_TILES,
+        "maxItems": MAX_TILES,
+        "items": {
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" },
+                "icon": { "type": "string", "enum": icons },
+                "value": { "type": ["string", "number"] },
+                "detail": { "type": "string" },
+                "color": color
+            },
+            "required": ["label"]
+        }
+    });
+    let events = json!({
+        "type": "array",
+        "maxItems": MAX_EVENTS,
+        "items": {
+            "type": "object",
+            "properties": {
+                "time": { "type": "string", "description": "As it should read: \"9:30\", \"All day\"." },
+                "end": { "type": "string" },
+                "title": { "type": "string" },
+                "detail": { "type": "string" },
+                "state": { "type": "string", "enum": ["past", "now", "next"], "description": "past is dimmed; now is highlighted." },
+                "color": color
+            },
+            "required": ["time", "title"]
+        }
+    });
+    let chips = json!({
+        "type": "array",
+        "maxItems": MAX_CHIPS,
+        "items": { "type": "object", "properties": { "text": { "type": "string" }, "color": color }, "required": ["text"] },
+        "description": "chips: short tags; a plain string works too."
+    });
+    let series = json!({
+        "type": "array",
+        "maxItems": MAX_SERIES,
+        "items": { "type": "object", "properties": { "name": { "type": "string" }, "points": points, "color": color }, "required": ["points"] },
+        "description": "chart: up to 3 series of the same length instead of points; named series get a legend."
+    });
+    let rows = json!({
+        "type": "array",
+        "maxItems": MAX_TABLE_ROWS,
+        "items": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_COLUMNS },
+        "description": "table: [[cell, ...], ...]. Without columns, two cells a row read as key/value."
+    });
+    let columns = json!({
+        "type": "array",
+        "maxItems": MAX_COLUMNS,
+        "items": { "type": "object", "properties": { "label": { "type": "string" }, "align": align } },
+        "description": "table: header labels; numbers align to the end unless align says otherwise."
+    });
+    let items = json!({
+        "type": "array",
+        "maxItems": MAX_LIST_ITEMS,
+        "items": { "type": "string" },
+        "description": "list: the entries, e.g. [\"milk\", \"eggs\"]."
+    });
     json!({
         "type": "object",
-        "description": "Fields by type: clock {date?}; text {text, size?}; stat {label, value, unit?, trend?}; \
-            list {items, checkable?}; table {rows}; progress {label?, value, max?}; chart {label?, style?, points}; \
-            countdown {label?, seconds}; icon {name, label?}; qr {payload, label?}; button {label, action}; \
-            toggle {label, on, action?}; slider {label, value, min?, max?, action?}.",
+        "description": "Fields by type: clock {date?}; text {text, size?, align?, color?}; \
+            stat {label, value, unit?, trend?, align?, color?, points? (a small trend line)}; \
+            list {items, checkable?}; table {rows, columns?, striped?}; progress {label?, value, max?, color?}; \
+            chart {label?, style?, points | series, labels?, y_min?, y_max?, unit?, grid?, values?, height?}; \
+            countdown {label?, seconds}; icon {name, label?, align?, color?}; qr {payload, label?}; \
+            button {label, action}; toggle {label, on, action?}; slider {label, value, min?, max?, action?}; \
+            tiles {tiles} (equal columns, e.g. a week's forecast); agenda {events} (a day's calendar); \
+            gauge {value, min?, max?, label?, unit?, color?}; chips {chips} (tags); divider {label?}.",
         "properties": {
             "type": {
                 "type": "string",
-                "enum": ["clock", "text", "stat", "list", "table", "progress", "chart", "countdown", "icon", "qr", "button", "toggle", "slider"]
+                "enum": ["clock", "text", "stat", "list", "table", "progress", "chart", "countdown", "icon", "qr", "button", "toggle", "slider", "tiles", "agenda", "gauge", "chips", "divider"]
             },
             "id": { "type": "string", "description": "a-z, 0-9, _ and -; lets ui_update change this widget later." },
             "text": { "type": "string" },
             "size": { "type": "string", "enum": ["small", "body", "large", "huge"] },
-            "label": { "type": "string" },
-            "value": { "type": ["number", "string"], "description": "stat: the figure; progress: 0..max; slider: min..max." },
-            "unit": { "type": "string" },
+            "align": align,
+            "color": color,
+            "label": { "type": "string", "description": "The caption (chart, progress, gauge, icon, ...)." },
+            "value": { "type": ["number", "string"], "description": "stat: the figure; progress: 0..max; slider: min..max; gauge: min..max." },
+            "unit": { "type": "string", "description": "stat and gauge: after the figure; chart: after the axis numbers (\"°\", \"%\")." },
             "trend": { "type": "string", "enum": ["up", "down", "flat"] },
-            "items": {
-                "type": "array",
-                "maxItems": MAX_LIST_ITEMS,
-                "items": { "type": "string" },
-                "description": "list: the entries, e.g. [\"milk\", \"eggs\"]."
-            },
+            "items": items,
             "checkable": { "type": "boolean" },
-            "rows": {
-                "type": "array",
-                "maxItems": MAX_TABLE_ROWS,
-                "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
-                "description": "[[key, value], ...]"
-            },
+            "rows": rows,
+            "columns": columns,
+            "striped": { "type": "boolean" },
             "max": { "type": "number" },
             "min": { "type": "number" },
-            "style": { "type": "string", "enum": ["line", "bars"] },
-            "points": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": MAX_CHART_POINTS },
+            "style": { "type": "string", "enum": ["line", "area", "bars"] },
+            "points": points,
+            "series": series,
+            "labels": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "chart: one x label per point, drawn under it (e.g. [\"Mon\", \"Tue\"])."
+            },
+            "y_min": { "type": "number", "description": "chart: bottom of the axis (default: rounded from the data; bars start at 0)." },
+            "y_max": { "type": "number", "description": "chart: top of the axis." },
+            "grid": { "type": "boolean", "description": "chart: horizontal grid lines (default true)." },
+            "values": { "type": "boolean", "description": "chart: write each value at its point or bar." },
+            "height": { "type": "string", "enum": ["small", "medium", "large"] },
             "seconds": { "type": "integer", "minimum": 1, "maximum": MAX_COUNTDOWN_SECONDS },
             "name": { "type": "string", "enum": icons },
             "payload": { "type": "string", "description": "QR code content, e.g. a URL." },
             "on": { "type": "boolean" },
             "date": { "type": "boolean" },
-            "action": action
+            "action": action,
+            "tiles": tiles,
+            "events": events,
+            "chips": chips
         },
         "required": ["type"]
     })
 }
 
 /// Appended to `ui_show` errors so the model's next try has a pattern to follow.
-pub const EXAMPLES: &str = r#"Examples: {"type":"list","id":"shopping","items":["milk","eggs"],"checkable":true}; {"type":"stat","label":"High","value":"16","unit":"°C"}; {"type":"text","text":"Rain after 6 pm."}; {"type":"countdown","label":"Tea","seconds":300}."#;
+pub const EXAMPLES: &str = r#"Examples: {"type":"list","id":"shopping","items":["milk","eggs"],"checkable":true}; {"type":"stat","label":"High","value":"16","unit":"°C","color":"warn"}; {"type":"text","text":"Rain after 6 pm.","align":"center"}; {"type":"countdown","label":"Tea","seconds":300}; {"type":"chart","style":"bars","points":[63,65,71],"labels":["Sun","Mon","Tue"],"y_min":40,"unit":"°","values":true}; {"type":"table","columns":[{"label":"Day"},{"label":"High"},{"label":"Low"}],"rows":[["Mon","63°","46°"]]}; {"type":"tiles","tiles":[{"label":"Mon","icon":"sun","value":"63°","detail":"46°"},{"label":"Tue","icon":"rain","value":"58°"}]}; {"type":"agenda","events":[{"time":"9:30","title":"Standup","state":"now"}]}."#;
 
 /// JSON Schema for the scene the agent passes to its `ui_show` tool.
-pub fn schema() -> serde_json::Value {
+pub fn schema(custom_colors: bool) -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -796,7 +1062,8 @@ pub fn schema() -> serde_json::Value {
                     "properties": {
                         "span": { "type": "integer", "minimum": 1, "maximum": COLUMNS, "description": "Columns, default 4." },
                         "title": { "type": "string" },
-                        "widgets": { "type": "array", "minItems": 1, "items": widget_schema() }
+                        "title_align": { "type": "string", "enum": ["start", "center", "end"], "description": "Default start." },
+                        "widgets": { "type": "array", "minItems": 1, "items": widget_schema(custom_colors) }
                     },
                     "required": ["widgets"]
                 }
@@ -813,6 +1080,11 @@ fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D:
         serde_json::Value::Number(n) => Ok(n.to_string()),
         other => Err(serde::de::Error::custom(format!("expected a string or number, got {other}"))),
     }
+}
+
+/// An optional figure, as [`string_or_number`].
+fn opt_string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    string_or_number(d).map(Some)
 }
 
 #[cfg(test)]
@@ -935,17 +1207,101 @@ mod tests {
 
     #[test]
     fn the_schema_names_every_field_the_parser_reads() {
-        let props = schema()["properties"]["cards"]["items"]["properties"]["widgets"]["items"]["properties"].clone();
+        let props = schema(false)["properties"]["cards"]["items"]["properties"]["widgets"]["items"]["properties"].clone();
         for field in ["items", "rows", "points", "seconds", "payload", "action", "label", "value", "text"] {
             assert!(props.get(field).is_some(), "{field}");
         }
+    }
+
+    /// Every widget kind with every field set.
+    const EVERYTHING: &str = r##"{"cards":[
+        {"span":2,"title":"Week","title_align":"center","widgets":[
+            {"type":"text","id":"t","text":"Hi","size":"large","align":"center","color":"warn"},
+            {"type":"stat","label":"High","value":63,"unit":"°","trend":"up","align":"end","color":"#ff8000","points":[1,2,3]},
+            {"type":"chart","label":"Highs","style":"bars","series":[{"name":"High","points":[63,65],"color":"accent"},{"name":"Low","points":[46,50],"color":"info"}],
+             "labels":["Mon","Tue"],"y_min":30,"y_max":90,"unit":"°","grid":false,"values":true,"height":"large"},
+            {"type":"table","columns":[{"label":"Day","align":"start"},{"label":"High"}],"rows":[["Mon","63"]],"striped":true},
+            {"type":"progress","label":"Done","value":0.5,"max":1,"color":"good"},
+            {"type":"icon","name":"sun","label":"Sunny","align":"center","color":"warn"}]},
+        {"span":2,"widgets":[
+            {"type":"tiles","tiles":[{"label":"Mon","icon":"sun","value":63,"detail":"46°","color":"warn"},{"label":"Tue","value":"58°"}]},
+            {"type":"agenda","events":[{"time":"9:30","end":"10:00","title":"Standup","detail":"Room 2","state":"now","color":"info"}]},
+            {"type":"gauge","label":"CPU","value":42,"min":0,"max":100,"unit":"%","color":"danger"},
+            {"type":"chips","chips":["home",{"text":"urgent","color":"danger"}]},
+            {"type":"divider","label":"Later"}]}]}"##;
+
+    #[test]
+    fn parses_every_widget_and_field() {
+        let scene = Scene::parse(EVERYTHING).unwrap();
+        assert_eq!(scene.cards()[0].title_align, Align::Center);
+        let Widget::Chart(chart) = &scene.cards()[0].widgets[2] else { panic!() };
+        assert_eq!((chart.series.len(), chart.height, chart.grid), (2, ChartHeight::Large, false));
+        let Widget::Tiles { tiles, .. } = &scene.cards()[1].widgets[0] else { panic!() };
+        assert_eq!(tiles[0].value.as_deref(), Some("63"));
+        let Widget::Chips { chips, .. } = &scene.cards()[1].widgets[3] else { panic!() };
+        assert_eq!((chips[0].text.as_str(), chips[1].color), ("home", Some(Color::Tone(Tone::Danger))));
+        assert_eq!(Scene::parse(&scene.to_json()).unwrap(), scene, "round trip");
+    }
+
+    #[test]
+    fn the_schema_describes_every_field_written() {
+        let scene = Scene::parse(EVERYTHING).unwrap();
+        let full = schema(true);
+        let card_props = &full["properties"]["cards"]["items"]["properties"];
+        let props = &card_props["widgets"]["items"]["properties"];
+        let kinds = props["type"]["enum"].as_array().unwrap();
+        for card in scene.cards() {
+            for key in serde_json::to_value(card).unwrap().as_object().unwrap().keys() {
+                assert!(card_props.get(key).is_some(), "card.{key}");
+            }
+            for widget in &card.widgets {
+                let value = serde_json::to_value(widget).unwrap();
+                assert!(kinds.contains(&value["type"]), "{}", value["type"]);
+                for key in value.as_object().unwrap().keys() {
+                    assert!(props.get(key).is_some(), "{}.{key}", value["type"]);
+                }
+            }
+        }
+        assert_eq!(kinds.len(), 18, "every kind is in EVERYTHING or the clock/list/countdown/qr/button/toggle/slider tests");
+        assert!(schema(false).to_string().contains("\"enum\":[\"accent\""));
+        assert!(!schema(false).to_string().contains("#rrggbb"));
+    }
+
+    #[test]
+    fn notes_explain_what_was_changed() {
+        let scene = Scene::parse(EVERYTHING).unwrap();
+        let notes = scene.notes(false);
+        assert!(notes[0].contains("#ff8000 as warn"), "{notes:?}");
+        assert!(scene.notes(true).iter().all(|n| !n.contains("custom colours")));
+        let outside = Scene::parse(r#"{"cards":[{"span":1,"widgets":[{"type":"chart","points":[1,50,99],"y_max":60},
+            {"type":"tiles","tiles":[{"label":"a"},{"label":"b"},{"label":"c"},{"label":"d"}]},
+            {"type":"gauge","value":120}]},{"span":3,"widgets":[{"type":"text","text":"beside"}]}]}"#).unwrap();
+        let notes = outside.notes(false);
+        assert!(notes.iter().any(|n| n.starts_with("cards[0].widgets[0]: 1 points are outside")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("4 tiles are cramped")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("value 120 is outside")), "{notes:?}");
+    }
+
+    #[test]
+    fn new_widgets_are_checked() {
+        let one = |widget: &str| Scene::parse(&format!(r#"{{"cards":[{{"widgets":[{widget}]}}]}}"#));
+        assert!(one(r#"{"type":"tiles","tiles":[{"label":"a"}]}"#).unwrap_err().contains("2–7 tiles"));
+        assert!(one(r#"{"type":"agenda","events":[]}"#).unwrap_err().contains("1–12 events"));
+        assert!(one(r#"{"type":"gauge","value":1,"min":5,"max":5}"#).unwrap_err().contains("above min"));
+        assert!(one(r#"{"type":"stat","label":"a","value":1,"points":[1]}"#).unwrap_err().contains("2–32"));
+        assert!(one(r#"{"type":"text","text":"a","color":"red"}"#).unwrap_err().contains("isn't a colour"));
+        let big = r#"{"type":"chart","points":[1,2],"height":"large"}"#;
+        assert!(Scene::parse(&format!(r#"{{"cards":[{{"widgets":[{big},{big},{big}]}}]}}"#)).unwrap_err().contains("at most 2 large charts"));
+        // Old shapes still load.
+        assert!(one(r#"{"type":"table","rows":[["a","b"]]}"#).is_ok());
+        assert!(one(r#"{"type":"chart","style":"bars","points":[1,2]}"#).is_ok());
     }
 
     #[test]
     fn round_trips_through_json() {
         let scene = Scene::parse(SHOPPING).unwrap();
         assert_eq!(Scene::parse(&scene.to_json()).unwrap(), scene);
-        assert_eq!(schema()["properties"]["cards"]["maxItems"], 8);
+        assert_eq!(schema(false)["properties"]["cards"]["maxItems"], 8);
     }
 
     #[test]

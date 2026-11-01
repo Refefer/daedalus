@@ -2,18 +2,62 @@
 // (row → card → widget) since Slint components can't recurse; every widget kind is one branch
 // of WidgetView, fed from a flat WidgetData struct.
 
-import { Theme } from "theme.slint";
+import { Theme, Tones } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Button, Slider, Switch } from "controls.slint";
 
-export enum WidgetKind { clock, text, stat, list, table, progress, chart, countdown, icon, qr, button, toggle, slider }
+export enum WidgetKind { clock, text, stat, list, table, progress, chart, countdown, icon, qr, button, toggle, slider, tiles, agenda, gauge, chips, divider }
 
-// A list item, or a table row (text = key, detail = value).
+// A list item.
 export struct ItemData {
     text: string,
     detail: string,
     checked: bool,
 }
+
+// Charts: the plot is one image; its text sits at positions computed in Rust
+// (voice_core::scene::Chart::geometry), so labels line up with their points.
+export struct TickData { y: length, text: string }
+export struct XLabelData { x: length, width: length, text: string }
+export struct ValueLabelData { x: length, y: length, text: string }
+// Colours: `tone` as Tones.pick takes it (-2 unset, -1 custom, 0..5 a theme tone).
+export struct LegendData { text: string, tone: int, custom: color }
+export struct ChartData {
+    height: length,
+    axis-width: length,
+    ticks: [TickData],
+    labels: [XLabelData],
+    values: [ValueLabelData],
+    legend: [LegendData],
+}
+
+// Tables: column widths from Rust, so every row lines up. align: 0 start, 1 center, 2 end.
+export struct ColumnData { width: length, align: int, label: string }
+export struct TableRowData { cells: [string] }
+export struct TableData {
+    columns: [ColumnData],
+    rows: [TableRowData],
+    header: bool,
+    striped: bool,
+    // Key/value rows: the first column dim.
+    key-value: bool,
+}
+
+export struct TileData {
+    label: string,
+    // Index into Icons.content, or -1.
+    icon: int,
+    value: string,
+    detail: string,
+    tone: int,
+    custom: color,
+}
+
+// state: 0 none, 1 past, 2 now, 3 next.
+export struct EventData { time: string, end: string, title: string, detail: string, state: int, tone: int, custom: color }
+
+export struct ChipData { text: string, tone: int, custom: color }
+export struct ChipRowData { chips: [ChipData] }
 
 export struct WidgetData {
     kind: WidgetKind,
@@ -35,22 +79,38 @@ export struct WidgetData {
     minimum: float,
     maximum: float,
     on: bool,
-    // chart: a line (an alpha mask in `image`) or bars (heights 0..1).
-    bars: [float],
     // countdown: deadline and length on Clock.now-s.
     end-s: int,
     total-s: int,
-    // icon: index into Icons.content; qr: the code; chart: the line.
+    // icon: index into Icons.content; qr: the code; chart: the plot; gauge: the ring.
     icon: int,
     image: image,
     // clock: show the date.
     date: bool,
     // The card spans two or more columns (the clock picks its size from this).
     wide: bool,
+    // text, stat, icon: 0 start, 1 center, 2 end.
+    align: int,
+    // The widget's colour (see Tones.pick).
+    tone: int,
+    custom: color,
+    // stat: a trend line under the value.
+    spark: image,
+    has-spark: bool,
+    // tiles: each tile's width and value size; agenda: the time column; gauge: the ring.
+    part-width: length,
+    part-size: length,
+    chart: ChartData,
+    table: TableData,
+    tiles: [TileData],
+    events: [EventData],
+    chip-rows: [ChipRowData],
 }
 
 export struct CardData {
     title: string,
+    // 0 start, 1 center, 2 end.
+    title-align: int,
     span: int,
     // The card has a widget that fills it (the clock) rather than stacking from the top.
     fill: bool,
@@ -104,6 +164,13 @@ component WidgetView inherits Rectangle {
     property <length> stat-size: stat-fits(48px) ? 48px : stat-fits(32px) ? 32px : stat-fits(24px) ? 24px : 18px;
     property <length> icon-text-size: 24px * 0.55 * w.text.character-count <= root.width - 68px ? 24px : 18px;
 
+    pure function text-align(a: int) -> TextHorizontalAlignment {
+        return a == 1 ? TextHorizontalAlignment.center : a == 2 ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    }
+    pure function row-align(a: int) -> LayoutAlignment {
+        return a == 1 ? LayoutAlignment.center : a == 2 ? LayoutAlignment.end : LayoutAlignment.start;
+    }
+
     VerticalLayout {
         spacing: 8px;
         alignment: w.kind == WidgetKind.clock ? center : start;
@@ -129,7 +196,8 @@ component WidgetView inherits Rectangle {
             text: w.text;
             font-size: w.size == 0 ? 14px : w.size == 2 ? 24px : w.size == 3 ? 32px : 18px;
             font-weight: w.size == 3 ? 700 : 400;
-            color: w.size == 0 ? Theme.text-dim : Theme.text;
+            color: Tones.pick(w.tone, w.custom, w.size == 0 ? Theme.text-dim : Theme.text);
+            horizontal-alignment: root.text-align(w.align);
             wrap: word-wrap;
         }
 
@@ -137,15 +205,16 @@ component WidgetView inherits Rectangle {
             spacing: 2px;
             Label {
                 text: w.text;
+                horizontal-alignment: root.text-align(w.align);
             }
 
             HorizontalLayout {
                 spacing: 6px;
-                alignment: start;
+                alignment: root.row-align(w.align);
                 Text {
                     text: w.value-text;
                     font-size: root.stat-size;
-                    color: Theme.text;
+                    color: Tones.pick(w.tone, w.custom, Theme.text);
                     vertical-alignment: bottom;
                     overflow: elide;
                 }
@@ -163,6 +232,11 @@ component WidgetView inherits Rectangle {
                     height: 24px;
                     y: parent.height - self.height - 8px;
                 }
+            }
+
+            if w.has-spark: Image {
+                source: w.spark;
+                height: 28px;
             }
         }
 
@@ -209,22 +283,36 @@ component WidgetView inherits Rectangle {
         }
 
         if w.kind == WidgetKind.table: VerticalLayout {
-            spacing: 6px;
-            for row in w.items: HorizontalLayout {
-                spacing: 12px;
-                Label {
-                    text: row.text;
-                    font-size: 18px;
-                    horizontal-stretch: 1;
-                }
-
-                Text {
-                    text: row.detail;
-                    font-size: 18px;
-                    color: Theme.text;
-                    horizontal-alignment: right;
+            spacing: 0;
+            if w.table.header: HorizontalLayout {
+                spacing: 10px;
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-bottom: 4px;
+                for column in w.table.columns: Text {
+                    width: column.width;
+                    text: column.label;
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text-dim;
+                    horizontal-alignment: root.text-align(column.align);
                     overflow: elide;
-                    horizontal-stretch: 1;
+                }
+            }
+            for row[r] in w.table.rows: Rectangle {
+                border-radius: 6px;
+                background: w.table.striped && mod(r, 2) == 0 ? Theme.surface-high : transparent;
+                HorizontalLayout {
+                    spacing: 10px;
+                    padding: 6px;
+                    for cell[c] in row.cells: Text {
+                        width: w.table.columns[c].width;
+                        text: cell;
+                        font-size: 18px;
+                        color: w.table.key-value && c == 0 ? Theme.text-dim : Theme.text;
+                        horizontal-alignment: root.text-align(w.table.columns[c].align);
+                        overflow: elide;
+                    }
                 }
             }
         }
@@ -251,31 +339,81 @@ component WidgetView inherits Rectangle {
                     x: 0;
                     width: parent.width * w.value;
                     border-radius: 5px;
-                    background: Theme.accent;
+                    background: Tones.pick(w.tone, w.custom, Theme.accent);
                 }
             }
         }
 
         if w.kind == WidgetKind.chart: VerticalLayout {
-            spacing: 6px;
+            spacing: 4px;
             if w.text != "": Label {
                 text: w.text;
             }
-            if w.bars.length == 0: Image {
-                height: 96px;
-                source: w.image;
-                colorize: Theme.accent;
-                image-fit: fill;
+            HorizontalLayout {
+                height: w.chart.height;
+                Rectangle {
+                    width: w.chart.axis-width;
+                    for tick in w.chart.ticks: Text {
+                        x: 0;
+                        y: tick.y - 9px;
+                        width: parent.width - 8px;
+                        height: 18px;
+                        text: tick.text;
+                        font-size: 14px;
+                        color: Theme.text-dim;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    Image {
+                        source: w.image;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+                    for value in w.chart.values: Text {
+                        x: value.x - 30px;
+                        y: value.y;
+                        width: 60px;
+                        height: 16px;
+                        text: value.text;
+                        font-size: 14px;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                    }
+                }
             }
-            if w.bars.length > 0: HorizontalLayout {
-                height: 96px;
-                spacing: 4px;
-                for bar in w.bars: Rectangle {
+            if w.chart.labels.length > 0: Rectangle {
+                height: 18px;
+                for label in w.chart.labels: Text {
+                    x: w.chart.axis-width + label.x;
+                    y: 0;
+                    width: label.width;
+                    height: parent.height;
+                    text: label.text;
+                    font-size: 14px;
+                    color: Theme.text-dim;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+            if w.chart.legend.length > 0: HorizontalLayout {
+                spacing: 14px;
+                alignment: start;
+                for item in w.chart.legend: HorizontalLayout {
+                    spacing: 6px;
                     Rectangle {
-                        y: parent.height * (1 - bar);
-                        height: max(2px, parent.height * bar);
-                        border-radius: 3px;
-                        background: Theme.accent;
+                        width: 10px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: Tones.pick(item.tone, item.custom, Theme.accent);
+                        }
+                    }
+                    Label {
+                        text: item.text;
                     }
                 }
             }
@@ -307,10 +445,10 @@ component WidgetView inherits Rectangle {
 
         if w.kind == WidgetKind.icon: HorizontalLayout {
             spacing: 12px;
-            alignment: start;
+            alignment: root.row-align(w.align);
             Image {
                 source: Icons.content(w.icon);
-                colorize: Theme.accent;
+                colorize: Tones.pick(w.tone, w.custom, Theme.accent);
                 width: 56px;
                 height: 56px;
             }
@@ -402,6 +540,177 @@ component WidgetView inherits Rectangle {
                 }
             }
         }
+
+        if w.kind == WidgetKind.tiles: HorizontalLayout {
+            spacing: 8px;
+            for tile in w.tiles: VerticalLayout {
+                width: w.part-width;
+                spacing: 4px;
+                Label {
+                    text: tile.label;
+                    horizontal-alignment: center;
+                }
+                if tile.icon >= 0: HorizontalLayout {
+                    alignment: center;
+                    Image {
+                        source: Icons.content(tile.icon);
+                        colorize: Tones.pick(tile.tone, tile.custom, Theme.accent);
+                        width: w.part-width >= 72px ? 40px : 28px;
+                        height: self.width;
+                    }
+                }
+                if tile.value != "": Text {
+                    text: tile.value;
+                    font-size: w.part-size;
+                    color: Tones.pick(tile.icon >= 0 ? -2 : tile.tone, tile.custom, Theme.text);
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+                if tile.detail != "": Label {
+                    text: tile.detail;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.agenda: VerticalLayout {
+            spacing: 10px;
+            for event in w.events: HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    width: w.part-width;
+                    Text {
+                        text: event.time;
+                        font-size: 14px;
+                        color: event.state == 1 ? Theme.text-faint : Theme.text-dim;
+                    }
+                    if event.end != "": Text {
+                        text: event.end;
+                        font-size: 14px;
+                        color: Theme.text-faint;
+                    }
+                }
+                Rectangle {
+                    width: 4px;
+                    border-radius: 2px;
+                    background: event.state == 1 ? Theme.line : Tones.pick(event.tone, event.custom, Theme.accent);
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: event.title;
+                            font-size: 18px;
+                            color: event.state == 1 ? Theme.text-dim : Theme.text;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if event.state == 2: Rectangle {
+                            width: 44px;
+                            border-radius: 9px;
+                            background: Theme.accent;
+                            Text {
+                                text: "Now";
+                                font-size: 14px;
+                                color: Theme.on-accent;
+                            }
+                        }
+                        if event.state == 3: Label {
+                            text: "Next";
+                            horizontal-stretch: 0;
+                        }
+                    }
+                    if event.detail != "": Label {
+                        text: event.detail;
+                    }
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.gauge: VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: w.part-width;
+                    height: w.part-width;
+                    Image {
+                        source: w.image;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+                    Text {
+                        y: (parent.height - self.height) / 2 - (w.unit != "" ? 6px : 0px);
+                        width: parent.width;
+                        text: w.value-text;
+                        font-size: w.part-size;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                    }
+                    if w.unit != "": Text {
+                        y: parent.height / 2 + w.part-size / 2 - 4px;
+                        width: parent.width;
+                        text: w.unit;
+                        font-size: 14px;
+                        color: Theme.text-dim;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+            if w.text != "": Label {
+                text: w.text;
+                horizontal-alignment: center;
+            }
+        }
+
+        if w.kind == WidgetKind.chips: VerticalLayout {
+            spacing: 6px;
+            for chip-row in w.chip-rows: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for chip in chip-row.chips: Rectangle {
+                    height: 28px;
+                    border-radius: 14px;
+                    background: chip.tone == -2 ? Theme.surface-high : Tones.pick(chip.tone, chip.custom, Theme.accent).with-alpha(22%);
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text {
+                            text: chip.text;
+                            font-size: 14px;
+                            color: Tones.pick(chip.tone, chip.custom, Theme.text);
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        if w.kind == WidgetKind.divider: HorizontalLayout {
+            spacing: 8px;
+            height: 18px;
+            Rectangle {
+                horizontal-stretch: 1;
+                Rectangle {
+                    y: (parent.height - 1px) / 2;
+                    height: 1px;
+                    background: Theme.line;
+                }
+            }
+            if w.text != "": Label {
+                text: w.text;
+                horizontal-stretch: 0;
+            }
+            if w.text != "": Rectangle {
+                horizontal-stretch: 1;
+                Rectangle {
+                    y: (parent.height - 1px) / 2;
+                    height: 1px;
+                    background: Theme.line;
+                }
+            }
+        }
     }
 }
 
@@ -423,6 +732,7 @@ component Card inherits Rectangle {
             font-size: 14px;
             font-weight: 700;
             color: Theme.text-dim;
+            horizontal-alignment: card.title-align == 1 ? TextHorizontalAlignment.center : card.title-align == 2 ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
             overflow: elide;
         }
         for widget in card.widgets: WidgetView {

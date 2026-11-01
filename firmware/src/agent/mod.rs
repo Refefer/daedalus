@@ -865,5 +865,20 @@ fn system_prompt(settings: &Settings) -> String {
             }
         ));
     }
+    let running: Vec<String> = crate::live::list()
+        .into_iter()
+        .filter(|p| p.enabled)
+        .map(|p| {
+            let place = if p.placement == voice_core::live::Placement::Home { "the home screen" } else { "a card on the home screen" };
+            format!("\"{}\" ({place}: {})", p.name, p.purpose)
+        })
+        .collect();
+    if !running.is_empty() {
+        prompt.push_str(&format!(
+            "\n\nLive programs keep these on the screen: {}. To change how one looks or what it shows, call \
+             live_edit with its name; ui_show only puts up a one-off scene and doesn't have the program's data.",
+            running.join("; ")
+        ));
+    }
     prompt
 }
