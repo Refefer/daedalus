@@ -197,6 +197,13 @@ impl Backend for FirmwareBackend {
         agent::send(Request::Stop);
     }
 
+    fn scene_dismissed(&self) {
+        // A question on screen (a confirmation, a test round's buttons) counts as declined.
+        crate::confirm::answer_pending(false);
+        crate::live::dismiss_preview();
+        agent::send(Request::SceneDismissed);
+    }
+
     fn screen_power(&self, power: ScreenPower) {
         log::info!("screen {power:?}");
         // PWM 0 leaves the panel faintly lit (dimmed, still readable); off also switches the

@@ -22,6 +22,8 @@ export struct TimerChip {
 
 export global Status {
     in property <AssistantState> assistant;
+    // While thinking: the tool running, e.g. "Searching for “tides”" (empty: just thinking).
+    in property <string> working;
     // -1: Wi-Fi off or not connected; 0..4 signal bars when connected.
     in property <int> wifi-bars: -1;
     // -1: no battery.
@@ -49,6 +51,9 @@ export global Status {
     callback start-capture(int);
     callback show-notes();
     callback show-lists();
+    // The assistant's scene is up: the Home button shows, and takes it down.
+    in property <bool> scene-shown;
+    callback go-home();
     callback open-settings();
     callback talk();
     callback interrupt();
@@ -119,25 +124,6 @@ export component TopBar inherits Rectangle {
             horizontal-stretch: 0;
         }
 
-        if Status.assistant != AssistantState.idle: HorizontalLayout {
-            spacing: 6px;
-            padding-left: 8px;
-            horizontal-stretch: 0;
-            VerticalLayout {
-                alignment: center;
-                StateDot {
-                    state: Status.assistant;
-                }
-            }
-
-            Text {
-                text: Status.assistant == AssistantState.listening ? "Listening" : Status.assistant == AssistantState.thinking ? "Thinking" : Status.assistant == AssistantState.speaking ? "Speaking" : "Problem";
-                font-size: 14px;
-                color: Theme.text-dim;
-                vertical-alignment: center;
-            }
-        }
-
         for timer in Status.timers: VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
@@ -206,8 +192,31 @@ export component TopBar inherits Rectangle {
             }
         }
 
+        // What the assistant is doing, after the chips and filling the gap before the icons, so
+        // nothing else moves when it appears, changes or goes.
         Rectangle {
-            horizontal-stretch: 1;
+          horizontal-stretch: 1;
+          HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            if Status.assistant != AssistantState.idle: VerticalLayout {
+                alignment: center;
+                StateDot {
+                    state: Status.assistant;
+                }
+            }
+
+            if Status.assistant != AssistantState.idle: Text {
+                text: Status.assistant == AssistantState.listening ? "Listening"
+                    : Status.assistant == AssistantState.thinking ? (Status.working != "" ? Status.working + "…" : "Thinking")
+                    : Status.assistant == AssistantState.speaking ? "Speaking" : "Problem";
+                font-size: 14px;
+                color: Theme.text-dim;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+          }
         }
 
         if Status.battery >= 0: HorizontalLayout {
@@ -235,6 +244,20 @@ export component TopBar inherits Rectangle {
             width: 24px;
             height: 24px;
             y: (parent.height - self.height) / 2;
+        }
+
+        if Status.scene-shown: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.home;
+                tint: Theme.accent;
+                width: 48px;
+                height: 40px;
+                size: 36px;
+                clicked => {
+                    Status.go-home();
+                }
+            }
         }
 
         VerticalLayout {
@@ -332,27 +355,33 @@ export component ConversationLine inherits Rectangle {
         padding-right: 4px;
         spacing: 12px;
 
-        // Listening: a level meter; otherwise who is speaking.
-        if Status.assistant == AssistantState.listening: HorizontalLayout {
-            spacing: 3px;
+        // Listening: a level meter; otherwise who is speaking. A fixed slot, so the line's text
+        // starts at the same place whoever is speaking.
+        Rectangle {
+            width: 72px;
             horizontal-stretch: 0;
-            for i in [0.6, 1.0, 0.8, 0.5] : VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 4px;
-                    height: max(4px, 28px * min(1, Status.mic-level * i * 1.4));
-                    border-radius: 2px;
-                    background: Theme.listening;
+            if Status.assistant == AssistantState.listening: HorizontalLayout {
+                spacing: 3px;
+                alignment: start;
+                for i in [0.6, 1.0, 0.8, 0.5] : VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 4px;
+                        height: max(4px, 28px * min(1, Status.mic-level * i * 1.4));
+                        border-radius: 2px;
+                        background: Theme.listening;
+                    }
                 }
             }
-        }
-        if Status.assistant != AssistantState.listening && Status.line-speaker != Speaker.notice: Text {
-            horizontal-stretch: 0;
-            text: Status.line-speaker == Speaker.user ? "You" : "Assistant";
-            font-size: 14px;
-            font-weight: 700;
-            color: Status.line-speaker == Speaker.user ? Theme.text-dim : Theme.speaking;
-            vertical-alignment: center;
+            if Status.assistant != AssistantState.listening && Status.line-speaker != Speaker.notice: Text {
+                x: 0;
+                width: parent.width;
+                text: Status.line-speaker == Speaker.user ? "You" : "Assistant";
+                font-size: 14px;
+                font-weight: 700;
+                color: Status.line-speaker == Speaker.user ? Theme.text-dim : Theme.speaking;
+                vertical-alignment: center;
+            }
         }
 
         Text {

@@ -23,6 +23,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("live-card", "a live program's card after the home screen's clock"),
     ("live-narrow", "a live home screen of four narrow cards: values shrink to fit"),
     ("listening", "after the wake word"),
+    ("working", "thinking, with the tool that's running in the top bar"),
     ("speaking", "an answer with a scene"),
     ("transcript", "the transcript sheet, swiped up"),
     ("demo", "every widget kind"),
@@ -204,6 +205,10 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             placement: voice_core::live::Placement::Home,
             scene: scene(LIVE_NARROW),
         }),
+        "working" => {
+            app.handle(UiEvent::Assistant(AssistantState::Thinking));
+            app.handle(UiEvent::Working(Some("Searching for \u{201c}tides in Annapolis this weekend\u{201d}".into())));
+        }
         "listening" => {
             app.handle(UiEvent::Assistant(AssistantState::Listening));
             app.handle(UiEvent::MicLevel(0.7));

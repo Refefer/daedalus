@@ -110,6 +110,10 @@ impl Backend for FakeBackend {
         println!("live action: {action:?}");
     }
 
+    fn scene_dismissed(&self) {
+        println!("scene dismissed");
+    }
+
     fn cancel_reminder(&self, id: u32) {
         println!("cancel reminder {id}");
     }

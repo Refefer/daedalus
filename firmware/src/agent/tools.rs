@@ -90,8 +90,9 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         function_tool("screen_off", "Turn the screen off until it is touched.", no_parameters()),
         function_tool(
             "ui_show",
-            "Show cards on the screen: lists, numbers, timers, charts, QR codes, buttons. Replaces what the \
-             assistant showed before. Keep the spoken reply short when the screen holds the details.",
+            "Show cards on the screen: lists, numbers, tables, charts, tiles, agendas, timers, QR codes, buttons. \
+             Replaces what the assistant showed before; it stays until the user taps Home (or you replace or \
+             clear it), so later questions can refer to it. Keep the spoken reply short when the screen holds the details.",
             scene::schema(crate::settings::current().display.custom_colors),
         ),
         function_tool(
@@ -398,7 +399,9 @@ impl Agent {
             Ok(Value::Object(map)) => map,
             _ => return ToolResult::error("the arguments must be a JSON object"),
         };
+        self.ui.send(UiEvent::Working(Some(doing(name, &args))));
         let result = self.run_tool(name, &args);
+        self.ui.send(UiEvent::Working(None));
         if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "notes_get" | "notes_list" | "notes_search" | "lists_get" | "list_show") {
             self.ui.send(UiEvent::Transcript { speaker: Speaker::Notice, text: activity(name, &args) });
         }
@@ -936,13 +939,36 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         "notes_correct" => format!("Fixed \"{}\" → \"{}\"", get("heard"), get("correct")),
         "end_conversation" => "Conversation ended".into(),
         "web_search" => format!("Searched for \"{}\"", get("query")),
-        "web_fetch" => {
-            let url = get("url");
-            let host = voice_core::url_guard::Target::parse(&url).map(|t| t.base.host).unwrap_or(url);
-            format!("Read {host}")
-        }
+        "web_fetch" => format!("Read {}", host_of(&get("url"))),
         other => format!("Used {other}"),
     }
+}
+
+/// What the top bar says while a tool runs (where "Thinking" is), so a slow tool doesn't look
+/// like a hang.
+fn doing(name: &str, args: &Map<String, Value>) -> String {
+    let get = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+    match name {
+        "web_search" => format!("Searching for \u{201c}{}\u{201d}", get("query")),
+        "web_fetch" => format!("Reading {}", host_of(&get("url"))),
+        "screen_look" => "Looking at the screen".into(),
+        "ui_show" | "ui_update" | "ui_clear" => "Updating the screen".into(),
+        "live_start" => "Starting a program".into(),
+        "live_edit" => format!("Opening {}", get("name")),
+        "live_preview" => "Testing the program".into(),
+        "notes_search" => format!("Searching notes for \u{201c}{}\u{201d}", get("query")),
+        "notes_get" | "notes_list" => "Reading notes".into(),
+        "recording_start" | "notes_start" => "Starting".into(),
+        "recording_stop" => "Stopping the recording".into(),
+        tool => match tool.split_once("__") {
+            Some((server, tool)) => format!("Asking {server}: {}", tool.replace('_', " ")),
+            None => format!("Running {}", tool.replace('_', " ")),
+        },
+    }
+}
+
+fn host_of(url: &str) -> String {
+    voice_core::url_guard::Target::parse(url).map(|t| t.base.host).unwrap_or_else(|_| url.to_owned())
 }
 
 

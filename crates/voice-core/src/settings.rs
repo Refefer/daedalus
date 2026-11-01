@@ -342,7 +342,13 @@ pub struct Assistant {
     pub system_prompt: Option<LongText>,
     /// How chat requests are made (the same knobs as ai-town's endpoints).
     pub chat: ChatOptions,
-    pub follow_ups: FollowUps,
+    /// Questions answered in a row without the wake word; unset: no limit (the conversation
+    /// still closes after 30 s of silence, on goodbye, or when speech wasn't meant for it).
+    pub follow_ups: Option<FollowUps>,
+    /// How long the device listens for a follow-up (or a first question) before it stops.
+    pub listen_for: ListenSecs,
+    /// Also say out loud that it stopped listening (it's always shown).
+    pub say_idle: bool,
 }
 
 /// A value in hundredths, 0..=`MAX` (stored and written as a decimal: 0.7).
@@ -391,6 +397,8 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    /// Some servers' highest (Qwen's Flash Next: low, medium, xhigh; no high).
+    Xhigh,
 }
 
 /// A JSON object of at most 1 KB, passed through to the server as is.
@@ -590,9 +598,14 @@ bounded!(
 );
 
 bounded!(
-    /// How many questions in a row are answered without the wake word: after that many follow-ups
-    /// the conversation closes and the wake word is needed again. 0: after every answer.
-    FollowUps(u8), 0..=10, default 3, "follow-ups must be 0–10"
+    /// How many questions in a row are answered without the wake word, when limited: after that
+    /// many follow-ups the conversation closes and the wake word is needed again. 0: after every
+    /// answer.
+    FollowUps(u8), 0..=20, default 3, "follow-ups must be 0–20"
+);
+bounded!(
+    /// Seconds without speech before the device stops listening.
+    ListenSecs(u8), 5..=120, default 20, "listen_for must be 5–120 seconds"
 );
 
 /// Request options for chat completions. Unset options are left out of the request, so the
@@ -1498,12 +1511,14 @@ mod tests {
     }
 
     #[test]
-    fn follow_ups_default_and_bounds() {
+    fn follow_ups_and_listening_defaults_and_bounds() {
         let assistant: Assistant = serde_json::from_str("{}").unwrap();
-        assert_eq!(assistant.follow_ups.get(), 3);
-        let assistant: Assistant = serde_json::from_str(r#"{"follow_ups":0}"#).unwrap();
-        assert_eq!(assistant.follow_ups.get(), 0);
-        assert!(serde_json::from_str::<Assistant>(r#"{"follow_ups":11}"#).is_err());
+        assert_eq!(assistant.follow_ups, None, "no limit");
+        assert_eq!((assistant.listen_for.get(), assistant.say_idle), (20, false));
+        let assistant: Assistant = serde_json::from_str(r#"{"follow_ups":0,"listen_for":45}"#).unwrap();
+        assert_eq!((assistant.follow_ups.map(FollowUps::get), assistant.listen_for.get()), (Some(0), 45));
+        assert!(serde_json::from_str::<Assistant>(r#"{"follow_ups":21}"#).is_err());
+        assert!(serde_json::from_str::<Assistant>(r#"{"listen_for":2}"#).is_err());
     }
 
     #[test]

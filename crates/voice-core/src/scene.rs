@@ -38,11 +38,11 @@ pub const MAX_LARGE_CHARTS: usize = 2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Keep {
-    /// Until the next question.
+    /// Until the user taps Home, or the assistant replaces or clears it. (Scenes once kept only
+    /// for a turn or a session load as this.)
     #[default]
-    Turn,
-    /// Until the conversation ends.
-    Session,
+    #[serde(alias = "turn", alias = "session")]
+    Shown,
     /// Pinned as the idle (home) screen.
     Home,
 }
@@ -1049,8 +1049,8 @@ pub fn schema(custom_colors: bool) -> serde_json::Value {
             "title": { "type": "string", "description": "Short name, shown in the transcript." },
             "keep": {
                 "type": "string",
-                "enum": ["turn", "session", "home"],
-                "description": "turn (default): until the next question; session: until the conversation ends; home: pin as the idle screen."
+                "enum": ["shown", "home"],
+                "description": "shown (default): stays until the user taps Home or you replace or clear it; home: pin as the idle screen."
             },
             "cards": {
                 "type": "array",
@@ -1114,7 +1114,7 @@ mod tests {
     fn parses_a_scene() {
         let scene = Scene::parse(SHOPPING).unwrap();
         assert_eq!(scene.title(), Some("Shopping"));
-        assert_eq!(scene.keep(), Keep::Session);
+        assert_eq!(scene.keep(), Keep::Shown, "session loads as shown");
         assert_eq!(scene.cards().len(), 3);
         let Widget::List {
             items,

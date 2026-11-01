@@ -161,6 +161,9 @@ pub enum LiveAction {
 #[derive(Debug)]
 pub enum UiEvent {
     Assistant(AssistantState),
+    /// What the assistant is doing while it thinks ("Searching for …"), shown where "Thinking"
+    /// is; `None`: back to thinking. Cleared when the assistant stops thinking.
+    Working(Option<String>),
     /// Microphone level 0..1 while listening.
     MicLevel(f32),
     /// Shows `text` on the conversation line without adding it to the transcript.

@@ -88,9 +88,8 @@ pub fn answer(action: &ToolAction) -> bool {
     true
 }
 
-/// Answers the confirmation on screen, if any (the dev console's `/confirm`, for testing without
-/// a finger on the screen).
-#[cfg(feature = "dev-console")]
+/// Answers the confirmation on screen, if any (Home declines it; the dev console's `/confirm`
+/// answers it without a finger on the screen).
 pub fn answer_pending(ok: bool) -> bool {
     match PENDING.lock().expect("confirm lock").as_ref() {
         Some((_, tx)) => tx.send(ok).is_ok(),

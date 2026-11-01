@@ -367,7 +367,7 @@ fn fill_from_build_env(settings: &mut Settings) -> bool {
 
 /// `current` with each chat option that is still at its default replaced by the one from
 /// `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_THINKING` (on/off),
-/// `LLM_REASONING_EFFORT` (low/medium/high), `LLM_STOP` (`|`-separated),
+/// `LLM_REASONING_EFFORT` (low/medium/high/xhigh), `LLM_STOP` (`|`-separated),
 /// `LLM_CHAT_TEMPLATE_KWARGS` and `LLM_EXTRA_PARAMS` (JSON objects), `LLM_TIMEOUT_S` and
 /// `LLM_MAX_TOOL_ROUNDS`. `None` when none of them is set.
 fn fill_chat_options(current: &ChatOptions) -> Option<ChatOptions> {

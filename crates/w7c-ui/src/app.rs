@@ -96,6 +96,8 @@ pub trait Backend {
     fn cancel_reminder(&self, id: u32);
     /// Runs, pauses, resumes or deletes a live program (the lists screen's Live programs).
     fn live_action(&self, action: LiveAction);
+    /// The user tapped Home over the assistant's scene: it's gone.
+    fn scene_dismissed(&self);
     /// The microphone button: start listening.
     fn talk(&self);
     /// Stop speaking or listening.
@@ -256,8 +258,14 @@ impl App {
     pub fn handle(&self, event: UiEvent) {
         let status = self.window.global::<Status>();
         match event {
+            UiEvent::Working(what) => {
+                status.set_working(what.map(|w| sanitize(&w, false).as_ref().into()).unwrap_or_default());
+            }
             UiEvent::Assistant(state) => {
                 status.set_assistant(state);
+                if state != AssistantState::Thinking {
+                    status.set_working(SharedString::default());
+                }
                 if state != AssistantState::Idle {
                     self.last_activity.set(Instant::now());
                     self.wake();
@@ -542,6 +550,7 @@ impl App {
 
     fn render_scene(&self) {
         self.canvas_changed();
+        self.window.global::<Status>().set_scene_shown(self.overlay.borrow().is_some());
         *self.canvas.borrow_mut() = self.compose_canvas();
         let style = self.scene_style();
         self.drawn_style.set(Some((self.window.global::<Theme>().get_dark(), style.custom_colors)));
@@ -677,6 +686,15 @@ impl App {
             app.lists_open.set(false);
             app.window.global::<NotesModel>().set_browsing(false);
             app.render_notes();
+        }));
+        status.on_go_home(on(|app| {
+            app.lists_open.set(false);
+            app.notes_open.set(false);
+            if app.overlay.borrow_mut().take().is_some() {
+                app.render_scene();
+                app.backend.scene_dismissed();
+            }
+            app.show_screens();
         }));
         status.on_show_lists(on(|app| {
             app.lists_open.set(true);
@@ -1094,6 +1112,7 @@ fn generation(options: &voice_core::settings::ChatOptions) -> String {
                 ReasoningEffort::Low => "low effort",
                 ReasoningEffort::Medium => "medium effort",
                 ReasoningEffort::High => "high effort",
+                ReasoningEffort::Xhigh => "extra-high effort",
             }
             .into(),
         );

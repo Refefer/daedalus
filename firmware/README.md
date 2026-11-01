@@ -88,9 +88,9 @@ changing one the device already holds does not:
 | `LLM_MODEL`, `LLM_API_KEY` | chat model, bearer key |
 | `LLM_HEADERS` | JSON object of extra headers sent with every request to the endpoint (chat, checks, speech), e.g. `{"X-Api-Key":"…"}`; one named here replaces the device's own (`Authorization` replaces the bearer key) |
 | `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS` | sampling |
-| `LLM_THINKING` (`on`/`off`), `LLM_REASONING_EFFORT` (`low`/`medium`/`high`) | `chat_template_kwargs.enable_thinking`, `reasoning_effort` (sent unless thinking is off) |
+| `LLM_THINKING` (`on`/`off`), `LLM_REASONING_EFFORT` (`low`/`medium`/`high`/`xhigh`) | `chat_template_kwargs.enable_thinking`, `reasoning_effort` (sent unless thinking is off; servers differ: Flash Next takes `low`, `medium` and `xhigh`, its default, and refuses `high`) |
 | `LLM_STOP` | stop sequences, `|`-separated |
-| `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` | JSON objects: template arguments, and fields merged into the request last (e.g. `{"top_k":20}`) |
+| `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` | JSON objects: template arguments, and fields merged into the request last (e.g. `{"top_k":20}`; an object merges into the device's own, so `{"chat_template_kwargs":{"reasoning_effort":"low"}}` keeps `enable_thinking`) |
 | `LLM_TIMEOUT_S` | how long to wait for the server, 5–300 s (default 60) |
 | `LLM_MAX_TOOL_ROUNDS` | model rounds per turn that may call tools, 0–16 (default 6; 0 turns tools off). One more round without tools makes the model answer in words |
 
@@ -177,9 +177,16 @@ speak the text for its own microphone to hear, which tests recordings and the no
   itself (`ui_show`/`ui_update`/`ui_clear`: cards of lists, numbers, tables, charts with axes
   and labels, tiles, agendas, gauges, chips, countdowns, QR codes, buttons; see
   `../crates/w7c-ui/README.md`). The tool's reply notes what the device changed (custom colours
-  shown as tones, chart labels thinned). A scene pinned with `keep: home` becomes the idle screen
-  and survives reboots. The prompt names the live programs on screen, so "make the highs red"
-  goes to `live_edit`.
+  shown as tones, chart labels thinned). What the assistant shows stays, across questions and
+  after the conversation, until the user taps Home in the top bar (which also declines a
+  confirmation or test round on screen) or the assistant replaces or clears it. A scene pinned
+  with `keep: home` becomes the idle screen and survives reboots. The prompt names the live programs on screen, so "make the highs red"
+  goes to `live_edit`. While a tool runs, the top bar says what it's doing ("Searching for …",
+  "Reading example.com", "Testing the program") where it otherwise says "Thinking".
+- **Conversations:** after an answer the device listens for a follow-up without the wake word
+  until `assistant.listen_for` seconds pass without speech (default 20; it then says so on screen,
+  and out loud with `say_idle`), the user says goodbye, or a check finds the speech wasn't meant
+  for it. `follow_ups` can also cap the questions in a row (unset: no cap).
 - **Settings:** brightness, theme, screen sleep, whether the assistant may use custom colours
   (web page: Display; off, it uses the theme's tones), volume, time zone and 12/24-hour clock, Wi-Fi
   networks (forget, or add one through the setup hotspot), assistant endpoint (read-only), the

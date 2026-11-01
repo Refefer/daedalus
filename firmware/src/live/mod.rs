@@ -337,7 +337,7 @@ fn show_preview(id: u32, program: &Program, report: &Report) -> bool {
     }
     let approval = match &report.error {
         None => json!({ "span": 4, "title": format!("Keep \"{}\" running {}?", program.name.as_str(), every_text(program.every_minutes.get())), "widgets": [
-            button("As the home screen", "home"), button("As a card on home", "card"), button("Not now", "none"),
+            button("Make it the home screen", "home"), button("Add it to home as a card", "card"), button("Not now", "none"),
         ] }),
         Some(e) => json!({ "span": 4, "title": "The test round failed", "widgets": [
             { "type": "text", "text": e.chars().take(600).collect::<String>() }, button("Close", "none"),
@@ -366,8 +366,16 @@ fn approval_only(id: u32, program: &Program) -> serde_json::Value {
         json!({ "type": "button", "label": label, "action": { "tool": APPROVE_ACTION, "args": { "id": id, "placement": placement } } })
     };
     json!({ "span": 4, "title": format!("Keep \"{}\" running?", program.name.as_str()), "widgets": [
-        button("As the home screen", "home"), button("As a card on home", "card"), button("Not now", "none"),
+        button("Make it the home screen", "home"), button("Add it to home as a card", "card"), button("Not now", "none"),
     ] })
+}
+
+/// The test round's buttons were dismissed (Home): as "Not now".
+pub fn dismiss_preview() {
+    let id = PENDING.lock().expect("pending lock").as_ref().map(|p| p.id);
+    if let Some(id) = id {
+        send(Job::Approve { id, placement: None }).ok();
+    }
 }
 
 /// Takes a tap on a test round's buttons; true when `action` was one.

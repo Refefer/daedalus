@@ -129,6 +129,7 @@ pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
+            ReasoningEffort::Xhigh => "xhigh",
         }
         .into();
     }
@@ -147,7 +148,17 @@ pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options
     }
     if let Some(extra) = &options.extra_params {
         for (key, value) in extra.get() {
-            body[key.as_str()] = value.clone();
+            // Objects merge into the device's own one level deep, so {"chat_template_kwargs":
+            // {"reasoning_effort": "low"}} adds to the template arguments instead of replacing
+            // them (enable_thinking stays).
+            match (body.get_mut(key.as_str()), value) {
+                (Some(Value::Object(own)), Value::Object(more)) => {
+                    for (k, v) in more {
+                        own.insert(k.clone(), v.clone());
+                    }
+                }
+                _ => body[key.as_str()] = value.clone(),
+            }
         }
     }
     body.to_string()
@@ -502,6 +513,18 @@ mod tests {
         let default: Value =
             serde_json::from_str(&build_request("m", &[], &[], &ChatOptions::default())).unwrap();
         assert!(default.get("chat_template_kwargs").is_none() && default.get("temperature").is_none());
+    }
+
+    #[test]
+    fn extra_objects_merge_into_the_devices_own() {
+        let options: ChatOptions = serde_json::from_str(
+            r#"{"thinking":"on","reasoning_effort":"xhigh",
+                "extra_params":{"chat_template_kwargs":{"reasoning_effort":"low"},"top_k":20}}"#,
+        )
+        .unwrap();
+        let body: Value = serde_json::from_str(&build_request("m", &[], &[], &options)).unwrap();
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true, "reasoning_effort": "low"}));
+        assert_eq!((body["reasoning_effort"].as_str(), body["top_k"].as_i64()), (Some("xhigh"), Some(20)));
     }
 
     #[test]

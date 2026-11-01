@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::settings::{
     McpAuth,
-    Corrections, FollowUps, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
+    Corrections, FollowUps, ListenSecs, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
 };
 
 /// What a set secret looks like on the page; posting it back keeps the stored value.
@@ -181,12 +181,19 @@ pub const SCHEMA: &[Field] = &[
                 Kind::Text { max: 4096, multiline: true, suggestions: &[] },
                 "Empty: the built-in prompt",
             ),
-            helped(
+            optional(
                 "follow_ups",
                 "Follow-ups without the wake word",
                 int(FollowUps::MIN as i64, FollowUps::MAX as i64, ""),
-                "Questions answered in a row before the wake word is needed again (0: every time)",
+                "Empty: no limit (it stops after the listening time, on goodbye, or when speech wasn't meant for it). A number: questions answered in a row before the wake word is needed again (0: every time)",
             ),
+            helped(
+                "listen_for",
+                "Stop listening after",
+                int(ListenSecs::MIN as i64, ListenSecs::MAX as i64, "s"),
+                "Seconds without speech before the device stops listening and says so on screen",
+            ),
+            helped("say_idle", "Say when it stops listening", Kind::Bool, "Also say it out loud"),
             field(
                 "chat",
                 "Chat options",
@@ -202,8 +209,8 @@ pub const SCHEMA: &[Field] = &[
                     optional(
                         "reasoning_effort",
                         "Reasoning effort",
-                        Kind::Choice(&[("low", "Low"), ("medium", "Medium"), ("high", "High")]),
-                        "Not sent while thinking is off",
+                        Kind::Choice(&[("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high")]),
+                        "Not sent while thinking is off. Servers differ: some take low, medium and xhigh only",
                     ),
                     helped("stop", "Stop sequences", Kind::Strings { max_items: 4 }, ""),
                     optional(
@@ -216,7 +223,7 @@ pub const SCHEMA: &[Field] = &[
                         "extra_params",
                         "Extra request fields",
                         Kind::Json,
-                        "Merged into every request last, e.g. {\"top_k\": 20}",
+                        "Merged into every request last, e.g. {\"top_k\": 20}; an object merges into the device's own, e.g. {\"chat_template_kwargs\": {\"reasoning_effort\": \"low\"}}",
                     ),
                     field(
                         "timeout_s",

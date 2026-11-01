@@ -3,12 +3,15 @@
 //! A wake word (or the microphone button) opens a session: the speech thread listens and hands
 //! over each utterance. A turn transcribes it, streams a chat completion (running tool calls),
 //! and speaks the reply sentence by sentence, each sentence's audio requested while the previous
-//! one plays. Then it listens again, until 30 s pass without speech, the user says goodbye
+//! one plays. Then it listens again, until `assistant.listen_for` passes without speech (said
+//! on screen, and out loud with `assistant.say_idle`), the user says goodbye
 //! (`end_conversation`) or taps stop. Speech heard after a reply comes without the wake word, so
 //! a quick check (`crate::checker`) first asks whether it was meant for the assistant (people
-//! talk to each other, TVs talk); if not, the conversation closes silently. After
-//! `assistant.follow_ups` answered follow-ups it closes too; a reply that asked the user something
-//! (`voice_core::checks::asks_question`) waits for the answer, up to `QUESTION_GRACE` more.
+//! talk to each other, TVs talk); if not, the conversation closes silently. With a limit set,
+//! after `assistant.follow_ups` answered follow-ups it closes too; a reply that asked the user
+//! something (`voice_core::checks::asks_question`) waits for the answer, up to `QUESTION_GRACE`
+//! more. What the agent shows stays until the user taps Home ([`Request::SceneDismissed`]) or
+//! the agent replaces or clears it.
 //!
 //! Interrupting doesn't wait for the agent thread: [`send`] cancels the running turn and
 //! flushes playback itself, so a wake word or a tap stops the voice at once.
@@ -27,7 +30,7 @@ use esp_idf_svc::hal::cpu::Core;
 use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request};
 use voice_core::checks::{Check, asks_question};
 use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, time_line};
-use voice_core::scene::{Keep, Scene, ToolAction};
+use voice_core::scene::{Scene, ToolAction};
 use voice_core::settings::Settings;
 use voice_core::sse::SseParser;
 use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise};
@@ -62,6 +65,8 @@ pub enum Request {
     /// Listen for one phrase and add it as a list item or a list (the lists screen); no model,
     /// nothing spoken.
     Dictate(Dictation),
+    /// The user tapped Home: the agent's scene is gone.
+    SceneDismissed,
 }
 
 /// How long dictation waits for speech to start.
@@ -79,7 +84,10 @@ pub(crate) fn images_refused() -> bool {
 const QUESTION_GRACE: u8 = 2;
 
 /// How long a session listens without hearing speech.
-const IDLE: Duration = Duration::from_secs(30);
+/// How long to listen without speech before stopping (`assistant.listen_for`).
+fn listen_for() -> Duration {
+    Duration::from_secs(u64::from(crate::settings::current().assistant.listen_for.get()))
+}
 /// After speaking, the microphone stays deaf this long (the room's echo).
 const GUARD: Duration = Duration::from_millis(300);
 const HISTORY_EXCHANGES: usize = 20;
@@ -151,7 +159,7 @@ pub fn start(audio: Audio) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     REQUESTS.set(Mutex::new(tx)).map_err(|_| anyhow!("agent started twice"))?;
     PLAYER.set(audio.player().clone()).ok();
-    spawn(c"agent", Core::Core0, 4, Stack::Psram(16 * 1024), move || {
+    spawn(c"agent", Core::Core0, 4, Stack::Psram(24 * 1024), move || {
         crate::alloc::prefer_psram();
         Agent::new(audio).run(rx);
     })?;
@@ -244,7 +252,7 @@ impl Agent {
             let listening = self.session && crate::audio::capture_mode() == Capture::Listening;
             let timeout = match &self.dictation {
                 Some((_, since)) => DICTATE_WAIT.saturating_sub(since.elapsed()),
-                None if listening => IDLE.saturating_sub(self.last_activity.elapsed()),
+                None if listening => listen_for().saturating_sub(self.last_activity.elapsed()),
                 None => Duration::from_secs(3600),
             };
             match requests.recv_timeout(timeout) {
@@ -295,10 +303,25 @@ impl Agent {
                     self.end_dictation(Some("Didn't hear anything.".into()));
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if listening && self.last_activity.elapsed() >= IDLE {
-                        log::info!("no speech for {} s; closing the conversation", IDLE.as_secs());
+                    let waited = listen_for();
+                    if listening && self.last_activity.elapsed() >= waited {
+                        log::info!("no speech for {} s; closing the conversation", waited.as_secs());
                         self.close_session();
+                        self.ui.send(UiEvent::Said {
+                            speaker: Speaker::Notice,
+                            text: format!("Stopped listening after {} s of quiet. Say \"Computer\" to start again.", waited.as_secs()),
+                        });
+                        let settings = crate::settings::current();
+                        if settings.assistant.say_idle
+                            && let Some(api) = Api::new(&settings.assistant)
+                        {
+                            self.say(&api, "I'll stop listening now.");
+                            self.player().wait_idle(Duration::from_secs(10));
+                        }
                     }
+                }
+                Ok(Request::SceneDismissed) => {
+                    self.scene = None;
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -384,9 +407,6 @@ impl Agent {
         set_capture(Capture::Off);
         self.notes.clear();
         self.ui.send(UiEvent::Assistant(AssistantState::Idle));
-        if self.scene.take().is_some() {
-            self.ui.send(UiEvent::ClearScene);
-        }
     }
 
     /// Ends the session because the endpoint failed; the error stays on screen.
@@ -443,7 +463,7 @@ impl Agent {
                 self.follow_ups = self.follow_ups.saturating_add(1);
             }
         }
-        let follow_ups = crate::settings::current().assistant.follow_ups.get();
+        let follow_ups = crate::settings::current().assistant.follow_ups.map(|f| f.get());
         // A reply that asks the user something waits for the answer, whatever else says to close.
         let asked = outcome.answered && asks_question(&self.last_reply);
         if let Some(error) = outcome.error {
@@ -453,9 +473,10 @@ impl Agent {
         } else if outcome.close && !asked {
             log::info!("closing the conversation: {}", if outcome.answered { "end_conversation" } else { "not meant for me" });
             self.close_session();
-        } else if outcome.answered
+        } else if let Some(limit) = follow_ups
+            && outcome.answered
             && !self.authoring
-            && self.follow_ups >= follow_ups.saturating_add(if asked { QUESTION_GRACE } else { 0 })
+            && self.follow_ups >= limit.saturating_add(if asked { QUESTION_GRACE } else { 0 })
         {
             log::info!("{} follow-ups without the wake word; closing the conversation", self.follow_ups);
             self.close_session();
@@ -499,10 +520,6 @@ impl Agent {
         }
         if follow_up && !self.meant_for_me(&transcript) {
             return Outcome { close: true, ..Outcome::default() };
-        }
-        if self.scene.as_ref().is_some_and(|s| s.keep() == Keep::Turn) {
-            self.scene = None;
-            self.ui.send(UiEvent::ClearScene);
         }
         self.ui.send(UiEvent::Said { speaker: Speaker::User, text: transcript.clone() });
 
