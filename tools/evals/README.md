@@ -3,7 +3,8 @@
 Cases for the quick checks in `voice_core::checks` (`addressed`, `injection`, `supported`,
 `purpose`, `leak`), one JSONL file each. `run.py` builds each prompt with the firmware's own code
 (`cargo run -p voice-core --example check_prompts`) and asks the endpoint, as the device does:
-thinking off, temperature 0, three tokens.
+temperature 0, three tokens, the extra request fields and then the check request fields merged in
+(`LLM_EXTRA_PARAMS`, `LLM_CHECK_PARAMS`).
 
 ```sh
 python3 tools/evals/run.py                         # every file, model from firmware/local.env

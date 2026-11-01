@@ -10,8 +10,9 @@ use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
 
-/// The settings schema version written by this build.
-pub const VERSION: u32 = 1;
+/// The settings schema version written by this build. 2: model-specific switches (thinking,
+/// reasoning effort) moved into the free request fields.
+pub const VERSION: u32 = 2;
 
 /// A rejected value, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,8 +335,11 @@ pub struct Assistant {
     /// Sent with every request to the endpoint: chat, checks, speech to text, and speech.
     pub headers: Headers,
     pub chat_model: Option<Identifier>,
-    /// For the quick checks and structured answers; unset, the chat model (with thinking off).
+    /// For the quick checks and structured answers; unset, the chat model.
     pub checker_model: Option<Identifier>,
+    /// Merged into the checks' and structured answers' requests after the chat options (objects
+    /// merge), e.g. whatever turns a model's thinking off where it has any.
+    pub check_params: Option<JsonObject>,
     pub stt_model: Option<Identifier>,
     pub tts_model: Option<Identifier>,
     pub voice: Option<Identifier>,
@@ -438,47 +442,6 @@ impl<const MAX: u16> TryFrom<f64> for Hundredths<MAX> {
 impl<const MAX: u16> From<Hundredths<MAX>> for f64 {
     fn from(value: Hundredths<MAX>) -> f64 {
         value.get()
-    }
-}
-
-/// Whether the model reasons before answering (`chat_template_kwargs.enable_thinking`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Thinking {
-    /// Not sent: the server decides.
-    #[default]
-    Default,
-    On,
-    Off,
-}
-
-/// The `reasoning_effort` word, as the server names its levels (servers differ: `low`,
-/// `medium` and `high` are common, others add or leave out some): 1–16 of `a-z 0-9 _ -`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct ReasoningEffort(String);
-
-impl ReasoningEffort {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for ReasoningEffort {
-    type Error = Invalid;
-    fn try_from(s: String) -> Result<Self, Invalid> {
-        let word = s.trim().to_ascii_lowercase();
-        if (1..=16).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
-            Ok(Self(word))
-        } else {
-            invalid("reasoning effort is one word the server accepts, e.g. low, medium or high")
-        }
-    }
-}
-
-impl From<ReasoningEffort> for String {
-    fn from(value: ReasoningEffort) -> String {
-        value.0
     }
 }
 
@@ -697,13 +660,11 @@ pub struct ChatOptions {
     pub temperature: Option<Hundredths<200>>,
     pub top_p: Option<Hundredths<100>>,
     pub max_tokens: Option<std::num::NonZeroU32>,
-    pub thinking: Thinking,
-    /// Sent unless thinking is off.
-    pub reasoning_effort: Option<ReasoningEffort>,
     pub stop: StopList,
-    /// Members are copied into `chat_template_kwargs` (`thinking` wins over `enable_thinking`).
+    /// Sent as `chat_template_kwargs`, for servers whose chat templates take arguments.
     pub chat_template_kwargs: Option<JsonObject>,
-    /// Merged into the request last: a key here replaces the field the device would send.
+    /// Merged into the request last (objects merge into the device's own): whatever the model
+    /// needs that the device doesn't send by itself, such as `reasoning_effort`.
     pub extra_params: Option<JsonObject>,
     pub timeout_s: TimeoutSecs,
     pub max_tool_rounds: ToolRounds,
@@ -1298,6 +1259,45 @@ pub struct Settings {
     pub recording: Recording,
 }
 
+/// Version 1 had typed switches for one family of models: `chat.thinking` (sent as
+/// `chat_template_kwargs.enable_thinking`), `chat.reasoning_effort` (left out while thinking was
+/// off), and checks always sent with thinking off. They become the same fields in the free
+/// request settings, so the device sends what it sent before.
+fn migrate_v1_assistant(assistant: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::{Value, json};
+    let object = |slot: &mut Value| {
+        if !slot.is_object() {
+            *slot = json!({});
+        }
+    };
+    if let Some(Value::Object(chat)) = assistant.get_mut("chat") {
+        let thinking = chat.remove("thinking");
+        let effort = chat.remove("reasoning_effort");
+        let enable = match thinking.as_ref().and_then(Value::as_str) {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            _ => None,
+        };
+        if let Some(enable) = enable {
+            let kwargs = chat.entry("chat_template_kwargs").or_insert(Value::Null);
+            object(kwargs);
+            kwargs["enable_thinking"] = enable.into();
+        }
+        if let Some(effort) = effort.filter(Value::is_string)
+            && enable != Some(false)
+        {
+            let extra = chat.entry("extra_params").or_insert(Value::Null);
+            object(extra);
+            if extra.get("reasoning_effort").is_none() {
+                extra["reasoning_effort"] = effort;
+            }
+        }
+    }
+    assistant
+        .entry("check_params")
+        .or_insert_with(|| json!({ "chat_template_kwargs": { "enable_thinking": false } }));
+}
+
 /// The stored form: the version plus each section.
 #[derive(Serialize)]
 struct Stored<'a> {
@@ -1369,7 +1369,11 @@ impl Settings {
         if version > u64::from(VERSION) {
             return Err(LoadError::TooNew(version.try_into().unwrap_or(u32::MAX)));
         }
-        // Older versions would be migrated here; version 1 is the first.
+        if version < 2
+            && let Some(serde_json::Value::Object(assistant)) = map.get_mut("assistant")
+        {
+            migrate_v1_assistant(assistant);
+        }
         let mut warnings = Vec::new();
         let mut section = |name: &str| map.remove(name);
         fn take<T: Default + serde::de::DeserializeOwned>(
@@ -1592,15 +1596,6 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_effort_is_the_servers_word() {
-        let options: ChatOptions = serde_json::from_str(r#"{"reasoning_effort":" Minimal "}"#).unwrap();
-        assert_eq!(options.reasoning_effort.as_ref().map(ReasoningEffort::as_str), Some("minimal"));
-        for bad in [r#""""#, r#""very high""#, r#""x".repeat(17)"#] {
-            assert!(serde_json::from_str::<ChatOptions>(&format!(r#"{{"reasoning_effort":{bad}}}"#)).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn speech_servers_default_to_the_assistant() {
         let assistant: Assistant = serde_json::from_str("{}").unwrap();
         assert!(assistant.speech_to_text.own().is_none() && assistant.text_to_speech.own().is_none());
@@ -1630,13 +1625,37 @@ mod tests {
     }
 
     #[test]
+    fn version_1_switches_move_to_the_free_fields() {
+        let v1 = br#"{"version":1,"assistant":{"chat":{"thinking":"on","reasoning_effort":"medium",
+            "extra_params":{"top_k":20}}}}"#;
+        let (settings, warnings) = Settings::from_json(v1).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let chat = &settings.assistant.chat;
+        assert_eq!(serde_json::to_value(&chat.chat_template_kwargs).unwrap(), serde_json::json!({"enable_thinking": true}));
+        assert_eq!(serde_json::to_value(&chat.extra_params).unwrap(), serde_json::json!({"top_k": 20, "reasoning_effort": "medium"}));
+        assert_eq!(
+            serde_json::to_value(&settings.assistant.check_params).unwrap(),
+            serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            "checks were always sent with thinking off"
+        );
+        // Thinking off left the effort out; default sent neither switch.
+        let (off, _) = Settings::from_json(br#"{"version":1,"assistant":{"chat":{"thinking":"off","reasoning_effort":"low"}}}"#).unwrap();
+        assert_eq!(off.assistant.chat.extra_params, None);
+        let (plain, _) = Settings::from_json(br#"{"version":1,"assistant":{"chat":{"thinking":"default"}}}"#).unwrap();
+        assert_eq!((plain.assistant.chat.chat_template_kwargs.clone(), plain.assistant.chat.extra_params.clone()), (None, None));
+        // New installs send nothing model-specific.
+        assert_eq!(Settings::default().assistant.check_params, None);
+        assert!(Settings::default().to_json().contains("\"version\":2"));
+    }
+
+    #[test]
     fn chat_options_validate_and_round_trip() {
-        let json = r#"{"temperature":0.7,"top_p":1,"max_tokens":300,"thinking":"off","reasoning_effort":"low",
+        let json = r#"{"temperature":0.7,"top_p":1,"max_tokens":300,
             "stop":["\n\n"],"chat_template_kwargs":{"foo":true},"extra_params":{"seed":1},"timeout_s":90,
             "max_tool_rounds":0}"#;
         let options: ChatOptions = serde_json::from_str(json).unwrap();
         assert_eq!(options.temperature.unwrap().get(), 0.7);
-        assert_eq!(options.thinking, Thinking::Off);
+        assert!(serde_json::from_str::<ChatOptions>(r#"{"thinking":"off"}"#).is_err(), "only version 1 had it");
         assert_eq!(options.max_tool_rounds.get(), 0);
         let back: ChatOptions = serde_json::from_str(&serde_json::to_string(&options).unwrap()).unwrap();
         assert_eq!(back, options);
@@ -1658,7 +1677,7 @@ mod tests {
         settings.display.sleep_after = SleepAfter::Never;
         settings.time.tz = "CET-1CEST,M3.5.0,M10.5.0/3".try_into().unwrap();
         let json = settings.to_json();
-        assert!(json.contains("\"version\":1"));
+        assert!(json.contains("\"version\":2"));
         let (loaded, warnings) = Settings::from_json(json.as_bytes()).unwrap();
         assert_eq!(loaded, settings);
         assert!(warnings.is_empty());

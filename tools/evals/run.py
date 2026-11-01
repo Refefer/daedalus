@@ -3,8 +3,9 @@
 
     LLM_BASE_URL=http://host:port/v1 LLM_MODEL=name python3 tools/evals/run.py [file.jsonl ...]
 
-Reads firmware/local.env for LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_HEADERS and LLM_EXTRA_PARAMS
-when they aren't in the environment. CHECKER_MODEL overrides the model, to try a smaller checker.
+Reads firmware/local.env for LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_HEADERS, LLM_EXTRA_PARAMS and
+LLM_CHECK_PARAMS when they aren't in the environment. As on the device, the check fields merge in last
+(whatever makes the model answer quickly); nothing model-specific is sent otherwise. CHECKER_MODEL overrides the model, to try a smaller checker.
 """
 import glob, json, os, subprocess, sys, time, urllib.request
 
@@ -21,6 +22,16 @@ base, model = get("LLM_BASE_URL"), get("CHECKER_MODEL") or get("LLM_MODEL")
 if not base or not model:
     sys.exit("set LLM_BASE_URL and LLM_MODEL (or put them in firmware/local.env)")
 extra = json.loads(get("LLM_EXTRA_PARAMS") or "{}")
+check_params = json.loads(get("LLM_CHECK_PARAMS") or "{}")
+
+def merge(body, fields):
+    """Objects merge into objects at any depth; anything else replaces (voice_core::chat::merge)."""
+    for key, value in fields.items():
+        if isinstance(value, dict) and isinstance(body.get(key), dict):
+            merge(body[key], value)
+        else:
+            body[key] = value
+    return body
 extra_headers = json.loads(get("LLM_HEADERS") or "{}")
 
 files = sys.argv[1:] or sorted(glob.glob(os.path.join(os.path.dirname(__file__), "*.jsonl")))
@@ -34,7 +45,8 @@ for path in files:
     for raw in cases:
         case = json.loads(raw)
         body = {"model": model, "messages": [{"role": "user", "content": case["prompt"]}], "max_tokens": 3,
-                "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}, **extra}
+                "temperature": 0}
+        merge(merge(body, extra), check_params)
         headers = {"Content-Type": "application/json"}
         if get("LLM_API_KEY"):
             headers["Authorization"] = "Bearer " + get("LLM_API_KEY")

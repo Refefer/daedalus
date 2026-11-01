@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::settings::{ChatOptions, Thinking};
+use crate::settings::ChatOptions;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -122,40 +122,30 @@ pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options
     if !options.stop.get().is_empty() {
         body["stop"] = options.stop.get().into();
     }
-    if options.thinking != Thinking::Off
-        && let Some(effort) = &options.reasoning_effort
-    {
-        body["reasoning_effort"] = effort.as_str().into();
-    }
-    let mut kwargs = options.chat_template_kwargs.as_ref().map(|k| k.get().clone()).unwrap_or_default();
-    match options.thinking {
-        Thinking::On => {
-            kwargs.insert("enable_thinking".into(), true.into());
-        }
-        Thinking::Off => {
-            kwargs.insert("enable_thinking".into(), false.into());
-        }
-        Thinking::Default => {}
-    }
-    if !kwargs.is_empty() {
-        body["chat_template_kwargs"] = Value::Object(kwargs);
+    if let Some(kwargs) = &options.chat_template_kwargs {
+        body["chat_template_kwargs"] = Value::Object(kwargs.get().clone());
     }
     if let Some(extra) = &options.extra_params {
-        for (key, value) in extra.get() {
-            // Objects merge into the device's own one level deep, so {"chat_template_kwargs":
-            // {"reasoning_effort": "low"}} adds to the template arguments instead of replacing
-            // them (enable_thinking stays).
-            match (body.get_mut(key.as_str()), value) {
-                (Some(Value::Object(own)), Value::Object(more)) => {
-                    for (k, v) in more {
-                        own.insert(k.clone(), v.clone());
-                    }
-                }
-                _ => body[key.as_str()] = value.clone(),
+        merge(&mut body, extra.get());
+    }
+    body.to_string()
+}
+
+/// Merges `fields` into `body`: objects merge into objects at any depth (so
+/// `{"chat_template_kwargs": {"x": 1}}` adds to the template arguments), anything else replaces.
+pub fn merge(body: &mut Value, fields: &serde_json::Map<String, Value>) {
+    let Value::Object(own) = body else {
+        *body = Value::Object(fields.clone());
+        return;
+    };
+    for (key, value) in fields {
+        match (own.get_mut(key), value) {
+            (Some(slot @ Value::Object(_)), Value::Object(more)) => merge(slot, more),
+            _ => {
+                own.insert(key.clone(), value.clone());
             }
         }
     }
-    body.to_string()
 }
 
 /// A non-streamed request without tools, for background work (the note taker): the whole answer
@@ -490,35 +480,35 @@ mod tests {
     #[test]
     fn applies_chat_options() {
         let options: ChatOptions = serde_json::from_str(
-            r#"{"temperature":0.7,"max_tokens":300,"thinking":"off","reasoning_effort":"low","stop":["END"],
-                "chat_template_kwargs":{"enable_thinking":true,"x":1},"extra_params":{"temperature":0.2,"seed":7}}"#,
+            r#"{"temperature":0.7,"max_tokens":300,"stop":["END"],
+                "chat_template_kwargs":{"x":1},"extra_params":{"temperature":0.2,"seed":7,"reasoning_effort":"low"}}"#,
         )
         .unwrap();
         let body: Value =
             serde_json::from_str(&build_request("m", &[Message::new(Role::User, "hi")], &[], &options)).unwrap();
         assert_eq!(body["max_tokens"], 300);
         assert_eq!(body["stop"], json!(["END"]));
-        // Thinking wins over the raw kwargs; effort is dropped when thinking is off.
-        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false, "x": 1}));
-        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["chat_template_kwargs"], json!({"x": 1}));
         // Extra parameters are merged last.
         assert_eq!(body["temperature"], 0.2);
-        assert_eq!(body["seed"], 7);
+        assert_eq!((body["seed"].as_i64(), body["reasoning_effort"].as_str()), (Some(7), Some("low")));
         let default: Value =
             serde_json::from_str(&build_request("m", &[], &[], &ChatOptions::default())).unwrap();
         assert!(default.get("chat_template_kwargs").is_none() && default.get("temperature").is_none());
+        assert!(default.get("reasoning_effort").is_none(), "nothing model-specific by default");
     }
 
     #[test]
-    fn extra_objects_merge_into_the_devices_own() {
+    fn extra_objects_merge_at_any_depth() {
         let options: ChatOptions = serde_json::from_str(
-            r#"{"thinking":"on","reasoning_effort":"Minimal",
-                "extra_params":{"chat_template_kwargs":{"reasoning_effort":"low"},"top_k":20}}"#,
+            r#"{"chat_template_kwargs":{"a":1},"extra_params":{"chat_template_kwargs":{"b":2},"top_k":20}}"#,
         )
         .unwrap();
-        let body: Value = serde_json::from_str(&build_request("m", &[], &[], &options)).unwrap();
-        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true, "reasoning_effort": "low"}));
-        assert_eq!((body["reasoning_effort"].as_str(), body["top_k"].as_i64()), (Some("minimal"), Some(20)));
+        let mut body: Value = serde_json::from_str(&build_request("m", &[], &[], &options)).unwrap();
+        assert_eq!(body["chat_template_kwargs"], json!({"a": 1, "b": 2}));
+        merge(&mut body, json!({"chat_template_kwargs": {"a": false}, "max_tokens": 3}).as_object().unwrap());
+        assert_eq!(body["chat_template_kwargs"], json!({"a": false, "b": 2}));
+        assert_eq!((body["top_k"].as_i64(), body["max_tokens"].as_i64()), (Some(20), Some(3)));
     }
 
     #[test]

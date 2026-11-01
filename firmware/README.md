@@ -88,9 +88,9 @@ changing one the device already holds does not:
 | `LLM_MODEL`, `LLM_API_KEY` | chat model, bearer key |
 | `LLM_HEADERS` | JSON object of extra headers sent with every request to the endpoint (chat, checks, speech), e.g. `{"X-Api-Key":"…"}`; one named here replaces the device's own (`Authorization` replaces the bearer key) |
 | `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS` | sampling |
-| `LLM_THINKING` (`on`/`off`), `LLM_REASONING_EFFORT` (a word your server accepts, e.g. `low`/`medium`/`high`) | `chat_template_kwargs.enable_thinking`, `reasoning_effort` (sent unless thinking is off; servers name their levels differently, and template-specific knobs go in `LLM_CHAT_TEMPLATE_KWARGS`) |
 | `LLM_STOP` | stop sequences, `|`-separated |
-| `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` | JSON objects: template arguments, and fields merged into the request last (e.g. `{"top_k":20}`; an object merges into the device's own, so `{"chat_template_kwargs":{"reasoning_effort":"low"}}` keeps `enable_thinking`) |
+| `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` | JSON objects: template arguments, and fields merged into the request last (objects merge into the device's own). Whatever your model takes goes here, e.g. `{"reasoning_effort":"low","top_k":20}`; the device assumes nothing about thinking or effort |
+| `LLM_CHECK_PARAMS` | JSON object merged into the quick checks' requests last, e.g. whatever makes your model answer without thinking |
 | `LLM_TIMEOUT_S` | how long to wait for the server, 5–300 s (default 60) |
 | `LLM_MAX_TOOL_ROUNDS` | model rounds per turn that may call tools, 0–16 (default 6; 0 turns tools off). One more round without tools makes the model answer in words |
 
@@ -157,10 +157,11 @@ speak the text for its own microphone to hear, which tests recordings and the no
   apart and cached for 10 minutes. Off under Settings → Web pages.
 - **Live programs:** "Computer, keep today's calendar on the screen" — the assistant writes a
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
-  uses each tool), and a tap on **As the home screen** or **As a card on home** keeps it running
+  uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
   on its schedule. See `docs/live-programs.md` (`src/live/`, `components/w7c_js`).
 - **Checker model** (Settings → Assistant, optional): quick yes/no checks and structured answers
-  (the follow-up check, page screening) go to it; empty, to the chat model with thinking off.
+  (the follow-up check, page screening) go to it; empty, to the chat model, with the check request fields
+  (`check_params`) merged in.
   The follow-up check gives up after 5 s (and answers); the others wait like any request. Cases
   and a runner for these checks are in `tools/evals`.
 - **Lists:** "Computer, add milk and eggs to my groceries list", "I got the eggs", "what's on my

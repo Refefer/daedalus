@@ -1,6 +1,7 @@
 //! The quick checks and the structured answerer (`voice_core::checks`, `voice_core::structured`)
 //! as requests to the checker model: Settings → Assistant → Checker model, else the chat model,
-//! with thinking off and no sampling randomness.
+//! with no sampling randomness and the owner's check request fields merged in last (whatever
+//! makes their model answer quickly; nothing model-specific is assumed).
 
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,9 +10,9 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use esp_idf_svc::sys;
 use serde_json::Value;
-use voice_core::chat::{Message, Role, build_request_once};
+use voice_core::chat::{Message, Role, build_request_once, merge};
 use voice_core::checks::Check;
-use voice_core::settings::{ChatOptions, Hundredths, Thinking, TimeoutSecs};
+use voice_core::settings::{ChatOptions, Hundredths, JsonObject, TimeoutSecs};
 use voice_core::structured::{self, Shape};
 
 use crate::agent::api::{Api, HttpStatus};
@@ -27,6 +28,8 @@ static NO_SCHEMA: AtomicBool = AtomicBool::new(false);
 pub struct Checker {
     model: String,
     options: ChatOptions,
+    /// `assistant.check_params`, merged into each request last.
+    overrides: Option<JsonObject>,
     quick: Api,
     full: Api,
 }
@@ -37,23 +40,33 @@ impl Checker {
         let assistant = crate::settings::current().assistant;
         let model = assistant.checker_model.as_ref().or(assistant.chat_model.as_ref())?.as_str().to_owned();
         let mut options = assistant.chat.clone();
-        options.thinking = Thinking::Off;
         options.temperature = Hundredths::try_from(0.0).ok();
         let mut quick = assistant.clone();
         quick.chat.timeout_s = ADDRESSED_TIMEOUT;
         Some(Self {
             model,
             options,
+            overrides: assistant.check_params.clone(),
             quick: Api::new(&quick)?.with_cancel(cancel),
             full: Api::new(&assistant)?.with_cancel(cancel),
         })
+    }
+
+    /// A non-streamed request with the check request fields merged in.
+    fn request(&self, messages: &[Message], options: &ChatOptions) -> Value {
+        let mut request: Value =
+            serde_json::from_str(&build_request_once(&self.model, messages, options)).expect("our own JSON");
+        if let Some(overrides) = &self.overrides {
+            merge(&mut request, overrides.get());
+        }
+        request
     }
 
     /// Asks `check`; whether the guarded work may go on (each check fails to its own safe side).
     pub fn check(&self, check: &Check) -> bool {
         let mut options = self.options.clone();
         options.max_tokens = NonZeroU32::new(3);
-        let request = build_request_once(&self.model, &[Message::new(Role::User, check.prompt(&nonce()))], &options);
+        let request = self.request(&[Message::new(Role::User, check.prompt(&nonce()))], &options).to_string();
         let started = Instant::now();
         let api = if matches!(check, Check::Addressed { .. }) { &self.quick } else { &self.full };
         let answer = api.chat_once(&request).map_err(|e| log::warn!("{} check couldn't run: {e:#}", check.name())).ok();
@@ -76,7 +89,7 @@ impl Checker {
         let started = Instant::now();
         let mut retried = false;
         loop {
-            let mut request: Value = serde_json::from_str(&build_request_once(&self.model, &messages, &options))?;
+            let mut request = self.request(&messages, &options);
             let schema = !NO_SCHEMA.load(Ordering::Relaxed);
             if schema {
                 structured::with_schema(&mut request, shape);

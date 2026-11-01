@@ -335,7 +335,7 @@ impl Store {
 fn fill_from_build_env(settings: &mut Settings) -> bool {
     let a = &mut settings.assistant;
     let filled = |a: &Assistant| {
-        (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some(), a.headers.is_empty())
+        (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some(), a.headers.is_empty(), a.check_params.is_some())
     };
     let before = filled(a);
     if a.base_url.is_none() {
@@ -346,6 +346,14 @@ fn fill_from_build_env(settings: &mut Settings) -> bool {
     }
     if a.api_key.is_none() {
         a.api_key = option_env!("LLM_API_KEY").and_then(|v| Secret::try_from(v).ok());
+    }
+    if a.check_params.is_none()
+        && let Some(json) = option_env!("LLM_CHECK_PARAMS")
+    {
+        match serde_json::from_str(json) {
+            Ok(params) => a.check_params = Some(params),
+            Err(e) => log::warn!("LLM_CHECK_PARAMS in local.env: {e}"),
+        }
     }
     if a.headers.is_empty()
         && let Some(json) = option_env!("LLM_HEADERS")
@@ -366,8 +374,7 @@ fn fill_from_build_env(settings: &mut Settings) -> bool {
 }
 
 /// `current` with each chat option that is still at its default replaced by the one from
-/// `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_THINKING` (on/off),
-/// `LLM_REASONING_EFFORT` (the server's word for a level), `LLM_STOP` (`|`-separated),
+/// `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_STOP` (`|`-separated),
 /// `LLM_CHAT_TEMPLATE_KWARGS` and `LLM_EXTRA_PARAMS` (JSON objects), `LLM_TIMEOUT_S` and
 /// `LLM_MAX_TOOL_ROUNDS`. `None` when none of them is set.
 fn fill_chat_options(current: &ChatOptions) -> Option<ChatOptions> {
@@ -377,15 +384,12 @@ fn fill_chat_options(current: &ChatOptions) -> Option<ChatOptions> {
     let mut found = false;
     let number = |v: &str| v.trim().parse::<f64>().ok().map(Value::from);
     let integer = |v: &str| v.trim().parse::<u64>().ok().map(Value::from);
-    let word = |v: &str| Some(Value::from(v.trim().to_lowercase()));
     let json = |v: &str| serde_json::from_str::<Value>(v).ok();
     let stops = |v: &str| Some(Value::from(v.split('|').map(str::to_owned).collect::<Vec<_>>()));
-    let fields: [(&str, Option<&str>, &dyn Fn(&str) -> Option<Value>); 10] = [
+    let fields: [(&str, Option<&str>, &dyn Fn(&str) -> Option<Value>); 8] = [
         ("temperature", option_env!("LLM_TEMPERATURE"), &number),
         ("top_p", option_env!("LLM_TOP_P"), &number),
         ("max_tokens", option_env!("LLM_MAX_TOKENS"), &integer),
-        ("thinking", option_env!("LLM_THINKING"), &word),
-        ("reasoning_effort", option_env!("LLM_REASONING_EFFORT"), &word),
         ("stop", option_env!("LLM_STOP"), &stops),
         ("chat_template_kwargs", option_env!("LLM_CHAT_TEMPLATE_KWARGS"), &json),
         ("extra_params", option_env!("LLM_EXTRA_PARAMS"), &json),

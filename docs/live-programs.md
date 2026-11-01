@@ -21,7 +21,7 @@ It may look at the data first (call the tool, read the page), then drafts the pr
    gcal__list_events?* Allow grants that tool to this program (reading, or changing things if the
    tool writes); the owner must have approved the tool for the assistant on the web page's Tools
    tab before.
-3. The result shows on the screen, with **As the home screen**, **As a card on home** and
+3. The result shows on the screen, with **Make it the home screen**, **Add it to home as a card** and
    **Not now**. The assistant gets a report: errors with their line, `log()` lines, and the start
    of every call's result, and fixes the program until it looks right.
 4. A tap on one of the first two saves the program to the card and starts it. Only a tap can
