@@ -72,7 +72,7 @@ pub fn start(ip: &str) -> Result<Web> {
         ctrl_port: 32768,
         stack_size: 20 * 1024,
         max_sockets: 4,
-        max_handlers: 28,
+        max_handlers: 32,
         priority: 4,
         core: 1,
     })
@@ -246,6 +246,7 @@ fn routes(server: &mut Server) -> Result<()> {
     server.route(Method::Get, "/api/schema", authed(|req| req.json(200, &settings_web::schema())))?;
     server.route(Method::Get, "/api/settings", authed(|req| req.json(200, &settings_document())))?;
     server.route(Method::Post, "/api/settings", authed(post_settings))?;
+    server.route(Method::Post, "/api/certificates", authed(post_certificate))?;
     server.route(
         Method::Post,
         "/api/token",
@@ -264,10 +265,36 @@ fn routes(server: &mut Server) -> Result<()> {
 }
 
 fn settings_document() -> Value {
+    let changes: Vec<Value> = crate::certificates::pending()
+        .into_iter()
+        .map(|c| {
+            json!({
+                "provider": c.provider,
+                "server": c.server,
+                "trusted": c.trusted.map(|f| f.to_string()),
+                "presented": c.presented.to_string(),
+            })
+        })
+        .collect();
     json!({
         "generation": crate::settings::generation(),
         "settings": settings_web::redacted(&crate::settings::current()),
+        // Self-signed certificates that changed, waiting for the owner (`crate::certificates`).
+        "certificate_changes": changes,
     })
+}
+
+/// `{"provider": name}`: trusts the new certificate that provider's server presented.
+fn post_certificate(req: &mut Request) -> Result<()> {
+    let body = req.body(1024)?;
+    let provider = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["provider"].as_str().map(str::to_owned));
+    let Some(provider) = provider else {
+        return req.json(400, &json!({ "ok": false, "error": "provider is required" }));
+    };
+    match crate::certificates::accept(&provider) {
+        Ok(()) => req.json(200, &settings_document()),
+        Err(e) => req.json(404, &json!({ "ok": false, "error": e })),
+    }
 }
 
 /// `{generation, settings}`: the whole settings document, applied or rejected as a whole.

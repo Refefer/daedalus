@@ -62,6 +62,10 @@ impl<T: Named, const MAX: usize> NamedList<T, MAX> {
         self.0.len()
     }
 
+    pub(super) fn get_mut(&mut self, name: &str) -> Option<&mut T> {
+        self.0.iter_mut().find(|e| e.name().as_str() == name)
+    }
+
     /// Keeps the entries `keep` says yes to.
     pub(super) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
         self.0.retain(keep);
@@ -103,6 +107,69 @@ pub struct Provider {
     /// How long to wait for it.
     #[serde(default)]
     pub timeout_s: TimeoutSecs,
+    /// Accept a self-signed certificate from an `https://` server (one on the owner's network):
+    /// the first one it presents is trusted ([`Provider::certificate`]) and must stay the same.
+    #[serde(default)]
+    pub accept_self_signed: bool,
+    /// The self-signed certificate trusted for this provider, set by the device when it first
+    /// connects (with `accept_self_signed`); a different one is refused until the owner
+    /// accepts it.
+    #[serde(default)]
+    pub certificate: Option<PinnedCertificate>,
+}
+
+impl Provider {
+    /// The trusted certificate for `server` (`host:port`), when it was trusted for that server.
+    pub fn pinned_for(&self, server: &str) -> Option<&Fingerprint> {
+        self.certificate.as_ref().filter(|c| c.server == server).map(|c| &c.sha256)
+    }
+}
+
+/// A certificate's SHA-256, written as colon-separated hex pairs (`AB:CD:…`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Fingerprint(pub [u8; 32]);
+
+impl TryFrom<String> for Fingerprint {
+    type Error = Invalid;
+    fn try_from(s: String) -> Result<Self, Invalid> {
+        let hex: String = s.chars().filter(|c| *c != ':').collect();
+        let mut bytes = [0u8; 32];
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return invalid("a certificate fingerprint is 32 bytes of hex");
+        }
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("checked hex");
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl From<Fingerprint> for String {
+    fn from(f: Fingerprint) -> String {
+        f.to_string()
+    }
+}
+
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex: Vec<String> = self.0.iter().map(|b| format!("{b:02X}")).collect();
+        f.write_str(&hex.join(":"))
+    }
+}
+
+impl fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// A trusted self-signed certificate: for which server (`host:port`), and its fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedCertificate {
+    pub server: String,
+    pub sha256: Fingerprint,
 }
 
 impl Named for Provider {

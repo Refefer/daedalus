@@ -587,8 +587,8 @@ bounded!(
 
 pub mod models;
 pub use models::{
-    LanguageModel, LanguageModels, Name, Named, Provider, Providers, RequestOptions, Resolved, SpeechToTextModel, SpeechToTextModels,
-    TextToSpeechModel, TextToSpeechModels,
+    Fingerprint, LanguageModel, LanguageModels, Name, Named, PinnedCertificate, Provider, Providers, RequestOptions, Resolved,
+    SpeechToTextModel, SpeechToTextModels, TextToSpeechModel, TextToSpeechModels,
 };
 
 /// An MCP server the assistant may use (its tools still need approving).
@@ -1421,6 +1421,19 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Trusts the self-signed certificate `sha256` for `provider`'s server `server` (`host:port`),
+    /// replacing any other; only for a provider that accepts self-signed certificates. Whether
+    /// it changed anything.
+    pub fn trust_certificate(&mut self, provider: &str, server: &str, sha256: Fingerprint) -> bool {
+        match self.providers.get_mut(provider) {
+            Some(p) if p.accept_self_signed && p.pinned_for(server) != Some(&sha256) => {
+                p.certificate = Some(PinnedCertificate { server: server.to_owned(), sha256 });
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The chat model with its provider, if set and both exist.
     pub fn chat(&self) -> Option<Resolved<'_, LanguageModel>> {
         models::resolve(&self.providers, &self.language_models, self.assistant.chat.as_ref())
@@ -1777,6 +1790,21 @@ mod tests {
         assert!(Settings::default().chat().is_none());
         let back = Settings::from_json_strict(settings.to_json().as_bytes()).unwrap();
         assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn a_pinned_certificate_belongs_to_its_server() {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "name": "router", "base_url": "https://192.168.8.233:8444/v1", "accept_self_signed": true,
+            "certificate": { "server": "192.168.8.233:8444", "sha256": "ab".repeat(32) }
+        }))
+        .unwrap();
+        let pin = provider.pinned_for("192.168.8.233:8444").unwrap();
+        assert!(pin.to_string().starts_with("AB:AB:") && pin.to_string().len() == 95);
+        assert!(provider.pinned_for("192.168.8.233:9000").is_none(), "another server: not trusted");
+        let back: Provider = serde_json::from_str(&serde_json::to_string(&provider).unwrap()).unwrap();
+        assert_eq!(back, provider);
+        assert!(Fingerprint::try_from("12:34".to_owned()).is_err());
     }
 
     #[test]

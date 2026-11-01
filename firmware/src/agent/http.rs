@@ -1,5 +1,6 @@
-//! A small blocking HTTP/1.1 client: one request per connection, over TCP or TLS (esp-tls with
-//! the certificate bundle, over a socket connected here), framing from `voice_core::http`.
+//! A small blocking HTTP/1.1 client: one request per connection, over TCP or TLS (esp-tls over a
+//! socket connected here, checked against the certificate bundle, or for a provider the owner
+//! marked, a self-signed certificate pinned by fingerprint), framing from `voice_core::http`.
 //!
 //! Names are resolved here and the socket connected to a checked address, then TLS runs over it
 //! (SNI and the certificate checked against the name). A URL a model chose is held to
@@ -20,7 +21,8 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::ffi::CString;
+use std::os::fd::IntoRawFd;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -28,8 +30,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use esp_idf_svc::hal::cpu::Core;
-use esp_idf_svc::sys::{self, EspError};
-use esp_idf_svc::tls::{Config as TlsConfig, EspTls, Socket};
+use esp_idf_svc::sys;
 use voice_core::http::{BodyDecoder, ResponseHeaders, Url, parse_head, request_head};
 use voice_core::url_guard::Policy;
 
@@ -40,30 +41,129 @@ const SLICE: Duration = Duration::from_millis(250);
 
 enum Stream {
     Plain(TcpStream),
-    Tls(Box<EspTls<Adopted>>),
+    Tls(Tls),
 }
 
-/// A connected socket handed to esp-tls, which closes it (so it is given up on release).
-struct Adopted(Option<TcpStream>);
+/// An esp-tls client session over a socket connected here (which it then owns and closes).
+/// Driven through the C API rather than `EspTls`, which doesn't expose the session: a pinned
+/// certificate needs the one the server presented.
+struct Tls {
+    raw: *mut sys::esp_tls,
+}
 
-impl Socket for Adopted {
-    fn handle(&self) -> i32 {
-        self.0.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+impl Tls {
+    /// Runs the handshake over `stream`. Checked: against the certificate bundle, with the
+    /// name; otherwise nothing is verified here (the caller compares the fingerprint).
+    fn connect(stream: TcpStream, host: &str, timeout: Duration, checked: bool) -> Result<Self> {
+        // SAFETY: plain C calls; `raw` is owned by `Tls` from here on, and the socket by it.
+        let raw = unsafe { sys::esp_tls_init() };
+        if raw.is_null() {
+            bail!("TLS: out of memory");
+        }
+        let tls = Tls { raw };
+        let fd = stream.into_raw_fd();
+        // SAFETY: a fresh session and a connected socket it takes over.
+        unsafe {
+            sys::esp!(sys::esp_tls_set_conn_sockfd(raw, fd)).context("TLS socket")?;
+            sys::esp!(sys::esp_tls_set_conn_state(raw, sys::esp_tls_conn_state_ESP_TLS_CONNECTING)).context("TLS state")?;
+        }
+        let name = CString::new(host).context("host name")?;
+        // SAFETY: an all-zero esp_tls_cfg is its documented default (no options set).
+        let mut cfg: sys::esp_tls_cfg = unsafe { std::mem::zeroed() };
+        cfg.timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        if checked {
+            cfg.common_name = name.as_ptr();
+            cfg.crt_bundle_attach = Some(sys::esp_crt_bundle_attach);
+        } else {
+            // No certificate source: esp-tls doesn't verify (CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY).
+            cfg.skip_common_name = true;
+        }
+        // SAFETY: `cfg` and `name` outlive the call; `raw` is a fresh session on our socket.
+        let ret = unsafe { sys::esp_tls_conn_new_sync(name.as_ptr(), host.len() as i32, 0, &cfg, raw) };
+        if ret != 1 {
+            bail!("TLS connection failed ({ret})");
+        }
+        Ok(tls)
     }
 
-    fn release(&mut self) -> Result<(), EspError> {
-        if let Some(stream) = self.0.take() {
-            let _ = stream.into_raw_fd();
+    /// The SHA-256 of the certificate the server presented.
+    fn peer_fingerprint(&self) -> Option<[u8; 32]> {
+        // SAFETY: the session is established; mbedTLS keeps the peer's certificate (raw DER in
+        // `raw.p`, `raw.len` bytes) while the session lives.
+        unsafe {
+            let ssl = sys::esp_tls_get_ssl_context(self.raw).cast::<sys::mbedtls_ssl_context>();
+            if ssl.is_null() {
+                return None;
+            }
+            let crt = sys::mbedtls_ssl_get_peer_cert(ssl);
+            if crt.is_null() || (*crt).raw.p.is_null() {
+                return None;
+            }
+            let mut out = [0u8; 32];
+            (sys::mbedtls_sha256((*crt).raw.p, (*crt).raw.len, out.as_mut_ptr(), 0) == 0).then_some(out)
+        }
+    }
+
+    /// Bytes read, 0 at the end; `Err(code)` for esp-tls's (WANT_READ when a wait slice passes).
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        let n = unsafe { sys::esp_tls_conn_read(self.raw, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 { Ok(n as usize) } else { Err(n as i32) }
+    }
+
+    fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+        while !buf.is_empty() {
+            // SAFETY: as for `read`.
+            let n = unsafe { sys::esp_tls_conn_write(self.raw, buf.as_ptr().cast(), buf.len()) };
+            if n == sys::ESP_TLS_ERR_SSL_WANT_WRITE as isize || n == sys::ESP_TLS_ERR_SSL_WANT_READ as isize {
+                continue;
+            }
+            if n <= 0 {
+                bail!("TLS write failed ({n})");
+            }
+            buf = &buf[n as usize..];
         }
         Ok(())
     }
 }
 
+impl Drop for Tls {
+    fn drop(&mut self) {
+        // SAFETY: owned session; this also closes its socket.
+        unsafe { sys::esp_tls_conn_destroy(self.raw) };
+    }
+}
+
+/// How an `https://` server's certificate is trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Certificate {
+    /// Checked against the public authorities (the certificate bundle) and the name.
+    Checked,
+    /// Self-signed (the owner said so for this server): the one with fingerprint `pinned`, or
+    /// whatever it presents when none is trusted yet (the response then carries it, to be
+    /// trusted from then on). Only servers the owner configured can be reached this way.
+    SelfSigned { pinned: Option<[u8; 32]> },
+}
+
+/// A self-signed certificate other than the trusted one (`Certificate::SelfSigned`).
+#[derive(Debug)]
+pub struct CertificateChanged {
+    pub presented: [u8; 32],
+}
+
+impl std::fmt::Display for CertificateChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server's certificate isn't the one trusted for it")
+    }
+}
+
+impl std::error::Error for CertificateChanged {}
+
 /// Which addresses a request may reach.
 #[derive(Clone, Copy)]
 pub enum Reach<'a> {
-    /// An endpoint the owner configured (the assistant, an MCP server): any address.
-    Configured,
+    /// An endpoint the owner configured (a provider, an MCP server): any address.
+    Configured(Certificate),
     /// A URL a model chose: held to the address floor and the owner's lists.
     Guarded(&'a Policy),
 }
@@ -76,7 +176,8 @@ unsafe impl Send for Stream {}
 pub type Cancel<'a> = &'a dyn Fn() -> bool;
 
 impl Stream {
-    fn connect(url: &Url, timeout: Duration, reach: Reach<'_>) -> Result<Self> {
+    /// Connected, and the fingerprint of a self-signed certificate it accepted.
+    fn connect(url: &Url, timeout: Duration, reach: Reach<'_>) -> Result<(Self, Option<[u8; 32]>)> {
         if let Reach::Guarded(policy) = reach {
             policy.check_host(&url.host).map_err(|e| anyhow!(e))?;
         }
@@ -99,17 +200,29 @@ impl Stream {
         stream.set_write_timeout(Some(timeout))?;
         stream.set_nodelay(true).ok();
         if !url.tls {
-            return Ok(Self::Plain(stream));
+            return Ok((Self::Plain(stream), None));
         }
-        let mut tls = EspTls::adopt(Adopted(Some(stream))).context("TLS")?;
-        let config = TlsConfig {
-            common_name: Some(&url.host),
-            use_crt_bundle_attach: true,
-            timeout_ms: timeout.as_millis() as u32,
-            ..Default::default()
+        let certificate = match reach {
+            Reach::Configured(certificate) => certificate,
+            Reach::Guarded(_) => Certificate::Checked,
         };
-        tls.negotiate(&url.host, &config).map_err(|e| anyhow!("TLS connection: {e}"))?;
-        Ok(Self::Tls(Box::new(tls)))
+        let checked = certificate == Certificate::Checked;
+        let tls = Tls::connect(stream, &url.host, timeout, checked).map_err(|e| {
+            if checked {
+                anyhow!("{e:#} (if the server has a self-signed certificate, turn on \"Accept a self-signed certificate\" for its provider)")
+            } else {
+                e
+            }
+        })?;
+        let mut presented = None;
+        if let Certificate::SelfSigned { pinned } = certificate {
+            let seen = tls.peer_fingerprint().ok_or_else(|| anyhow!("the server presented no certificate"))?;
+            if pinned.is_some_and(|p| p != seen) {
+                return Err(CertificateChanged { presented: seen }.into());
+            }
+            presented = Some(seen);
+        }
+        Ok((Self::Tls(tls), presented))
     }
 
     /// Reads what is available, waiting until `deadline` (or cancellation).
@@ -134,8 +247,8 @@ impl Stream {
             Self::Tls(s) => loop {
                 match s.read(buf) {
                     Ok(n) => return Ok(n),
-                    Err(e) if e.code() == sys::ESP_TLS_ERR_SSL_WANT_READ as i32 => waited()?,
-                    Err(e) => return Err(anyhow!("TLS read: {e}")),
+                    Err(code) if code == sys::ESP_TLS_ERR_SSL_WANT_READ as i32 => waited()?,
+                    Err(code) => return Err(anyhow!("TLS read failed ({code})")),
                 }
             },
         }
@@ -144,7 +257,7 @@ impl Stream {
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
         match self {
             Self::Plain(s) => s.write_all(buf).map_err(Into::into),
-            Self::Tls(s) => s.write_all(buf).map_err(|e| anyhow!("TLS write: {e}")),
+            Self::Tls(s) => s.write_all(buf),
         }
     }
 }
@@ -153,12 +266,22 @@ impl Stream {
 pub struct Response {
     pub status: u16,
     pub headers: ResponseHeaders,
+    /// A self-signed certificate accepted without a trusted one (`Certificate::SelfSigned`):
+    /// its fingerprint, to trust from now on.
+    pub certificate: Option<[u8; 32]>,
     /// Longest wait for the next bytes.
     timeout: Duration,
     stream: Stream,
     decoder: BodyDecoder,
     decoded: Vec<u8>,
     pos: usize,
+}
+
+/// The fingerprint of the certificate an `https://` server presents (not verified: for
+/// trusting a self-signed one the owner configured).
+pub fn presented_certificate(url: &Url, timeout: Duration) -> Result<[u8; 32]> {
+    let (_, presented) = Stream::connect(url, timeout, Reach::Configured(Certificate::SelfSigned { pinned: None }))?;
+    presented.ok_or_else(|| anyhow!("not an https:// server"))
 }
 
 /// POSTs `body` to `url` + `path` (an endpoint the owner configured); returns once the response
@@ -169,9 +292,10 @@ pub fn post(
     headers: &[(&str, &str)],
     body: &[u8],
     timeout: Duration,
+    certificate: Certificate,
     cancelled: Cancel<'_>,
 ) -> Result<Response> {
-    request("POST", url, path, headers, Some(body), timeout, Reach::Configured, cancelled)
+    request("POST", url, path, headers, Some(body), timeout, Reach::Configured(certificate), cancelled)
 }
 
 /// GETs `url` + `path`; returns once the response head has arrived. Redirects aren't followed.
@@ -197,8 +321,12 @@ fn request(
     reach: Reach<'_>,
     cancelled: Cancel<'_>,
 ) -> Result<Response> {
-    let mut stream =
-        Stream::connect(url, timeout, reach).with_context(|| format!("can't reach {}", url.host_header()))?;
+    let (mut stream, certificate) = match Stream::connect(url, timeout, reach) {
+        Ok(connected) => connected,
+        // Kept as is, so the caller can tell (and offer to trust the new one).
+        Err(e) if e.is::<CertificateChanged>() => return Err(e),
+        Err(e) => return Err(e.context(format!("can't reach {}", url.host_header()))),
+    };
     stream.write_all(&request_head(method, url, path, headers, body.map(<[u8]>::len)))?;
     if let Some(body) = body {
         stream.write_all(body)?;
@@ -219,6 +347,7 @@ fn request(
     let mut response = Response {
         status: head.status,
         headers: head.headers,
+        certificate,
         timeout,
         stream,
         decoder: head.body,

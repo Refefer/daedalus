@@ -7,6 +7,7 @@ mod board;
 mod capture;
 mod checker;
 mod clock;
+mod certificates;
 mod confirm;
 #[cfg(feature = "dev-console")]
 mod console;

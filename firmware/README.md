@@ -196,7 +196,14 @@ speak the text for its own microphone to hear, which tests recordings and the no
   text posts `/audio/transcriptions` (multipart WAV, 16 kHz); text to speech posts
   `/audio/speech` with `response_format: "pcm"` and plays 24 kHz mono s16le. Names must resolve:
   the page refuses a model whose provider doesn't exist, and stored settings with one drop it
-  (with a warning in the log) so the device still starts. Settings stored by older firmware
+  (with a warning in the log) so the device still starts. An `https://` provider on your own
+  network with a self-signed certificate: turn on its "Accept a self-signed certificate". The
+  device then trusts the certificate the server presents when the provider is saved (or on its
+  first request, if the server was down) and from then on only that one (its SHA-256 shows as
+  the provider's "Trusted certificate"; `src/certificates.rs`). A different one is refused: the
+  device says so, and Settings on the web page shows both fingerprints and **Accept the new
+  certificate**. Public servers are always checked against the certificate bundle, and URLs a
+  model chooses can never skip that. Settings stored by older firmware
   (version 2) become provider `default` and models `chat`, `checks`, `speech-to-text` and
   `text-to-speech`, sending the same requests as before.
 - **Conversations:** after an answer the device listens for a follow-up without the wake word

@@ -99,6 +99,8 @@ function show(tab) {
 
 let schema = null;
 let doc = null;
+/** Self-signed certificates that changed, waiting to be accepted (from the settings document). */
+let certificateChanges = [];
 let generation = null;
 let dirty = false;
 /** Fields whose text doesn't parse yet (JSON), by path. */
@@ -109,6 +111,7 @@ async function loadSettings() {
   const { data } = await api('/api/settings');
   doc = data.settings;
   generation = data.generation;
+  certificateChanges = data.certificate_changes || [];
   dirty = false;
   pending.clear();
   render();
@@ -128,7 +131,30 @@ function touched() {
 
 function render() {
   const form = $('settings-form');
-  form.replaceChildren(...schema.sections.map((f) => fieldNode(f, doc, f.key)));
+  form.replaceChildren(...certificateChanges.map(certificateNotice), ...schema.sections.map((f) => fieldNode(f, doc, f.key)));
+}
+
+/** A provider's server presented a different self-signed certificate: the device refuses it
+ *  until it's accepted here. */
+function certificateNotice(change) {
+  return el('div', { class: 'panel cert-change' },
+    el('b', { text: `The server for "${change.provider}" (${change.server}) presented a different certificate` }),
+    el('p', { text: 'The device won\'t use it until you accept it. Accept only if you changed or renewed that server\'s certificate; otherwise something else may be answering in its place.' }),
+    el('p', { class: 'fingerprint', text: `Trusted: ${change.trusted || 'none'}` }),
+    el('p', { class: 'fingerprint', text: `Presented: ${change.presented}` }),
+    el('button', {
+      type: 'button', text: 'Accept the new certificate',
+      onclick: async () => {
+        if (dirty) { message('Save or discard your changes first', 'error'); return; }
+        const { ok, data } = await api('/api/certificates', { method: 'POST', json: { provider: change.provider } });
+        if (!ok) { message(data.error || 'Not accepted', 'error'); return; }
+        doc = data.settings;
+        generation = data.generation;
+        certificateChanges = data.certificate_changes || [];
+        render();
+        message(`Accepted the new certificate for ${change.provider}`, 'good');
+      },
+    }));
 }
 
 function fieldNode(f, parent, path) {
@@ -208,6 +234,10 @@ function controlFor(f, parent, path) {
           onchange: (e) => set(e.target.value === '' ? (f.optional ? null : '') : Number(e.target.value)),
         }),
         f.unit ? el('span', { class: 'unit', text: f.unit }) : null);
+    case 'readonly':
+      // Set by the device (a provider's trusted certificate): shown, posted back as it came.
+      return el('div', { class: 'readonly',
+        text: value == null ? 'None yet' : value.sha256 ? `${value.sha256} (${value.server})` : JSON.stringify(value) });
     case 'ref': {
       // A name from another list of this document (providers, models): picked from the names
       // there now, so new and renamed entries show up without a reload.
@@ -326,6 +356,7 @@ $('save').addEventListener('click', async () => {
     if (ok) {
       doc = data.settings;
       generation = data.generation;
+      certificateChanges = data.certificate_changes || [];
       dirty = false;
       render();
       message('Saved', 'good');

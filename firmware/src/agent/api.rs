@@ -23,6 +23,10 @@ struct Connection {
     authorization: Option<String>,
     headers: voice_core::settings::Headers,
     timeout: Duration,
+    certificate: http::Certificate,
+    /// The provider's name and `host:port`, for trusting a self-signed certificate.
+    provider: String,
+    server: String,
     /// "chat on lan (http://…)", for messages.
     label: String,
 }
@@ -31,12 +35,21 @@ impl Connection {
     fn new(provider: &Provider, model_name: &str) -> Option<Self> {
         let base = provider.base_url.as_str();
         let url = Url::parse(base).map_err(|e| log::warn!("provider {}: {e}", provider.name.as_str())).ok()?;
+        let server = format!("{}:{}", url.host, url.port);
+        let certificate = if provider.accept_self_signed {
+            http::Certificate::SelfSigned { pinned: provider.pinned_for(&server).map(|f| f.0) }
+        } else {
+            http::Certificate::Checked
+        };
         Some(Self {
             url,
             base: base.to_owned(),
             authorization: provider.api_key.as_ref().map(|k| format!("Bearer {}", k.as_str())),
             headers: provider.headers.clone(),
             timeout: Duration::from_secs(u64::from(provider.timeout_s.get())),
+            certificate,
+            provider: provider.name.as_str().to_owned(),
+            server,
             label: format!("{model_name} on {} ({base})", provider.name.as_str()),
         })
     }
@@ -145,7 +158,22 @@ impl Api {
             headers.retain(|(own, _)| !own.eq_ignore_ascii_case(name));
             headers.push((name, value));
         }
-        let mut response = http::post(&to.url, path, &headers, body, timeout, &self.cancel)?;
+        let mut response = match http::post(&to.url, path, &headers, body, timeout, to.certificate, &self.cancel) {
+            Ok(response) => response,
+            Err(e) => {
+                if let Some(changed) = e.downcast_ref::<http::CertificateChanged>() {
+                    crate::certificates::changed(&to.provider, &to.server, changed.presented);
+                    return Err(anyhow!(
+                        "{} presented a different certificate than the trusted one; accept it on the web page (Settings) if you changed it",
+                        to.label
+                    ));
+                }
+                return Err(e);
+            }
+        };
+        if let (http::Certificate::SelfSigned { pinned: None }, Some(seen)) = (to.certificate, response.certificate) {
+            crate::certificates::trust_first(&to.provider, &to.server, seen);
+        }
         if !(200..300).contains(&response.status) {
             let detail = response.text(300, &self.cancel).unwrap_or_default();
             let message = format!("{}{path} returned {}: {detail}", to.base, response.status);

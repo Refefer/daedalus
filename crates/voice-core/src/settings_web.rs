@@ -146,6 +146,8 @@ pub enum Kind {
     Group(&'static [Field]),
     /// The name of an entry in the top-level list `list` (picked from the names there).
     Ref { list: &'static str },
+    /// Shown, not edited (the device sets it); posted back as it came.
+    ReadOnly,
     List { max_items: usize, fields: &'static [Field] },
 }
 
@@ -251,6 +253,18 @@ pub const SCHEMA: &[Field] = &[
                     "Sent with every request to this server, e.g. {\"X-Api-Key\": \"…\"}. One named here replaces the device's own (Authorization replaces the API key). Values show as **** once saved",
                 ),
                 field("timeout_s", "Timeout", int(TimeoutSecs::MIN as i64, TimeoutSecs::MAX as i64, "s")),
+                helped(
+                    "accept_self_signed",
+                    "Accept a self-signed certificate",
+                    Kind::Bool,
+                    "For an https:// server on your own network whose certificate no public authority signed. The device trusts the certificate it sees when you save, and refuses a different one until you accept it",
+                ),
+                optional(
+                    "certificate",
+                    "Trusted certificate",
+                    Kind::ReadOnly,
+                    "Set by the device. When the server's certificate changes, Settings shows it to accept",
+                ),
             ],
         },
         "The servers models run on",
@@ -508,6 +522,7 @@ impl Field {
                 out["type"] = "group".into();
                 out["fields"] = fields.iter().map(Field::to_json).collect();
             }
+            Kind::ReadOnly => out["type"] = "readonly".into(),
             Kind::Ref { list } => {
                 out["type"] = "ref".into();
                 out["source"] = (*list).into();

@@ -88,7 +88,7 @@ fn server(name: &str) -> Result<(McpServer, OAuthClient)> {
 
 fn get_text(url: &str) -> Result<(u16, String)> {
     let parsed = Url::parse(url).map_err(|e| anyhow!(e))?;
-    let mut response = http::get(&parsed, "", &[("Accept", "application/json")], TIMEOUT, Reach::Configured, &|| false)?;
+    let mut response = http::get(&parsed, "", &[("Accept", "application/json")], TIMEOUT, Reach::Configured(http::Certificate::Checked), &|| false)?;
     let body = response.text(64 * 1024, &|| false)?;
     Ok((response.status, body))
 }
@@ -96,7 +96,7 @@ fn get_text(url: &str) -> Result<(u16, String)> {
 fn post_form(url: &str, body: &str) -> Result<(u16, String)> {
     let parsed = Url::parse(url).map_err(|e| anyhow!(e))?;
     let headers = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")];
-    let mut response = http::post(&parsed, "", &headers, body.as_bytes(), TIMEOUT, &|| false)?;
+    let mut response = http::post(&parsed, "", &headers, body.as_bytes(), TIMEOUT, http::Certificate::Checked, &|| false)?;
     let text = response.text(64 * 1024, &|| false)?;
     Ok((response.status, text))
 }

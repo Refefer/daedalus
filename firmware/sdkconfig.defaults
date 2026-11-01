@@ -83,6 +83,11 @@ CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
 CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=4096
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+# A provider the owner marks "Accept a self-signed certificate" connects without a certificate
+# source, which esp-tls then doesn't verify. Every other connection attaches the bundle above
+# (agent/http.rs), so nothing else changes.
+CONFIG_ESP_TLS_INSECURE=y
+CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y
 
 # Static data (.bss) in PSRAM where allowed: lwIP's and Wi-Fi's move automatically; our own
 # statics opt in with EXT_RAM_BSS_ATTR-style placement. (From ~/Projects/ai-town, same board family.)

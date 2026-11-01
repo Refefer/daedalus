@@ -100,7 +100,7 @@ impl Client {
                 headers.push(("Mcp-Session-Id", id));
             }
         }
-        let mut response = http::post(&self.url, "", &headers, body.as_bytes(), TIMEOUT, cancel)?;
+        let mut response = http::post(&self.url, "", &headers, body.as_bytes(), TIMEOUT, http::Certificate::Checked, cancel)?;
         let media = response.headers.media_type();
         let session = response.headers.mcp_session_id.clone();
         let text = response.text(MAX_BODY, cancel)?;

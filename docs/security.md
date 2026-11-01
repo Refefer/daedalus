@@ -56,6 +56,15 @@ the card). Its protections:
   (a renamed provider needs its key typed again), since headers often carry a gateway's key;
   header names and values are checked so a header can't add another or end the request head,
   and the headers that frame a request can't be set.
+- **Self-signed certificates:** only for a provider the owner marks "Accept a self-signed
+  certificate". Trust on first use, then pinned: the device trusts the certificate the server
+  presents when the provider is saved (or on its first request) and refuses any other, which
+  waits on the settings page for the owner to accept (both SHA-256 fingerprints shown). Every
+  other TLS connection, and any URL a model chooses (`web_fetch`, search), is checked against
+  the certificate bundle; the build option that allows skipping verification
+  (`CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY`) only takes effect for a connection made without a
+  certificate source, which `agent/http.rs` does only for such a provider, then compares the
+  fingerprint itself. The first sight is unverified: save the provider on a network you trust.
 - **Input:** a settings document is at most 16 KB, parsed strictly (`Settings::from_json_strict`:
   the same validation as stored settings, unknown fields rejected) and applied whole or not at
   all. Saves from a stale copy are refused (409).

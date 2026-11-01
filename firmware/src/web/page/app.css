@@ -88,3 +88,7 @@ pre.log { font-size: 12px; white-space: pre-wrap; background: var(--bg); padding
 .signin-box { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
 .signin-box p { margin: 4px 0; }
 .code { font-family: ui-monospace, monospace; letter-spacing: .08em; font-size: 18px; }
+.readonly, .fingerprint { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; color: var(--dim); }
+.readonly { padding-top: 7px; }
+.cert-change { border: 1px solid var(--error); }
+.cert-change p { margin: 6px 0; }

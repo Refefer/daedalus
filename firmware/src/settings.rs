@@ -149,6 +149,9 @@ pub fn apply(new: Settings) -> Settings {
     if old.web != applied.web {
         crate::net::web_changed();
     }
+    if old.providers != applied.providers {
+        crate::certificates::check_new(&applied);
+    }
     applied
 }
 
