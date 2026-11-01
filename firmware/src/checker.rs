@@ -35,8 +35,9 @@ impl Checker {
     /// `None` without a model for the checks (or the chat). Requests stop when `cancel` says so.
     pub fn new(cancel: fn() -> bool) -> Option<Self> {
         let settings = crate::settings::current();
-        let full = Api::for_checks(&settings)?.with_cancel(cancel);
-        let quick = Api::for_checks(&settings)?.with_cancel(cancel).with_chat_timeout(ADDRESSED_TIMEOUT);
+        let log = crate::chatlog::ChatLog::daily("checks");
+        let full = Api::for_checks(&settings)?.with_cancel(cancel).with_log(log.clone());
+        let quick = Api::for_checks(&settings)?.with_cancel(cancel).with_chat_timeout(ADDRESSED_TIMEOUT).with_log(log);
         let mut options = full.options().clone();
         options.temperature = Hundredths::try_from(0.0).ok();
         Some(Self { options, quick, full })

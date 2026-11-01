@@ -85,6 +85,12 @@ aren't part of the meeting included. Transcribing and note-taking send the audio
 to the configured endpoint, like the assistant's own conversations. Delete recordings from the
 web page when they're no longer needed.
 
+Saved chats (Settings → Debugging, off by default) are kept unencrypted on the card too, in
+`w7c/chats/`: what the assistant heard, the whole prompt (system prompt, recent conversation,
+lists, notes or pages that were read), its replies and what every tool returned. Provider keys
+and headers aren't in them (they're HTTP headers, not part of the request body). Turn it off
+and delete them (Status tab) when done debugging.
+
 Answers on the web page are rendered as text (lists and bold are built as elements; nothing the
 model writes is inserted as HTML).
 

@@ -8,6 +8,7 @@
 //! redirects to HTTPS. See docs/security.md.
 
 mod ask;
+mod chats;
 mod live;
 mod mcp;
 mod httpd;
@@ -72,7 +73,7 @@ pub fn start(ip: &str) -> Result<Web> {
         ctrl_port: 32768,
         stack_size: 20 * 1024,
         max_sockets: 4,
-        max_handlers: 32,
+        max_handlers: 40,
         priority: 4,
         core: 1,
     })
@@ -256,6 +257,7 @@ fn routes(server: &mut Server) -> Result<()> {
         }),
     )?;
     recordings::routes(server)?;
+    chats::routes(server)?;
     ask::routes(server)?;
     mcp::routes(server)?;
     live::routes(server)?;

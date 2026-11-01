@@ -270,6 +270,8 @@ pub fn take_narration(arguments: &str) -> (String, Option<String>) {
 pub struct ChatDelta {
     /// Visible text in this chunk (may be empty).
     pub content: String,
+    /// Reasoning the server sends apart from the text (`reasoning_content` or `reasoning`).
+    pub reasoning: String,
     pub finish_reason: Option<String>,
 }
 
@@ -283,6 +285,8 @@ pub struct ChatStream {
     done: bool,
     finish_reason: Option<String>,
     tool_calls: Vec<ToolCall>,
+    /// The token counts, when the server sends them.
+    usage: Option<Value>,
 }
 
 impl ChatStream {
@@ -298,12 +302,18 @@ impl ChatStream {
             let message = error.get("message").and_then(Value::as_str).unwrap_or("unknown");
             return Err(format!("model server error: {message}"));
         }
+        if let Some(usage) = root.get("usage").filter(|u| u.is_object()) {
+            self.usage = Some(usage.clone());
+        }
         let Some(choice) = root.get("choices").and_then(|c| c.get(0)) else {
             return Ok(delta); // usage-only or keep-alive chunk
         };
         let d = &choice["delta"];
         if let Some(content) = d.get("content").and_then(Value::as_str) {
             delta.content = content.to_string();
+        }
+        if let Some(reasoning) = d.get("reasoning_content").or_else(|| d.get("reasoning")).and_then(Value::as_str) {
+            delta.reasoning = reasoning.to_string();
         }
         if let Some(calls) = d.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -341,6 +351,10 @@ impl ChatStream {
 
     pub fn finish_reason(&self) -> Option<&str> {
         self.finish_reason.as_deref()
+    }
+
+    pub fn usage(&self) -> Option<&Value> {
+        self.usage.as_ref()
     }
 
     /// The tool calls in index order. Calls without an id get `call_<index>`; nameless ones are
@@ -484,7 +498,17 @@ mod tests {
         assert_eq!(s.feed(r#"{"error":{"message":"overloaded"}}"#), Err("model server error: overloaded".into()));
         assert!(s.feed("not json").is_err());
         assert_eq!(s.feed(r#"{"usage":{"total_tokens":5},"choices":[]}"#).unwrap(), ChatDelta::default());
+        assert_eq!(s.usage(), Some(&json!({"total_tokens": 5})));
         assert!(s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":99}]}}]}"#).is_err());
+    }
+
+    #[test]
+    fn keeps_reasoning_apart_from_the_text() {
+        let mut s = ChatStream::default();
+        let d = s.feed(r#"{"choices":[{"delta":{"reasoning_content":"Hmm"}}]}"#).unwrap();
+        assert_eq!((d.content.as_str(), d.reasoning.as_str()), ("", "Hmm"));
+        let d = s.feed(r#"{"choices":[{"delta":{"reasoning":"so","content":"Hi"}}]}"#).unwrap();
+        assert_eq!((d.content.as_str(), d.reasoning.as_str()), ("Hi", "so"));
     }
 
     #[test]

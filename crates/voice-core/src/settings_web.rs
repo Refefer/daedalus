@@ -460,6 +460,16 @@ pub const SCHEMA: &[Field] = &[
             "Turning it off closes this page; turn it back on in Settings on the device",
         )]),
     ),
+    field(
+        "debug",
+        "Debugging",
+        Kind::Object(&[helped(
+            "save_chats",
+            "Save chats to the memory card",
+            Kind::Bool,
+            "Every request to the language models and its answer, with what was heard and what tools returned; download them on the Status tab",
+        )]),
+    ),
 ];
 
 impl Field {

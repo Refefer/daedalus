@@ -195,7 +195,10 @@ fn context_text(context: &Context) -> Option<String> {
 
 fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) -> Result<()> {
     let settings = crate::settings::current();
-    let api = Api::new(&settings).ok_or_else(|| anyhow::anyhow!("no chat model is set"))?.with_cancel(cancelled);
+    let api = Api::new(&settings)
+        .ok_or_else(|| anyhow::anyhow!("no chat model is set"))?
+        .with_cancel(cancelled)
+        .with_log(crate::chatlog::ChatLog::daily("ask"));
     let mut system = SYSTEM.to_owned();
     if let Some(t) = crate::clock::local_time() {
         system.push_str("\n\n");
@@ -221,7 +224,10 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
     messages.push(Message::new(Role::User, job.question.clone()));
     let body = build_request(api.model_id(), &messages, &[], api.options());
 
+    let started = Instant::now();
     let mut response = api.chat(&body)?;
+    // For saved chats: the reply as sent, and any reasoning sent apart from it.
+    let (mut sent, mut reasoning) = (String::new(), String::new());
     let mut sse = SseParser::default();
     let mut chat = ChatStream::default();
     let mut think = ThinkFilter::default();
@@ -236,7 +242,13 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
         }
         let mut text = String::new();
         sse.feed(&buf[..n], &mut |data| match chat.feed(data) {
-            Ok(delta) => text.push_str(&markup.push(&think.push(&delta.content))),
+            Ok(delta) => {
+                if api.saving() {
+                    sent.push_str(&delta.content);
+                    reasoning.push_str(&delta.reasoning);
+                }
+                text.push_str(&markup.push(&think.push(&delta.content)));
+            }
             Err(e) => stream_error = Some(e),
         });
         append(job.id, &text);
@@ -244,6 +256,17 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
             break;
         }
     }
+    api.log("reply", || {
+        serde_json::json!({
+            "ms": started.elapsed().as_millis() as u64,
+            "content": sent,
+            "reasoning": (!reasoning.is_empty()).then_some(&reasoning),
+            "finish_reason": chat.finish_reason(),
+            "usage": chat.usage(),
+            "complete": chat.done(),
+            "error": stream_error,
+        })
+    });
     if let Some(e) = stream_error {
         anyhow::bail!(e);
     }

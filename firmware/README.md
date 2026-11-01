@@ -268,6 +268,16 @@ speak the text for its own microphone to hear, which tests recordings and the no
   copy times, pixels and lines shifted (copied from the frame before while scrolling), and frame totals (`frames`) to time a scripted scroll. The assistant's
   `screen_look` tool sends the same screenshot to the chat model as a picture (offered unless the
   model refuses pictures).
+- **Saved chats** (Settings → Debugging → Save chats, off by default; `src/chatlog.rs`): every
+  request to the language models and its answer, as JSON lines in `/sdcard/w7c/chats/`. A
+  conversation with the assistant gets its own file (`<date>-<time>-conversation.jsonl`: what was
+  heard, each request exactly as sent, each reply with any reasoning, tool calls, finish reason
+  and token counts, each tool's result, the turn's end); checks, web page questions, live
+  programs and the note taker made outside a conversation go to a file a day each
+  (`<date>-checks.jsonl`, `-ask`, `-live`, `-notes`). The oldest go past 200 files or 64 MB.
+  The Status tab lists, downloads and deletes them; `GET /api/chats`, `GET /api/chats/<name>`,
+  `DELETE /api/chats[/<name>]`. Replay a request with
+  `jq -c 'select(.event=="request") | .body' FILE | head -1 | curl -d @- -H 'Content-Type: application/json' URL/chat/completions`.
 - **Wi-Fi setup:** the screen shows a hotspot name and password with a QR code to join, and a
   second QR code for the setup page; pick a network and enter its password there. It closes on
   success or after 10 minutes.

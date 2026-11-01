@@ -906,6 +906,14 @@ impl Default for Web {
     }
 }
 
+/// Help for looking into what the assistant does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Diagnostics {
+    /// Every request to the language models and its answer, saved to the memory card.
+    pub save_chats: bool,
+}
+
 /// What the wake word does while a recording or note taking runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1182,6 +1190,7 @@ pub struct Settings {
     pub time: Time,
     pub web: Web,
     pub recording: Recording,
+    pub debug: Diagnostics,
 }
 
 /// Version 1 had typed switches for one family of models: `chat.thinking` (sent as
@@ -1240,6 +1249,7 @@ struct Stored<'a> {
     time: &'a Time,
     web: &'a Web,
     recording: &'a Recording,
+    debug: &'a Diagnostics,
 }
 
 /// Why stored settings couldn't be used at all.
@@ -1283,6 +1293,7 @@ impl Settings {
             time: &self.time,
             web: &self.web,
             recording: &self.recording,
+            debug: &self.debug,
         })
         .expect("settings always serialise")
     }
@@ -1346,6 +1357,7 @@ impl Settings {
             time: take("time", section("time"), &mut warnings),
             web: take("web", section("web"), &mut warnings),
             recording: take("recording", section("recording"), &mut warnings),
+            debug: take("debug", section("debug"), &mut warnings),
         };
         let mut settings = settings;
         warnings.extend(settings.repair_references());
@@ -1387,6 +1399,8 @@ impl Settings {
             web: Web,
             #[serde(default)]
             recording: Recording,
+            #[serde(default)]
+            debug: Diagnostics,
         }
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
         let doc: Document = serde_path_to_error::deserialize(&mut deserializer).map_err(|e| {
@@ -1416,6 +1430,7 @@ impl Settings {
             time: doc.time,
             web: doc.web,
             recording: doc.recording,
+            debug: doc.debug,
         };
         settings.check_references()?;
         Ok(settings)

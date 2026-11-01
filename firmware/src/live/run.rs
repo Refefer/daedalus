@@ -354,7 +354,10 @@ fn run_agent(ctx: &RefCell<RunCtx>, goal: &str, tools: &[String], max_steps: u64
         (c.cancel, c.program.clone())
     };
     let settings = crate::settings::current();
-    let api = crate::agent::api::Api::new(&settings).ok_or("no chat model is set")?.with_cancel(cancel);
+    let api = crate::agent::api::Api::new(&settings)
+        .ok_or("no chat model is set")?
+        .with_cancel(cancel)
+        .with_log(crate::chatlog::ChatLog::daily("live"));
     let mut definitions = Vec::new();
     for name in tools {
         let callable = Callable::find(name, cancel).ok_or_else(|| format!("agent(): there is no tool {name}"))?;

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use esp_idf_svc::hal::cpu::Core;
+use serde_json::json;
 use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, add_narration, build_request, take_narration};
 use voice_core::checks::{Check, asks_question};
 use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, NARRATION_GUIDE, time_line};
@@ -405,6 +406,7 @@ impl Agent {
     }
 
     fn close_session(&mut self) {
+        crate::chatlog::end();
         self.session = false;
         self.authoring = false;
         set_capture(Capture::Off);
@@ -415,6 +417,7 @@ impl Agent {
     /// Ends the session because the endpoint failed; the error stays on screen.
     fn fail_session(&mut self, message: &str) {
         log::error!("{message}");
+        crate::chatlog::end();
         self.session = false;
         set_capture(Capture::Off);
         self.ui.send(UiEvent::Line { speaker: Speaker::Notice, text: message.to_owned() });
@@ -492,6 +495,7 @@ impl Agent {
 
     fn converse(&mut self, input: Input, follow_up: bool) -> Outcome {
         let settings = crate::settings::current();
+        crate::chatlog::begin();
         let Some(api) = Api::new(&settings) else {
             return Outcome {
                 error: Some("No chat model is set: choose one under Assistant on the web page.".into()),
@@ -499,7 +503,10 @@ impl Agent {
             };
         };
         let transcript = match input {
-            Input::Text(text) => text,
+            Input::Text(text) => {
+                api.log("typed", || json!({ "text": text }));
+                text
+            }
             Input::Speech(samples) => {
                 let started = Instant::now();
                 let result = api.transcribe(&samples);
@@ -507,7 +514,11 @@ impl Agent {
                 match result {
                     Ok(text) => {
                         log::info!(">> {text:?} (speech to text {} ms)", started.elapsed().as_millis());
-                        settings.recording.corrections.apply(&text).into_owned()
+                        let corrected = settings.recording.corrections.apply(&text).into_owned();
+                        api.log("heard", || {
+                            json!({ "text": text, "corrected": corrected, "ms": started.elapsed().as_millis() as u64 })
+                        });
+                        corrected
                     }
                     Err(e) if cancelled() => {
                         log::info!("transcription cancelled: {e:#}");
@@ -515,6 +526,7 @@ impl Agent {
                     }
                     Err(e) => {
                         log::error!("transcription failed: {e:#}");
+                        api.log("error", || json!({ "speech_to_text": format!("{e:#}") }));
                         return Outcome {
                             error: Some(format!("Can't reach speech to text ({}).", api.speech_to_text_label())),
                             ..Outcome::default()
@@ -525,9 +537,11 @@ impl Agent {
         };
         if is_noise(&transcript) || cancelled() {
             log::info!("ignored: {transcript:?}");
+            api.log("ignored", || json!({ "why": if cancelled() { "interrupted" } else { "noise" } }));
             return Outcome::default();
         }
         if follow_up && !self.meant_for_me(&transcript) {
+            api.log("ignored", || json!({ "why": "not meant for the assistant" }));
             return Outcome { close: true, ..Outcome::default() };
         }
         self.ui.send(UiEvent::Said { speaker: Speaker::User, text: transcript.clone() });
@@ -591,6 +605,7 @@ impl Agent {
                 Err(e) => {
                     if !cancelled() {
                         log::error!("chat failed: {e:#}");
+                        api.log("error", || json!({ "chat": format!("{e:#}") }));
                         llm_failed = true;
                     }
                     break;
@@ -600,9 +615,13 @@ impl Agent {
             for line in &recovery.log {
                 log::warn!("tool-call markup: {line}");
             }
+            if !recovery.log.is_empty() {
+                api.log("recovered", || json!({ "log": recovery.log, "calls": calls_json(&recovery.calls), "retry": recovery.retry }));
+            }
             let calls = recovery.calls;
             if calls.is_empty() && recovery.retry && !nudged && round < tool_rounds {
                 nudged = true;
+                api.log("nudged", || json!({ "message": RETRY_NUDGE }));
                 exchange.push(Message::new(Role::Assistant, round_text));
                 exchange.push(Message::new(Role::User, RETRY_NUDGE.to_owned()));
                 continue;
@@ -617,6 +636,7 @@ impl Agent {
             if calls.is_empty() || round == tool_rounds {
                 if !calls.is_empty() {
                     log::warn!("tool calls after the last round ignored");
+                    api.log("ignored", || json!({ "why": "tool calls after the last round", "calls": calls_json(&calls) }));
                     if self.spoken.is_empty() {
                         self.say(&api, TOOL_LIMIT_LINE);
                     }
@@ -641,8 +661,21 @@ impl Agent {
                     narration = narrate(&api, self.player(), words);
                     self.ui.send(UiEvent::Transcript { speaker: Speaker::Assistant, text: words.to_owned() });
                 }
+                let started = Instant::now();
                 let result = self.call_tool(&call.name, &arguments, said.as_deref());
                 log::info!("tool {}({arguments}) -> {}", call.name, result.content);
+                api.log("tool", || {
+                    json!({
+                        "id": call.id,
+                        "name": call.name,
+                        "arguments": serde_json::from_str::<serde_json::Value>(&arguments).unwrap_or_else(|_| arguments.as_str().into()),
+                        "said": said,
+                        "result": result.content,
+                        "picture": result.image.is_some(),
+                        "end_conversation": result.end_conversation,
+                        "ms": started.elapsed().as_millis() as u64,
+                    })
+                });
                 outcome.close |= result.end_conversation;
                 exchange.push(Message::tool_result(call.id, result.content));
                 pictures.extend(result.image);
@@ -665,6 +698,7 @@ impl Agent {
 
         if let Some(error) = self.speech_failed.take() {
             log::error!("speech failed: {error}");
+            api.log("error", || json!({ "text_to_speech": error }));
             outcome.error = Some(format!("Can't get speech from {}: {error:.160}", api.text_to_speech_label()));
             return outcome;
         }
@@ -689,6 +723,17 @@ impl Agent {
             self.history.record(exchange, Instant::now());
         }
         log::info!("<< {reply:?} ({} ms)", self.turn_started.elapsed().as_millis());
+        api.log("turn", || {
+            json!({
+                "ms": self.turn_started.elapsed().as_millis() as u64,
+                "reply": reply,
+                "spoken": self.spoken,
+                "answered": outcome.answered,
+                "end_conversation": outcome.close,
+                "interrupted": cancelled(),
+                "failed": llm_failed,
+            })
+        });
         outcome
     }
 
@@ -704,7 +749,10 @@ impl Agent {
     /// tool calls, and any tool-call markup taken out of the text (`voice_core::tool_markup`).
     fn stream_reply(&mut self, api: &Api, body: &str) -> Result<(String, Vec<ToolCall>, String)> {
         // Read on its own thread, so the stream never sits unread while a sentence is spoken.
+        let started = Instant::now();
         let mut response = api.chat(body)?.pump(MAX_REPLY_BYTES, cancelled)?;
+        // For saved chats: the reply as sent, in full, and any reasoning sent apart from it.
+        let (mut sent, mut reasoning) = (String::new(), String::new());
         let mut sse = SseParser::default();
         let mut chat = ChatStream::default();
         let mut think = ThinkFilter::default();
@@ -727,6 +775,10 @@ impl Agent {
             let mut sentences = Vec::new();
             sse.feed(&buf[..n], &mut |data| match chat.feed(data) {
                 Ok(delta) => {
+                    if api.saving() {
+                        sent.push_str(&delta.content);
+                        reasoning.push_str(&delta.reasoning);
+                    }
                     if !delta.content.is_empty() {
                         if raw.len() < 8 * 1024 {
                             raw.push_str(&delta.content);
@@ -750,6 +802,19 @@ impl Agent {
                 break;
             }
         }
+        let calls = chat.take_tool_calls();
+        api.log("reply", || {
+            json!({
+                "ms": started.elapsed().as_millis() as u64,
+                "content": sent,
+                "reasoning": (!reasoning.is_empty()).then_some(&reasoning),
+                "tool_calls": calls_json(&calls),
+                "finish_reason": chat.finish_reason(),
+                "usage": chat.usage(),
+                "complete": chat.done(),
+                "error": stream_error,
+            })
+        });
         if let Some(e) = stream_error {
             anyhow::bail!(e);
         }
@@ -768,7 +833,7 @@ impl Agent {
                 }
             }
         }
-        Ok((text, chat.take_tool_calls(), markup))
+        Ok((text, calls, markup))
     }
 
     /// Records why speech failed, unless the turn was interrupted (which also stops requests).
@@ -836,6 +901,17 @@ impl Agent {
 }
 
 /// Appends a sentence to the round's text.
+/// Tool calls as saved chats show them: the arguments as JSON when they are.
+fn calls_json(calls: &[ToolCall]) -> serde_json::Value {
+    calls
+        .iter()
+        .map(|c| {
+            let arguments = serde_json::from_str::<serde_json::Value>(&c.arguments).unwrap_or_else(|_| c.arguments.as_str().into());
+            json!({ "id": c.id, "name": c.name, "arguments": arguments })
+        })
+        .collect()
+}
+
 fn append(text: &mut String, sentence: &str) {
     if !text.is_empty() {
         text.push(' ');

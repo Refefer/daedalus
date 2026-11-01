@@ -5,6 +5,7 @@ mod alloc;
 mod audio;
 mod board;
 mod capture;
+mod chatlog;
 mod checker;
 mod clock;
 mod certificates;

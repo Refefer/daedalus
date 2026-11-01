@@ -770,6 +770,54 @@ async function loadStatus() {
     rows.push(['Speech processing', `${a.ms_since_afe_fetch > 2000 ? `STALLED for ${a.ms_since_afe_fetch} ms` : 'running'} · ${a.capture} · echo cancel ${a.aec ? 'on' : 'off'} · voice detect ${a.vad ? 'on' : 'off'}`]);
   }
   $('status-table').replaceChildren(...rows.map(([k, v]) => el('tr', {}, el('td', { text: k }), el('td', { text: String(v) }))));
+  await loadChats();
+}
+
+// Saved chats (Settings → Debugging): every request to the language models and its answer.
+async function loadChats() {
+  const { data } = await api('/api/chats');
+  const files = data.files || [];
+  $('chats-help').textContent = data.error ? data.error
+    : (data.saving ? 'Saving chats to the memory card.' : 'Not saving chats; turn it on under Settings → Debugging.') +
+      ' Each file is JSON lines: what was heard, every request as sent, the replies and the tools\' results.';
+  const items = files.map((f) => el('div', { class: 'recording' },
+    el('h3', { text: f.name }),
+    el('div', { class: 'meta', text: size(f.bytes) }),
+    el('div', { class: 'actions' },
+      el('button', { type: 'button', class: 'quiet', text: 'Download', onclick: () => downloadChat(f.name) }),
+      el('button', {
+        type: 'button', class: 'quiet danger', text: 'Delete',
+        onclick: async () => {
+          if (!confirm(`Delete ${f.name} from the card?`)) return;
+          const res = await api(`/api/chats/${f.name}`, { method: 'DELETE' });
+          if (!res.ok) alert(res.data.error || 'Not deleted');
+          loadChats();
+        },
+      }))));
+  if (files.length > 1) {
+    items.push(el('button', {
+      type: 'button', class: 'quiet danger', text: `Delete all ${files.length}`,
+      onclick: async () => {
+        if (!confirm(`Delete all ${files.length} saved chats from the card?`)) return;
+        const res = await api('/api/chats', { method: 'DELETE' });
+        if (!res.ok) alert(res.data.error || 'Not deleted');
+        loadChats();
+      },
+    }));
+  }
+  $('chat-list').replaceChildren(...(items.length ? items : [el('p', { class: 'help', text: 'No saved chats.' })]));
+}
+
+async function downloadChat(name) {
+  // Small files: fetched with the token, then saved from memory.
+  const res = await fetch(`/api/chats/${name}`, { headers: { Authorization: 'Bearer ' + token } });
+  if (!res.ok) { alert('Not available'); return; }
+  const url = URL.createObjectURL(await res.blob());
+  const a = el('a', { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 // ---- Start ----

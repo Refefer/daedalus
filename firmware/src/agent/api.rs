@@ -11,6 +11,7 @@ use voice_core::http::Url;
 use voice_core::settings::{LanguageModel, Provider, RequestOptions, Resolved, Settings, SpeechToTextModel, TextToSpeechModel};
 
 use super::http::{self, Response};
+use crate::chatlog::ChatLog;
 
 /// Upload rate of the microphone audio.
 const STT_RATE: u32 = 16_000;
@@ -76,6 +77,8 @@ pub struct Api {
     text_to_speech: Option<Role<TextToSpeechModel>>,
     /// Requests give up when this returns true (the agent's turn was interrupted).
     cancel: fn() -> bool,
+    /// Where chat requests and answers are saved (debug mode).
+    log: Option<ChatLog>,
 }
 
 /// A response body being read.
@@ -114,6 +117,7 @@ impl Api {
             speech_to_text: settings.speech_to_text().and_then(Role::new),
             text_to_speech: settings.text_to_speech().and_then(Role::new),
             cancel: super::cancelled,
+            log: crate::chatlog::current(),
         })
     }
 
@@ -121,6 +125,25 @@ impl Api {
     pub fn with_cancel(mut self, cancel: fn() -> bool) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    /// Saves chat requests and answers to `log` (none: not saved). By default they go to the
+    /// calling thread's conversation, if it's having one (`crate::chatlog::begin`).
+    pub fn with_log(mut self, log: Option<ChatLog>) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// Whether chat requests are being saved.
+    pub fn saving(&self) -> bool {
+        self.log.is_some()
+    }
+
+    /// Adds an event to the chat log, if chats are saved (`fields` is a JSON object).
+    pub fn log(&self, event: &str, fields: impl FnOnce() -> serde_json::Value) {
+        if let Some(log) = &self.log {
+            log.write(event, fields());
+        }
     }
 
     /// Chat requests wait at most `timeout` (the follow-up check, which someone is waiting on).
@@ -216,20 +239,38 @@ impl Api {
 
     /// A non-streamed chat completion (`voice_core::chat::build_request_once`): the answer's text.
     pub fn chat_once(&self, request: &str) -> Result<String> {
-        let mut response = self.post(&self.chat.to, "/chat/completions", "application/json", request.as_bytes())?;
-        let body = response.text(256 * 1024, &self.cancel)?;
+        let body = self.chat_once_body(request)?;
         voice_core::chat::completion_text(&body).map_err(|e| anyhow!(e))
     }
 
     /// A non-streamed chat completion's whole body (for answers with tool calls).
     pub fn chat_once_body(&self, request: &str) -> Result<String> {
-        let mut response = self.post(&self.chat.to, "/chat/completions", "application/json", request.as_bytes())?;
-        response.text(256 * 1024, &self.cancel)
+        let started = std::time::Instant::now();
+        let answer = self.chat(request)?.text(256 * 1024, &self.cancel);
+        self.log("answer", || {
+            let ms = started.elapsed().as_millis() as u64;
+            match &answer {
+                Ok(body) => {
+                    let body = serde_json::from_str::<serde_json::Value>(body).unwrap_or_else(|_| body.as_str().into());
+                    serde_json::json!({ "ms": ms, "body": body })
+                }
+                Err(e) => serde_json::json!({ "ms": ms, "error": format!("{e:#}") }),
+            }
+        });
+        answer
     }
 
-    /// Starts a streamed chat completion; the body is an event stream.
+    /// Starts a streamed chat completion; the body is an event stream. (Saved chats get the
+    /// request here and an error if it fails; the caller adds the reply it reads.)
     pub fn chat(&self, request: &str) -> Result<Body> {
-        self.post(&self.chat.to, "/chat/completions", "application/json", request.as_bytes())
+        if let Some(log) = &self.log {
+            log.request(&self.chat.to.label, request);
+        }
+        let response = self.post(&self.chat.to, "/chat/completions", "application/json", request.as_bytes());
+        if let Err(e) = &response {
+            self.log("error", || serde_json::json!({ "error": format!("{e:#}") }));
+        }
+        response
     }
 
     /// Starts speech for `text`; the body is 24 kHz mono s16le PCM.
