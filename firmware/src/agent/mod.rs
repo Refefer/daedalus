@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use esp_idf_svc::hal::cpu::Core;
-use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request};
+use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, add_narration, build_request, take_narration};
 use voice_core::checks::{Check, asks_question};
-use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, time_line};
+use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, NARRATION_GUIDE, time_line};
 use voice_core::scene::{Scene, ToolAction};
 use voice_core::settings::Settings;
 use voice_core::sse::SseParser;
@@ -199,6 +199,8 @@ struct Agent {
     searches: u8,
     /// MCP tools offered to the model this turn.
     offered: Vec<crate::mcp::Offered>,
+    /// The offered tools that got the narration parameter (`voice_core::chat::NARRATION`).
+    narrated: Vec<String>,
     /// Writing a live program with the user (`live_start`): the authoring guide is in the prompt,
     /// more tool rounds are allowed, and follow-ups aren't capped (still checked). It ends when the
     /// test round is approved or dismissed, or the conversation closes.
@@ -230,6 +232,7 @@ impl Agent {
             fetches: 0,
             searches: 0,
             offered: Vec::new(),
+            narrated: Vec::new(),
             authoring: false,
             last_activity: Instant::now(),
             dictation: None,
@@ -544,6 +547,7 @@ impl Agent {
         let mut exchange = vec![Message::new(Role::User, user)];
         self.offered = crate::mcp::offered(&cancelled);
         let mut tool_definitions = tools::definitions(&self.offered, self.authoring);
+        self.narrated = add_narration(&mut tool_definitions);
         // Rounds that may call tools; one more, without tools, makes the model answer in words.
         let usual_rounds = usize::from(settings.assistant.max_tool_rounds.get());
         let rounds = |authoring: bool| if authoring { usual_rounds.max(AUTHORING_TOOL_ROUNDS) } else { usual_rounds };
@@ -603,6 +607,7 @@ impl Agent {
                 exchange.push(Message::new(Role::User, RETRY_NUDGE.to_owned()));
                 continue;
             }
+            let round_spoke = round_text.trim().to_owned();
             if !round_text.is_empty() {
                 if !reply.is_empty() {
                     reply.push(' ');
@@ -623,12 +628,27 @@ impl Agent {
             exchange.push(Message::assistant_calls(round_text, calls.clone()));
             // Pictures can't go in tool results; they follow them as a user message.
             let mut pictures = Vec::new();
+            // What the model said it's doing is spoken while the tool runs: once a round, and not
+            // when this round's text already said something.
+            let mut narration = None;
+            let mut narrate_next = round_spoke.is_empty() && !cancelled();
             for call in calls {
-                let result = self.call_tool(&call.name, &call.arguments);
-                log::info!("tool {}({}) -> {}", call.name, call.arguments, result.content);
+                let (arguments, said) =
+                    if self.narrated.contains(&call.name) { take_narration(&call.arguments) } else { (call.arguments.clone(), None) };
+                if let Some(words) = said.as_deref().filter(|_| narrate_next) {
+                    narrate_next = false;
+                    log::info!("saying: {words:?}");
+                    narration = narrate(&api, self.player(), words);
+                    self.ui.send(UiEvent::Transcript { speaker: Speaker::Assistant, text: words.to_owned() });
+                }
+                let result = self.call_tool(&call.name, &arguments, said.as_deref());
+                log::info!("tool {}({arguments}) -> {}", call.name, result.content);
                 outcome.close |= result.end_conversation;
                 exchange.push(Message::tool_result(call.id, result.content));
                 pictures.extend(result.image);
+            }
+            if let Some(narration) = narration {
+                narration.join().ok();
             }
             for picture in pictures {
                 exchange.push(Message::user_with_image("The screen as it looks now (from screen_look).", picture));
@@ -637,6 +657,7 @@ impl Agent {
             if self.authoring && !preview_offered {
                 // live_start turned authoring on: offer live_preview, and its rounds, this turn.
                 tool_definitions = tools::definitions(&self.offered, true);
+                self.narrated = add_narration(&mut tool_definitions);
                 tool_rounds = rounds(true);
                 preview_offered = true;
             }
@@ -764,68 +785,24 @@ impl Agent {
         if cancelled() {
             return false;
         }
-        let requested = Instant::now();
-        let mut body = match api.speech(&text) {
-            Ok(body) => body,
-            Err(e) => {
-                self.speech_failure(e);
-                return false;
-            }
-        };
-        let head_ms = requested.elapsed().as_millis();
-        let mut first_bytes_ms = None;
-        let mut total_bytes = 0usize;
-        let mut reads = 0u32;
-        let mut buf = vec![0u8; 2048];
-        let mut pcm: Vec<i16> = Vec::with_capacity(SPEECH_CHUNK);
-        let mut odd: Option<u8> = None;
-        let mut announced = false;
-        loop {
-            if cancelled() {
-                return false;
-            }
-            let n = match body.read(&mut buf, &cancelled) {
-                Ok(n) => n,
-                Err(e) => {
-                    self.speech_failure(e);
-                    return false;
-                }
-            };
-            if n == 0 {
-                break;
-            }
-            first_bytes_ms.get_or_insert(requested.elapsed().as_millis());
-            total_bytes += n;
-            reads += 1;
-            let mut bytes = &buf[..n];
-            if let Some(low) = odd.take() {
-                pcm.push(i16::from_le_bytes([low, bytes[0]]));
-                bytes = &bytes[1..];
-            }
-            let mut pairs = bytes.chunks_exact(2);
-            pcm.extend(pairs.by_ref().map(|p| i16::from_le_bytes([p[0], p[1]])));
-            odd = pairs.remainder().first().copied();
-            if pcm.len() >= SPEECH_CHUNK {
-                if !announced {
-                    announced = true;
-                    self.announce(&text);
-                }
-                self.player().play(std::mem::replace(&mut pcm, Vec::with_capacity(SPEECH_CHUNK)));
-            }
-        }
-        if !pcm.is_empty() {
-            if !announced {
+        let player = self.player().clone();
+        let mut first = Some(());
+        let spoken = stream_speech(api, &player, &text, || {
+            if first.take().is_some() {
                 self.announce(&text);
             }
-            self.player().play(pcm);
+        });
+        match spoken {
+            Ok(()) if cancelled() => false,
+            Ok(()) => {
+                self.spoken.push(text);
+                true
+            }
+            Err(e) => {
+                self.speech_failure(e);
+                false
+            }
         }
-        log::info!(
-            "speech for {} chars: head {head_ms} ms, first bytes {first_bytes_ms:?} ms, {total_bytes} B in {reads} reads, {} ms",
-            text.len(),
-            requested.elapsed().as_millis()
-        );
-        self.spoken.push(text);
-        !cancelled()
     }
 
     /// Queues the marker that shows `text` (and the speaking state) when its audio starts.
@@ -848,7 +825,7 @@ impl Agent {
             args.insert(name.clone(), value);
         }
         let arguments = serde_json::Value::Object(args).to_string();
-        let result = self.call_tool(&action.tool, &arguments);
+        let result = self.call_tool(&action.tool, &arguments, None);
         log::info!("widget tool {}({arguments}) -> {}", action.tool, result.content);
         let call = ToolCall { id: format!("widget_{}", self.history.len()), name: action.tool.clone(), arguments };
         self.history.record(
@@ -866,9 +843,90 @@ fn append(text: &mut String, sentence: &str) {
     text.push_str(sentence);
 }
 
+/// Streams the speech for `text` into `player`, calling `starting` just before its first audio
+/// is queued (to put the marker that shows it there).
+fn stream_speech(api: &Api, player: &Player, text: &str, mut starting: impl FnMut()) -> Result<()> {
+    let requested = Instant::now();
+    let mut body = api.speech(text)?;
+    let head_ms = requested.elapsed().as_millis();
+    let mut first_bytes_ms = None;
+    let mut total_bytes = 0usize;
+    let mut reads = 0u32;
+    let mut buf = vec![0u8; 2048];
+    let mut pcm: Vec<i16> = Vec::with_capacity(SPEECH_CHUNK);
+    let mut odd: Option<u8> = None;
+    let mut started = false;
+    loop {
+        if cancelled() {
+            return Ok(());
+        }
+        let n = body.read(&mut buf, &cancelled)?;
+        if n == 0 {
+            break;
+        }
+        first_bytes_ms.get_or_insert(requested.elapsed().as_millis());
+        total_bytes += n;
+        reads += 1;
+        let mut bytes = &buf[..n];
+        if let Some(low) = odd.take() {
+            pcm.push(i16::from_le_bytes([low, bytes[0]]));
+            bytes = &bytes[1..];
+        }
+        let mut pairs = bytes.chunks_exact(2);
+        pcm.extend(pairs.by_ref().map(|p| i16::from_le_bytes([p[0], p[1]])));
+        odd = pairs.remainder().first().copied();
+        if pcm.len() >= SPEECH_CHUNK {
+            if !started {
+                started = true;
+                starting();
+            }
+            player.play(std::mem::replace(&mut pcm, Vec::with_capacity(SPEECH_CHUNK)));
+        }
+    }
+    if !pcm.is_empty() {
+        if !started {
+            starting();
+        }
+        player.play(pcm);
+    }
+    log::info!(
+        "speech for {} chars: head {head_ms} ms, first bytes {first_bytes_ms:?} ms, {total_bytes} B in {reads} reads, {} ms",
+        text.len(),
+        requested.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+/// Says `words` (what the assistant is doing) while a tool runs: fetched and queued on its own
+/// thread, so the tool doesn't wait for the speech. Join it before anything else is queued, so
+/// the audio doesn't interleave. Back to the thinking state when it has played.
+fn narrate(api: &Api, player: &Player, words: &str) -> Option<std::thread::JoinHandle<()>> {
+    let text = clean_for_speech(words)?;
+    let (api, player) = (api.clone(), player.clone());
+    spawn(c"narrate", Core::Core1, 4, Stack::Psram(24 * 1024), move || {
+        let shown = text.clone();
+        let marker = player.clone();
+        let spoken = stream_speech(&api, &player, &text, || {
+            let shown = shown.clone();
+            marker.mark(move || {
+                UiHandle.send(UiEvent::Assistant(AssistantState::Speaking));
+                UiHandle.send(UiEvent::Line { speaker: Speaker::Assistant, text: shown });
+            });
+        });
+        match spoken {
+            Ok(()) => player.mark(|| UiHandle.send(UiEvent::Assistant(AssistantState::Thinking))),
+            Err(e) => log::warn!("saying what the assistant is doing: {e:#}"),
+        }
+    })
+    .map_err(|e| log::warn!("narration thread: {e:#}"))
+    .ok()
+}
+
 fn system_prompt(settings: &Settings) -> String {
     let mut prompt =
         settings.assistant.system_prompt.as_ref().map_or(DEFAULT_SYSTEM_PROMPT, |p| p.as_str()).to_owned();
+    prompt.push_str("\n\n");
+    prompt.push_str(NARRATION_GUIDE);
     if let Some(t) = crate::clock::local_time() {
         prompt.push_str("\n\n");
         prompt.push_str(&time_line(t.year, t.month, t.day, t.weekday, t.hour, t.minute));

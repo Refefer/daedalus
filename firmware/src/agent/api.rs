@@ -55,6 +55,7 @@ impl<M: Clone + voice_core::settings::Named> Role<M> {
     }
 }
 
+#[derive(Clone)]
 pub struct Api {
     /// The language model this client asks (the chat model, or the checks' for the checker).
     chat: Role<LanguageModel>,

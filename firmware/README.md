@@ -180,7 +180,12 @@ speak the text for its own microphone to hear, which tests recordings and the no
   confirmation or test round on screen) or the assistant replaces or clears it. A scene pinned
   with `keep: home` becomes the idle screen and survives reboots. The prompt names the live programs on screen, so "make the highs red"
   goes to `live_edit`. While a tool runs, the top bar says what it's doing ("Searching for …",
-  "Reading example.com", "Testing the program") where it otherwise says "Thinking".
+  "Reading example.com", "Testing the program") where it otherwise says "Thinking". Every tool
+  also takes an optional `description` (`voice_core::chat::NARRATION`): a few words the model
+  writes for the user, spoken while the tool runs (fetched on a thread of its own, so the tool
+  doesn't wait) and shown in the top bar, then taken out of the arguments before the tool runs.
+  Once a round, not when the round's text already said something; a tool whose own schema has
+  a `description` field keeps it. The system prompt (default or the owner's) says when to use it.
 - **Providers and models** (web page, Settings): a provider is an OpenAI-compatible server
   (name, base URL, key, extra headers, timeout); a model is a provider, the model id to ask for
   (empty: its default) and that model's own settings: sampling, template arguments and extra

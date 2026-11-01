@@ -224,6 +224,47 @@ pub fn function_tool(name: &str, description: &str, parameters: Value) -> Value 
     })
 }
 
+/// The parameter every offered tool gains for a few words said aloud while it runs, so a turn
+/// with several slow calls isn't silent. The device takes it out before running the tool.
+pub const NARRATION: &str = "description";
+
+/// Short, since every tool carries it; the system prompt says when to use it
+/// ([`crate::prompt::NARRATION_GUIDE`]).
+const NARRATION_HELP: &str = "Optional: a few words said aloud while this runs.";
+
+/// Adds the narration parameter to each tool definition (`function_tool` shape) whose parameters
+/// don't already have one of that name; the names of the tools that got it.
+pub fn add_narration(tools: &mut [Value]) -> Vec<String> {
+    let mut narrated = Vec::new();
+    for tool in tools {
+        let Some(function) = tool.get_mut("function") else { continue };
+        let name = function["name"].as_str().unwrap_or_default().to_owned();
+        let parameters = function.as_object_mut().map(|f| f.entry("parameters").or_insert_with(|| json!({ "type": "object" })));
+        let Some(Value::Object(parameters)) = parameters else { continue };
+        let properties = parameters.entry("properties").or_insert_with(|| json!({}));
+        let Some(properties) = properties.as_object_mut() else { continue };
+        if properties.contains_key(NARRATION) {
+            continue; // the tool's own field: left alone
+        }
+        properties.insert(NARRATION.into(), json!({ "type": "string", "description": NARRATION_HELP }));
+        narrated.push(name);
+    }
+    narrated
+}
+
+/// Takes the narration out of a call's `arguments` (a JSON object as text): the arguments the
+/// tool gets, and the words to say (`None` when empty or absent). Text that isn't an object
+/// passes through unchanged.
+pub fn take_narration(arguments: &str) -> (String, Option<String>) {
+    match serde_json::from_str::<Value>(if arguments.trim().is_empty() { "{}" } else { arguments }) {
+        Ok(Value::Object(mut args)) => {
+            let said = args.remove(NARRATION).and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty());
+            (Value::Object(args).to_string(), said)
+        }
+        _ => (arguments.to_owned(), None),
+    }
+}
+
 /// What one streamed chunk contributed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatDelta {
@@ -515,6 +556,25 @@ mod tests {
         merge(&mut body, json!({"chat_template_kwargs": {"a": false}, "max_tokens": 3}).as_object().unwrap());
         assert_eq!(body["chat_template_kwargs"], json!({"a": false, "b": 2}));
         assert_eq!((body["top_k"].as_i64(), body["max_tokens"].as_i64()), (Some(20), Some(3)));
+    }
+
+    #[test]
+    fn every_tool_can_say_what_it_is_doing() {
+        let mut tools = vec![
+            function_tool("web_search", "Search.", json!({ "type": "object", "properties": { "query": { "type": "string" } } })),
+            function_tool("screen_off", "Off.", json!({ "type": "object", "properties": {} })),
+            function_tool("cal__create_event", "Create.", json!({ "type": "object", "properties": { "description": { "type": "string" } } })),
+            function_tool("bare", "No schema properties.", json!({ "type": "object" })),
+        ];
+        let narrated = add_narration(&mut tools);
+        assert_eq!(narrated, ["web_search", "screen_off", "bare"], "a tool's own description is left alone");
+        assert!(tools[0]["function"]["parameters"]["properties"][NARRATION]["description"].is_string());
+        assert_eq!(tools[2]["function"]["parameters"]["properties"]["description"], json!({ "type": "string" }));
+        let (args, said) = take_narration(r#"{"query":"tides","description":"Checking the tides"}"#);
+        assert_eq!((args.as_str(), said.as_deref()), (r#"{"query":"tides"}"#, Some("Checking the tides")));
+        assert_eq!(take_narration(r#"{"description":"  "}"#).1, None);
+        assert_eq!(take_narration("").0, "{}");
+        assert_eq!(take_narration("not json").0, "not json");
     }
 
     #[test]

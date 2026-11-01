@@ -393,13 +393,15 @@ fn seconds_text(s: u32) -> String {
 }
 
 impl Agent {
-    pub(super) fn call_tool(&mut self, name: &str, arguments: &str) -> ToolResult {
+    /// Runs a tool; the top bar shows `status` (what the model said it's doing) or a line of its
+    /// own while it runs.
+    pub(super) fn call_tool(&mut self, name: &str, arguments: &str, status: Option<&str>) -> ToolResult {
         let args: Map<String, Value> = match serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments })
         {
             Ok(Value::Object(map)) => map,
             _ => return ToolResult::error("the arguments must be a JSON object"),
         };
-        self.ui.send(UiEvent::Working(Some(doing(name, &args))));
+        self.ui.send(UiEvent::Working(Some(status.map_or_else(|| doing(name, &args), str::to_owned))));
         let result = self.run_tool(name, &args);
         self.ui.send(UiEvent::Working(None));
         if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "notes_get" | "notes_list" | "notes_search" | "lists_get" | "list_show") {

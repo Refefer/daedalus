@@ -39,3 +39,10 @@ mod tests {
         assert_eq!(time_line(2026, 1, 1, 4, 0, 0), "Current local date and time: Thursday, January 1, 2026, 12:00 AM.");
     }
 }
+
+/// Added to every system prompt (the default or the owner's): when to fill the narration
+/// parameter every tool has (`chat::NARRATION`).
+pub const NARRATION_GUIDE: &str = "Tools take an optional description: a few words said aloud while the tool runs. \
+When the user would otherwise wait in silence (searching, reading pages, a program's test run), fill it, e.g. \
+\"Looking up tomorrow's forecast\"; leave it empty for instant actions like volume, timers or the screen, and when \
+you have just said what you're doing.";
