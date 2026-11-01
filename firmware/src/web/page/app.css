@@ -26,6 +26,7 @@ textarea { min-height: 5em; font-family: ui-monospace, monospace; font-size: 14p
 input[type=checkbox] { width: auto; }
 fieldset { border: 0; margin: 0 0 16px; padding: 16px; background: var(--surface); border-radius: 14px; }
 fieldset fieldset { padding: 12px 0 0; margin: 8px 0 0; border-top: 1px solid var(--line); border-radius: 0; }
+fieldset.group > legend { font-size: 15px; color: var(--accent); }
 legend { font-weight: 600; padding: 0; float: left; width: 100%; margin-bottom: 8px; }
 .field { display: grid; grid-template-columns: minmax(140px, 220px) 1fr; gap: 6px 16px; align-items: start;
          padding: 6px 0; clear: both; }

@@ -1,5 +1,5 @@
 //! The quick checks and the structured answerer (`voice_core::checks`, `voice_core::structured`)
-//! as requests to the checker model: Settings → Assistant → Checker model, else the chat model,
+//! as requests to the checker model: Settings → Assistant → Quick checks → Model, else the chat model,
 //! with no sampling randomness and the owner's check request fields merged in last (whatever
 //! makes their model answer quickly; nothing model-specific is assumed).
 

@@ -132,6 +132,18 @@ function render() {
 }
 
 function fieldNode(f, parent, path) {
+  if (f.type === 'group') {
+    // A heading over fields of the same object (the group has no key of its own).
+    const base = path.replace(/\.$/, '');
+    return el('fieldset', { class: 'group' }, el('legend', { text: f.label }),
+      f.fields.map((c) => fieldNode(c, parent, `${base}.${c.key}`)));
+  }
+  if (f.type === 'inline') {
+    // A nested object shown as part of the surrounding group.
+    if (parent[f.key] == null) parent[f.key] = {};
+    return el('div', { class: 'inline' },
+      f.fields.map((c) => fieldNode(c, parent[f.key], `${path}.${c.key}`)));
+  }
   if (f.type === 'object') {
     if (parent[f.key] == null) parent[f.key] = {};
     return el('fieldset', {}, el('legend', { text: f.label }),
@@ -251,6 +263,8 @@ function jsonControl(f, value, set, path) {
   const text = value == null ? '' : JSON.stringify(value, null, 2);
   return el('textarea', {
     text, placeholder: f.type === 'strings' ? '["…"]' : '{ }',
+    // Tall enough to show what's in it (up to a point) without scrolling.
+    rows: Math.min(Math.max(text.split('\n').length, 2), 12),
     onchange: (e) => {
       const t = e.target.value.trim();
       const field = e.target.closest('.field');

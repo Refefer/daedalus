@@ -142,6 +142,10 @@ pub enum Kind {
     /// A JSON object, edited as text.
     Json,
     Object(&'static [Field]),
+    /// A nested object whose fields show in the surrounding group, without a box of their own.
+    Inline(&'static [Field]),
+    /// Fields of the same object shown together under a heading (no key of its own).
+    Group(&'static [Field]),
     List { max_items: usize, fields: &'static [Field] },
 }
 
@@ -157,6 +161,10 @@ const fn helped(key: &'static str, label: &'static str, kind: Kind, help: &'stat
     Field { key, label, kind, optional: false, help }
 }
 
+const fn group(label: &'static str, fields: &'static [Field]) -> Field {
+    Field { key: "", label, kind: Kind::Group(fields), optional: false, help: "" }
+}
+
 const fn text(max: usize) -> Kind {
     Kind::Text { max, multiline: false, suggestions: &[] }
 }
@@ -165,17 +173,17 @@ const fn int(min: i64, max: i64, unit: &'static str) -> Kind {
     Kind::Int { min, max, unit }
 }
 
-/// A separate server for one speech service (`settings::SpeechServer`).
-const SPEECH_SERVER: Kind = Kind::Object(&[
+/// A speech service's own server (`settings::SpeechServer`), shown in its group.
+const SPEECH_SERVER: &[Field] = &[
     optional(
         "base_url",
-        "Endpoint",
+        "Server",
         text(256),
-        "Another OpenAI-compatible server for this (base URL with /v1). Empty: the assistant's endpoint, key and headers",
+        "Another OpenAI-compatible server (base URL with /v1). Empty: the chat server, with its key and headers",
     ),
     optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
     optional("headers", "Extra headers", Kind::Json, "Sent with every request to this server, e.g. {\"X-Api-Key\": \"…\"}"),
-]);
+];
 
 /// Every setting, section by section, in the order the page shows them.
 pub const SCHEMA: &[Field] = &[
@@ -183,83 +191,117 @@ pub const SCHEMA: &[Field] = &[
         "assistant",
         "Assistant",
         Kind::Object(&[
-            optional("base_url", "Endpoint", text(256), "OpenAI-compatible base URL, including /v1"),
-            optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
-            optional(
-                "headers",
-                "Extra headers",
-                Kind::Json,
-                "Sent with every request to the endpoint (chat, checks, speech), e.g. {\"X-Api-Key\": \"…\"}. One named here replaces the device's own (Authorization replaces the API key). Values show as **** once saved",
-            ),
-            optional("chat_model", "Chat model", text(128), ""),
-            optional(
-                "checker_model",
-                "Checker model",
-                text(128),
-                "For quick yes/no checks and structured answers. Empty: the chat model",
-            ),
-            optional(
-                "check_params",
-                "Check request fields",
-                Kind::Json,
-                "Merged into the checks' requests after the chat options, for a quick answer, e.g. turning the model's thinking off the way your server takes it. Empty: the chat options as they are",
-            ),
-            optional("stt_model", "Speech-to-text model", text(128), "Empty: the server's default"),
-            optional("tts_model", "Text-to-speech model", text(128), "Empty: the server's default"),
-            optional("voice", "Voice", text(128), "Empty: the server's default"),
-            field("speech_to_text", "Speech-to-text server", SPEECH_SERVER),
-            field("text_to_speech", "Text-to-speech server", SPEECH_SERVER),
-            optional(
-                "system_prompt",
-                "System prompt",
-                Kind::Text { max: 4096, multiline: true, suggestions: &[] },
-                "Empty: the built-in prompt",
-            ),
-            optional(
-                "follow_ups",
-                "Follow-ups without the wake word",
-                int(FollowUps::MIN as i64, FollowUps::MAX as i64, ""),
-                "Empty: no limit (it stops after the listening time, on goodbye, or when speech wasn't meant for it). A number: questions answered in a row before the wake word is needed again (0: every time)",
-            ),
-            helped(
-                "listen_for",
-                "Stop listening after",
-                int(ListenSecs::MIN as i64, ListenSecs::MAX as i64, "s"),
-                "Seconds without speech before the device stops listening and says so on screen",
-            ),
-            helped("say_idle", "Say when it stops listening", Kind::Bool, "Also say it out loud"),
-            field(
-                "chat",
-                "Chat options",
-                Kind::Object(&[
-                    optional("temperature", "Temperature", Kind::Number { min: 0.0, max: 2.0, step: 0.01 }, ""),
-                    optional("top_p", "Top-p", Kind::Number { min: 0.0, max: 1.0, step: 0.01 }, ""),
-                    optional("max_tokens", "Max tokens", int(1, u32::MAX as i64, ""), ""),
-                    helped("stop", "Stop sequences", Kind::Strings { max_items: 4 }, ""),
+            group(
+                "Chat",
+                &[
                     optional(
-                        "chat_template_kwargs",
-                        "Chat template arguments",
+                        "base_url",
+                        "Server",
+                        text(256),
+                        "OpenAI-compatible base URL, including /v1. Speech and checks use it too unless given their own below",
+                    ),
+                    optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
+                    optional(
+                        "headers",
+                        "Extra headers",
                         Kind::Json,
-                        "Sent as chat_template_kwargs, for servers whose chat templates take arguments",
+                        "Sent with every request to this server, e.g. {\"X-Api-Key\": \"…\"}. One named here replaces the device's own (Authorization replaces the API key). Values show as **** once saved",
+                    ),
+                    optional("chat_model", "Model", text(128), ""),
+                    optional(
+                        "system_prompt",
+                        "System prompt",
+                        Kind::Text { max: 4096, multiline: true, suggestions: &[] },
+                        "Empty: the built-in prompt",
+                    ),
+                ],
+            ),
+            group(
+                "Chat requests",
+                &[field(
+                    "chat",
+                    "Request options",
+                    Kind::Inline(&[
+                        optional("temperature", "Temperature", Kind::Number { min: 0.0, max: 2.0, step: 0.01 }, ""),
+                        optional("top_p", "Top-p", Kind::Number { min: 0.0, max: 1.0, step: 0.01 }, ""),
+                        optional("max_tokens", "Max tokens", int(1, u32::MAX as i64, ""), ""),
+                        helped("stop", "Stop sequences", Kind::Strings { max_items: 4 }, ""),
+                        optional(
+                            "chat_template_kwargs",
+                            "Chat template arguments",
+                            Kind::Json,
+                            "Sent as chat_template_kwargs, for servers whose chat templates take arguments",
+                        ),
+                        optional(
+                            "extra_params",
+                            "Extra request fields",
+                            Kind::Json,
+                            "Merged into every request last: whatever your model takes that isn't above, e.g. {\"top_k\": 20} or {\"reasoning_effort\": \"low\"}. Objects merge into the device's own",
+                        ),
+                        helped(
+                            "max_tool_rounds",
+                            "Tool rounds per turn",
+                            int(ToolRounds::MIN as i64, ToolRounds::MAX as i64, ""),
+                            "0 turns tools off",
+                        ),
+                        helped(
+                            "timeout_s",
+                            "Timeout",
+                            int(TimeoutSecs::MIN as i64, TimeoutSecs::MAX as i64, "s"),
+                            "How long to wait for any server, speech included",
+                        ),
+                    ]),
+                )],
+            ),
+            group(
+                "Speech to text",
+                &[
+                    field("speech_to_text", "Server", Kind::Inline(SPEECH_SERVER)),
+                    optional("stt_model", "Model", text(128), "Empty: the server's default"),
+                ],
+            ),
+            group(
+                "Text to speech",
+                &[
+                    field("text_to_speech", "Server", Kind::Inline(SPEECH_SERVER)),
+                    optional("tts_model", "Model", text(128), "Empty: the server's default"),
+                    optional("voice", "Voice", text(128), "Empty: the server's default"),
+                ],
+            ),
+            group(
+                "Quick checks",
+                &[
+                    optional(
+                        "checker_model",
+                        "Model",
+                        text(128),
+                        "Yes/no checks (was that meant for me? is this page trying to instruct me?) and structured answers, on the chat server. Empty: the chat model",
                     ),
                     optional(
-                        "extra_params",
+                        "check_params",
                         "Extra request fields",
                         Kind::Json,
-                        "Merged into every request last: whatever your model takes that isn't above, e.g. {\"top_k\": 20} or {\"reasoning_effort\": \"low\"}. Objects merge into the device's own",
+                        "Merged into the checks' requests after the chat's, for quick answers, e.g. turning the model's thinking off the way your server takes it",
                     ),
-                    field(
-                        "timeout_s",
-                        "Server timeout",
-                        int(TimeoutSecs::MIN as i64, TimeoutSecs::MAX as i64, "s"),
-                    ),
+                ],
+            ),
+            group(
+                "Conversation",
+                &[
                     helped(
-                        "max_tool_rounds",
-                        "Tool rounds per turn",
-                        int(ToolRounds::MIN as i64, ToolRounds::MAX as i64, ""),
-                        "0 turns tools off",
+                        "listen_for",
+                        "Stop listening after",
+                        int(ListenSecs::MIN as i64, ListenSecs::MAX as i64, "s"),
+                        "Seconds without speech before the device stops listening and says so on screen",
                     ),
-                ]),
+                    helped("say_idle", "Say when it stops listening", Kind::Bool, "Also say it out loud"),
+                    optional(
+                        "follow_ups",
+                        "Follow-ups without the wake word",
+                        int(FollowUps::MIN as i64, FollowUps::MAX as i64, ""),
+                        "Empty: no limit (it stops after the listening time, on goodbye, or when speech wasn't meant for it). A number: questions answered in a row before the wake word is needed again (0: every time)",
+                    ),
+                ],
             ),
         ]),
     ),
@@ -276,6 +318,12 @@ pub const SCHEMA: &[Field] = &[
                 "Idle minutes before the screen dims (0: never)",
             ),
             helped(
+                "custom_colors",
+                "Let the assistant use any colour",
+                Kind::Bool,
+                "Off: widgets use the theme's colours (accent, good, warn, danger, info, neutral), which read well in both themes",
+            ),
+            helped(
                 "night",
                 "Night mode",
                 Kind::Object(&[
@@ -284,12 +332,6 @@ pub const SCHEMA: &[Field] = &[
                     helped("to", "Until", text(5), "e.g. 07:00"),
                 ]),
                 "During these hours an idle screen turns off instead of dimming; a touch wakes it",
-            ),
-            helped(
-                "custom_colors",
-                "Let the assistant use any colour",
-                Kind::Bool,
-                "Off: widgets use the theme's colours (accent, good, warn, danger, info, neutral), which read well in both themes",
             ),
         ]),
     ),
@@ -453,6 +495,14 @@ impl Field {
                 out["type"] = "object".into();
                 out["fields"] = fields.iter().map(Field::to_json).collect();
             }
+            Kind::Inline(fields) => {
+                out["type"] = "inline".into();
+                out["fields"] = fields.iter().map(Field::to_json).collect();
+            }
+            Kind::Group(fields) => {
+                out["type"] = "group".into();
+                out["fields"] = fields.iter().map(Field::to_json).collect();
+            }
             Kind::List { max_items, fields } => {
                 out["type"] = "list".into();
                 out["max_items"] = (*max_items).into();
@@ -571,8 +621,13 @@ mod tests {
     /// The schema describes exactly the fields `Settings` serialises.
     #[test]
     fn schema_covers_every_setting() {
-        fn check(path: &str, value: &Value, fields: &[Field]) {
+        /// The fields an object shows: groups are only headings, their fields belong to it.
+        fn flat(fields: &'static [Field]) -> Vec<&'static Field> {
+            fields.iter().flat_map(|f| match &f.kind { Kind::Group(inner) => flat(inner), _ => vec![f] }).collect()
+        }
+        fn check(path: &str, value: &Value, fields: &'static [Field]) {
             let object = value.as_object().unwrap_or_else(|| panic!("{path} is not an object"));
+            let fields = flat(fields);
             let mut keys: Vec<&str> = object.keys().map(String::as_str).filter(|k| *k != "version").collect();
             let mut described: Vec<&str> = fields.iter().map(|f| f.key).collect();
             keys.sort_unstable();
@@ -581,7 +636,7 @@ mod tests {
             for f in fields {
                 let child = &object[f.key];
                 match &f.kind {
-                    Kind::Object(inner) => check(&format!("{path}.{}", f.key), child, inner),
+                    Kind::Object(inner) | Kind::Inline(inner) => check(&format!("{path}.{}", f.key), child, inner),
                     Kind::List { fields: inner, .. } => {
                         let items = child.as_array().unwrap();
                         assert!(!items.is_empty(), "sample has no {path}.{}", f.key);

@@ -159,7 +159,7 @@ speak the text for its own microphone to hear, which tests recordings and the no
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
   uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
   on its schedule. See `docs/live-programs.md` (`src/live/`, `components/w7c_js`).
-- **Checker model** (Settings → Assistant, optional): quick yes/no checks and structured answers
+- **Quick checks** (Settings → Assistant → Quick checks: a model, and request fields of their own): quick yes/no checks and structured answers
   (the follow-up check, page screening) go to it; empty, to the chat model, with the check request fields
   (`check_params`) merged in.
   The follow-up check gives up after 5 s (and answers); the others wait like any request. Cases
@@ -185,8 +185,8 @@ speak the text for its own microphone to hear, which tests recordings and the no
   goes to `live_edit`. While a tool runs, the top bar says what it's doing ("Searching for …",
   "Reading example.com", "Testing the program") where it otherwise says "Thinking".
 - **Servers:** chat, speech to text and text to speech can each use a different
-  OpenAI-compatible server (Settings → Assistant → Speech-to-text server / Text-to-speech
-  server: endpoint, key, extra headers; empty uses the assistant's). Speech to text posts
+  OpenAI-compatible server (Settings → Assistant → Speech to text / Text to speech →
+  Server: endpoint, key, extra headers; empty uses the assistant's). Speech to text posts
   `/audio/transcriptions` (multipart WAV, 16 kHz); text to speech posts `/audio/speech` with
   `response_format: "pcm"` and plays 24 kHz mono s16le, as hosted and local servers both offer.
   So the device works against any such service, with or without the local server in `../server`.
@@ -194,6 +194,13 @@ speak the text for its own microphone to hear, which tests recordings and the no
   until `assistant.listen_for` seconds pass without speech (default 20; it then says so on screen,
   and out loud with `say_idle`), the user says goodbye, or a check finds the speech wasn't meant
   for it. `follow_ups` can also cap the questions in a row (unset: no cap).
+- **Settings page** (web, Settings tab): the Assistant section is grouped by what each setting
+  is for: Chat (server, key, headers, model, prompt), Chat requests (sampling, template
+  arguments, extra request fields, tool rounds, timeout), Speech to text and Text to speech
+  (each optionally its own server, then model and voice), Quick checks, and Conversation. The
+  page draws groups from the schema (`settings_web.rs`: `Kind::Group` is a heading over fields
+  of one object, `Kind::Inline` a nested object shown in place); the stored settings keep their
+  shape.
 - **Settings:** brightness, theme, screen sleep, whether the assistant may use custom colours
   (web page: Display; off, it uses the theme's tones), volume, time zone and 12/24-hour clock, Wi-Fi
   networks (forget, or add one through the setup hotspot), assistant endpoint (read-only), the
