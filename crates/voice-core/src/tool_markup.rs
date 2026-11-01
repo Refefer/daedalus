@@ -4,7 +4,9 @@
 //! or `<function=NAME><parameter=KEY>VALUE</parameter></function>` (also `<invoke name="NAME">`
 //! and `<parameter name="KEY">`). An endpoint whose tool parser misses the dialect either leaves
 //! the whole call in the text, or keeps the call's name and drops its arguments, which then fall
-//! through into the text as parameter tags. Either way the markup must never be spoken.
+//! through into the text as parameter tags. Some write a bare JSON object as the whole reply
+//! (`{"tool": "end_conversation", "args": {}}`, `{"name": …, "arguments": …}`). Either way the
+//! markup must never be spoken.
 //!
 //! [`MarkupFilter`] holds the markup back from the streamed text; [`recover`] then turns it into
 //! calls: whole calls when the endpoint returned none, or the arguments of a call that arrived
@@ -32,7 +34,7 @@ const CLOSERS: [&str; 4] = ["</tool_call>", "</function>", "</invoke>", "</param
 const MAX_MARKUP: usize = 16 * 1024;
 
 /// What the model is told when its reply had tool-call markup that couldn't be used.
-pub const RETRY_NUDGE: &str = "Your last reply wrote a tool call as text (with <tool_call>, <function=…> or \
+pub const RETRY_NUDGE: &str = "Your last reply wrote a tool call as text (as JSON, or with <tool_call>, <function=…> or \
 <parameter=…> tags), so it did not run. Make the call again with the tool-calling interface, not in your reply text.";
 
 /// Takes tool-call markup out of a streamed reply (even when tags are split across chunks) and
@@ -43,11 +45,34 @@ pub struct MarkupFilter {
     /// The closer of the block being held.
     inside: Option<&'static str>,
     markup: String,
+    /// Some text has been let through (a reply can only be a bare JSON call from its start).
+    started: bool,
+    /// The reply began like JSON (`{`, or a code fence): all of it is held until the end, then
+    /// it's either a call or text after all.
+    bare: Option<String>,
 }
 
 impl MarkupFilter {
     /// The text without markup.
     pub fn push(&mut self, chunk: &str) -> String {
+        if let Some(held) = &mut self.bare {
+            held.push_str(chunk);
+            return String::new();
+        }
+        if !self.started {
+            let head = format!("{}{chunk}", self.pending);
+            let lead = head.trim_start();
+            if lead.is_empty() {
+                self.pending = head;
+                return String::new();
+            }
+            if lead.starts_with('{') || lead.starts_with("```") {
+                self.pending.clear();
+                self.bare = Some(head);
+                return String::new();
+            }
+            self.started = true;
+        }
         self.pending.push_str(chunk);
         let mut out = String::new();
         loop {
@@ -96,6 +121,15 @@ impl MarkupFilter {
 
     /// The rest of the text, and all the markup held back.
     pub fn finish(&mut self) -> (String, String) {
+        if let Some(held) = self.bare.take() {
+            // A whole reply that is one call-shaped JSON object (in a code fence or not) is
+            // markup; anything else was text after all, said late.
+            let body = held.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+            return match json_call(body) {
+                Some(_) => (String::new(), format!("<tool_call>{body}</tool_call>")),
+                None => (held, String::new()),
+            };
+        }
         let rest = std::mem::take(&mut self.pending);
         let text = if self.inside.take().is_some() {
             self.markup.push_str(&rest);
@@ -341,11 +375,15 @@ enum Kind {
     Invoke,
 }
 
-/// `{"name": …, "arguments": {…} | "…"}` (or `parameters`).
+/// `{"name": …, "arguments": {…} | "…"}`, with `tool` or `function` for the name and
+/// `parameters`, `args` or `input` for the arguments, or OpenAI's `{"function": {…}}`.
 fn json_call(body: &str) -> Option<WrittenCall> {
     let value: Value = serde_json::from_str(body).ok()?;
-    let name = value.get("name")?.as_str()?.trim().to_owned();
-    let arguments = match value.get("arguments").or_else(|| value.get("parameters")) {
+    if let Some(inner @ Value::Object(_)) = value.get("function") {
+        return json_call(&inner.to_string());
+    }
+    let name = ["name", "tool", "function"].iter().find_map(|k| value.get(*k)?.as_str())?.trim().to_owned();
+    let arguments = match ["arguments", "parameters", "args", "input"].iter().find_map(|k| value.get(*k)) {
         Some(Value::String(s)) => s.clone(),
         Some(v @ Value::Object(_)) => v.to_string(),
         _ => "{}".into(),
@@ -404,6 +442,36 @@ fn strip_tags(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_that_is_a_bare_json_call_is_a_call() {
+        let tools = vec![crate::chat::function_tool("end_conversation", "End.", serde_json::json!({ "type": "object", "properties": {} }))];
+        let mut filter = MarkupFilter::default();
+        let mut said = String::new();
+        for chunk in ["  {\"tool\": \"end_", "conversation\", \"args\": {\"description\": \"Wrapping up\"}}"] {
+            said.push_str(&filter.push(chunk));
+        }
+        let (rest, markup) = filter.finish();
+        assert_eq!((said.as_str(), rest.as_str()), ("", ""), "nothing of it is spoken");
+        let recovery = recover(Vec::new(), &markup, &tools);
+        assert_eq!(recovery.calls.len(), 1);
+        assert_eq!(recovery.calls[0].name, "end_conversation");
+        assert_eq!(recovery.calls[0].arguments, r#"{"description":"Wrapping up"}"#);
+
+        // In a code fence, OpenAI's shape.
+        let mut filter = MarkupFilter::default();
+        filter.push("```json\n{\"function\": {\"name\": \"end_conversation\", \"arguments\": \"{}\"}}\n```");
+        let (rest, markup) = filter.finish();
+        assert!(rest.is_empty());
+        assert_eq!(recover(Vec::new(), &markup, &tools).calls[0].name, "end_conversation");
+
+        // JSON that isn't a call is said after all; ordinary replies stream as before.
+        let mut filter = MarkupFilter::default();
+        filter.push("{\"high\": 63}");
+        assert_eq!(filter.finish(), ("{\"high\": 63}".to_owned(), String::new()));
+        let mut filter = MarkupFilter::default();
+        assert_eq!(filter.push("Sure: {\"tool\": 1}"), "Sure: {\"tool\": 1}");
+    }
     use serde_json::json;
 
     /// The reply fed a few characters at a time.
