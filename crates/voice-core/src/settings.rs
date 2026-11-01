@@ -339,6 +339,10 @@ pub struct Assistant {
     pub stt_model: Option<Identifier>,
     pub tts_model: Option<Identifier>,
     pub voice: Option<Identifier>,
+    /// Where speech is transcribed: the endpoint above unless set.
+    pub speech_to_text: SpeechServer,
+    /// Where replies are turned into speech: the endpoint above unless set.
+    pub text_to_speech: SpeechServer,
     pub system_prompt: Option<LongText>,
     /// How chat requests are made (the same knobs as ai-town's endpoints).
     pub chat: ChatOptions,
@@ -349,6 +353,63 @@ pub struct Assistant {
     pub listen_for: ListenSecs,
     /// Also say out loud that it stopped listening (it's always shown).
     pub say_idle: bool,
+}
+
+/// Another OpenAI-compatible server for one speech service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub base_url: BaseUrl,
+    pub api_key: Option<Secret>,
+    pub headers: Headers,
+}
+
+/// The server for speech to text or text to speech: the assistant's endpoint (with its key and
+/// headers), or one of its own. A key or headers without a URL is refused rather than ignored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSpeechServer", into = "RawSpeechServer")]
+pub struct SpeechServer(Option<Endpoint>);
+
+impl SpeechServer {
+    /// Its own server, if set.
+    pub fn own(&self) -> Option<&Endpoint> {
+        self.0.as_ref()
+    }
+}
+
+impl From<Endpoint> for SpeechServer {
+    fn from(endpoint: Endpoint) -> Self {
+        Self(Some(endpoint))
+    }
+}
+
+/// The stored and posted form: every field optional (the web page sends an empty section as
+/// nulls).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawSpeechServer {
+    base_url: Option<BaseUrl>,
+    api_key: Option<Secret>,
+    headers: Headers,
+}
+
+impl TryFrom<RawSpeechServer> for SpeechServer {
+    type Error = Invalid;
+    fn try_from(raw: RawSpeechServer) -> Result<Self, Invalid> {
+        match raw.base_url {
+            Some(base_url) => Ok(Self(Some(Endpoint { base_url, api_key: raw.api_key, headers: raw.headers }))),
+            None if raw.api_key.is_none() && raw.headers.is_empty() => Ok(Self(None)),
+            None => invalid("base_url: set the server's address, or clear its key and headers to use the assistant's"),
+        }
+    }
+}
+
+impl From<SpeechServer> for RawSpeechServer {
+    fn from(value: SpeechServer) -> Self {
+        match value.0 {
+            Some(e) => Self { base_url: Some(e.base_url), api_key: e.api_key, headers: e.headers },
+            None => Self::default(),
+        }
+    }
 }
 
 /// A value in hundredths, 0..=`MAX` (stored and written as a decimal: 0.7).
@@ -1508,6 +1569,24 @@ mod tests {
         assert!(serde_json::from_str::<Fetch>(r#"{"blocked_hosts":["not a host"]}"#).is_err());
         let many: Vec<String> = (0..17).map(|i| format!("h{i}.local")).collect();
         assert!(serde_json::from_value::<Fetch>(serde_json::json!({ "lan_hosts": many })).is_err());
+    }
+
+    #[test]
+    fn speech_servers_default_to_the_assistant() {
+        let assistant: Assistant = serde_json::from_str("{}").unwrap();
+        assert!(assistant.speech_to_text.own().is_none() && assistant.text_to_speech.own().is_none());
+        let empty: Assistant = serde_json::from_str(r#"{"text_to_speech":{"base_url":null,"api_key":null,"headers":null}}"#).unwrap();
+        assert!(empty.text_to_speech.own().is_none(), "the page's empty section");
+        let own: Assistant = serde_json::from_str(
+            r#"{"text_to_speech":{"base_url":"https://api.example.com/v1","api_key":"sk-1","headers":{"X-Org":"me"}}}"#,
+        )
+        .unwrap();
+        let e = own.text_to_speech.own().unwrap();
+        assert_eq!((e.base_url.as_str(), e.headers.get("x-org")), ("https://api.example.com/v1", Some("me")));
+        let err = Settings::from_json_strict(br#"{"assistant":{"speech_to_text":{"api_key":"sk-1"}}}"#).unwrap_err();
+        assert!(err.contains("set the server's address"), "{err}");
+        let back: Assistant = serde_json::from_str(&serde_json::to_string(&own).unwrap()).unwrap();
+        assert_eq!(back, own);
     }
 
     #[test]

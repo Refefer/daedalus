@@ -84,7 +84,7 @@ changing one the device already holds does not:
 
 | Variable | Setting |
 |---|---|
-| `LLM_BASE_URL` | OpenAI-compatible endpoint, including `/v1` (speech and chat) |
+| `LLM_BASE_URL` | OpenAI-compatible endpoint, including `/v1` (chat, and speech unless Settings → Assistant gives speech to text or text to speech a server of its own) |
 | `LLM_MODEL`, `LLM_API_KEY` | chat model, bearer key |
 | `LLM_HEADERS` | JSON object of extra headers sent with every request to the endpoint (chat, checks, speech), e.g. `{"X-Api-Key":"…"}`; one named here replaces the device's own (`Authorization` replaces the bearer key) |
 | `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS` | sampling |
@@ -183,6 +183,12 @@ speak the text for its own microphone to hear, which tests recordings and the no
   with `keep: home` becomes the idle screen and survives reboots. The prompt names the live programs on screen, so "make the highs red"
   goes to `live_edit`. While a tool runs, the top bar says what it's doing ("Searching for …",
   "Reading example.com", "Testing the program") where it otherwise says "Thinking".
+- **Servers:** chat, speech to text and text to speech can each use a different
+  OpenAI-compatible server (Settings → Assistant → Speech-to-text server / Text-to-speech
+  server: endpoint, key, extra headers; empty uses the assistant's). Speech to text posts
+  `/audio/transcriptions` (multipart WAV, 16 kHz); text to speech posts `/audio/speech` with
+  `response_format: "pcm"` and plays 24 kHz mono s16le, as hosted and local servers both offer.
+  So the device works against any such service, with or without the local server in `../server`.
 - **Conversations:** after an answer the device listens for a follow-up without the wake word
   until `assistant.listen_for` seconds pass without speech (default 20; it then says so on screen,
   and out loud with `say_idle`), the user says goodbye, or a check finds the speech wasn't meant

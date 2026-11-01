@@ -15,6 +15,9 @@ use crate::settings::{
 /// What a set secret looks like on the page; posting it back keeps the stored value.
 pub const MASK: &str = "****";
 
+/// Where the settings hold an endpoint's key and headers (masked on the way out).
+const ENDPOINTS: [&str; 3] = ["/assistant", "/assistant/speech_to_text", "/assistant/text_to_speech"];
+
 /// The settings with every secret replaced by [`MASK`] (or left empty/null when unset).
 pub fn redacted(settings: &Settings) -> Value {
     let mut value: Value = serde_json::from_str(&settings.to_json()).expect("settings serialise to JSON");
@@ -23,12 +26,14 @@ pub fn redacted(settings: &Settings) -> Value {
             *v = MASK.into();
         }
     };
-    if let Some(key) = value.pointer_mut("/assistant/api_key") {
-        mask(key);
-    }
-    // Header values often carry a gateway's key.
-    for header in value.pointer_mut("/assistant/headers").and_then(Value::as_object_mut).into_iter().flat_map(|h| h.values_mut()) {
-        mask(header);
+    for at in ENDPOINTS {
+        if let Some(key) = value.pointer_mut(&format!("{at}/api_key")) {
+            mask(key);
+        }
+        // Header values often carry a gateway's key.
+        for header in value.pointer_mut(&format!("{at}/headers")).and_then(Value::as_object_mut).into_iter().flat_map(|h| h.values_mut()) {
+            mask(header);
+        }
     }
     for (list, key) in [("wifi", "password"), ("mcp", "token"), ("mcp", "oauth_client_secret")] {
         for item in value.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
@@ -47,20 +52,29 @@ pub fn merge_secrets(posted: &mut Value, current: &Settings) -> Result<(), Strin
     if !posted.is_object() {
         return Err("settings must be a JSON object".into());
     }
-    if let Some(api_key) = posted.pointer_mut("/assistant/api_key") {
-        if api_key.as_str() == Some(MASK) {
-            *api_key = current.assistant.api_key.as_ref().map_or(Value::Null, |k| k.as_str().into());
-        } else if api_key.as_str() == Some("") {
-            *api_key = Value::Null;
+    for at in ENDPOINTS {
+        let (saved_key, saved_headers) = match at {
+            "/assistant/speech_to_text" => current.assistant.speech_to_text.own().map(|e| (e.api_key.as_ref(), Some(&e.headers))),
+            "/assistant/text_to_speech" => current.assistant.text_to_speech.own().map(|e| (e.api_key.as_ref(), Some(&e.headers))),
+            _ => Some((current.assistant.api_key.as_ref(), Some(&current.assistant.headers))),
         }
-    }
-    if let Some(headers) = posted.pointer_mut("/assistant/headers").and_then(Value::as_object_mut) {
-        for (name, value) in headers.iter_mut() {
-            if value.as_str() == Some(MASK) {
-                let Some(saved) = current.assistant.headers.get(name) else {
-                    return Err(format!("assistant.headers.{name}: enter its value again"));
-                };
-                *value = saved.into();
+        .unwrap_or((None, None));
+        let path = at.trim_start_matches('/').replace('/', ".");
+        if let Some(api_key) = posted.pointer_mut(&format!("{at}/api_key")) {
+            if api_key.as_str() == Some(MASK) {
+                *api_key = saved_key.map_or(Value::Null, |k| k.as_str().into());
+            } else if api_key.as_str() == Some("") {
+                *api_key = Value::Null;
+            }
+        }
+        if let Some(headers) = posted.pointer_mut(&format!("{at}/headers")).and_then(Value::as_object_mut) {
+            for (name, value) in headers.iter_mut() {
+                if value.as_str() == Some(MASK) {
+                    let Some(saved) = saved_headers.and_then(|h| h.get(name)) else {
+                        return Err(format!("{path}.headers.{name}: enter its value again"));
+                    };
+                    *value = saved.into();
+                }
             }
         }
     }
@@ -151,6 +165,18 @@ const fn int(min: i64, max: i64, unit: &'static str) -> Kind {
     Kind::Int { min, max, unit }
 }
 
+/// A separate server for one speech service (`settings::SpeechServer`).
+const SPEECH_SERVER: Kind = Kind::Object(&[
+    optional(
+        "base_url",
+        "Endpoint",
+        text(256),
+        "Another OpenAI-compatible server for this (base URL with /v1). Empty: the assistant's endpoint, key and headers",
+    ),
+    optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
+    optional("headers", "Extra headers", Kind::Json, "Sent with every request to this server, e.g. {\"X-Api-Key\": \"…\"}"),
+]);
+
 /// Every setting, section by section, in the order the page shows them.
 pub const SCHEMA: &[Field] = &[
     field(
@@ -175,6 +201,8 @@ pub const SCHEMA: &[Field] = &[
             optional("stt_model", "Speech-to-text model", text(128), "Empty: the server's default"),
             optional("tts_model", "Text-to-speech model", text(128), "Empty: the server's default"),
             optional("voice", "Voice", text(128), "Empty: the server's default"),
+            field("speech_to_text", "Speech-to-text server", SPEECH_SERVER),
+            field("text_to_speech", "Text-to-speech server", SPEECH_SERVER),
             optional(
                 "system_prompt",
                 "System prompt",
@@ -456,6 +484,12 @@ mod tests {
         s.wifi.add(WifiNetwork { ssid: "cafe".try_into().unwrap(), password: "".try_into().unwrap() });
         s.assistant.api_key = Some(Secret::try_from("sk-123").unwrap());
         s.assistant.headers = vec![("X-Gateway-Key".to_owned(), "gw-secret".to_owned())].try_into().unwrap();
+        s.assistant.text_to_speech = crate::settings::Endpoint {
+            base_url: "https://speech.example.com/v1".try_into().unwrap(),
+            api_key: Some(Secret::try_from("sk-tts").unwrap()),
+            headers: vec![("X-Org".to_owned(), "org-secret".to_owned())].try_into().unwrap(),
+        }
+        .into();
         s.mcp = vec![McpServer {
             name: "home".try_into().unwrap(),
             url: "http://h:1".try_into().unwrap(),
@@ -478,7 +512,9 @@ mod tests {
         let v = redacted(&sample());
         let text = v.to_string();
         assert!(!text.contains("correct horse") && !text.contains("sk-123") && !text.contains("\"tok\""));
-        assert!(!text.contains("gw-secret"));
+        assert!(!text.contains("gw-secret") && !text.contains("sk-tts") && !text.contains("org-secret"));
+        assert_eq!(v["assistant"]["text_to_speech"]["api_key"], MASK);
+        assert_eq!(v["assistant"]["speech_to_text"]["api_key"], Value::Null);
         assert_eq!(v["assistant"]["api_key"], MASK);
         assert_eq!(v["assistant"]["headers"]["X-Gateway-Key"], MASK);
         assert_eq!(v["wifi"][1]["password"], MASK);

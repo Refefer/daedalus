@@ -1009,8 +1009,8 @@ impl App {
         let rows = vec![
             ItemData { text: "Endpoint".into(), detail: or_unset(a.base_url.as_ref().map(|u| u.as_str())), checked: false },
             ItemData { text: "Chat model".into(), detail: or_unset(a.chat_model.as_ref().map(|m| m.as_str())), checked: false },
-            ItemData { text: "Speech to text".into(), detail: or_unset(a.stt_model.as_ref().map(|m| m.as_str())), checked: false },
-            ItemData { text: "Text to speech".into(), detail: or_unset(a.tts_model.as_ref().map(|m| m.as_str())), checked: false },
+            ItemData { text: "Speech to text".into(), detail: speech_service(a.stt_model.as_ref(), &a.speech_to_text), checked: false },
+            ItemData { text: "Text to speech".into(), detail: speech_service(a.tts_model.as_ref(), &a.text_to_speech), checked: false },
             ItemData { text: "Voice".into(), detail: or_unset(a.voice.as_ref().map(|m| m.as_str())), checked: false },
             ItemData {
                 text: "API key".into(),
@@ -1085,6 +1085,15 @@ impl App {
                 }
             }
         }
+    }
+}
+
+/// A speech service's model, and its server when it has its own: "whisper-1 at https://…".
+fn speech_service(model: Option<&voice_core::settings::Identifier>, server: &voice_core::settings::SpeechServer) -> SharedString {
+    let model = model.map_or("Server default", |m| m.as_str());
+    match server.own() {
+        Some(e) => format!("{model} at {}", e.base_url.as_str()).into(),
+        None => model.into(),
     }
 }
 

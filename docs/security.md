@@ -52,7 +52,8 @@ the card). Its protections:
   on screen without anyone touching it.
 - **Secrets stay masked:** settings go out with every password, key and token replaced by `****`;
   posting `****` back keeps the stored value. A new Wi-Fi network's password has to be typed.
-  The assistant's extra headers are treated the same way (values masked, kept by header name),
+  The speech servers' keys and headers are masked and kept the same way (by section). The
+  assistant's extra headers are treated the same way (values masked, kept by header name),
   since they often carry a gateway's key; their names and values are checked so a header can't
   add another or end the request head, and the headers that frame a request can't be set.
 - **Input:** a settings document is at most 16 KB, parsed strictly (`Settings::from_json_strict`:

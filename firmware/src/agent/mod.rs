@@ -509,7 +509,10 @@ impl Agent {
                     }
                     Err(e) => {
                         log::error!("transcription failed: {e:#}");
-                        return Outcome { error: Some(format!("Can't reach the assistant at {}.", api.base())), ..Outcome::default() };
+                        return Outcome {
+                            error: Some(format!("Can't reach speech to text at {}.", api.speech_to_text_base())),
+                            ..Outcome::default()
+                        };
                     }
                 }
             }
@@ -641,7 +644,7 @@ impl Agent {
 
         if let Some(error) = self.speech_failed.take() {
             log::error!("speech failed: {error}");
-            outcome.error = Some(format!("Can't get speech from the assistant at {}: {error:.160}", api.base()));
+            outcome.error = Some(format!("Can't get speech from {}: {error:.160}", api.text_to_speech_base()));
             return outcome;
         }
         if !cancelled() && self.spoken.is_empty() {
