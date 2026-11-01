@@ -452,14 +452,34 @@ pub enum Thinking {
     Off,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReasoningEffort {
-    Low,
-    Medium,
-    High,
-    /// Some servers' highest (Qwen's Flash Next: low, medium, xhigh; no high).
-    Xhigh,
+/// The `reasoning_effort` word, as the server names its levels (servers differ: `low`,
+/// `medium` and `high` are common, others add or leave out some): 1–16 of `a-z 0-9 _ -`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ReasoningEffort(String);
+
+impl ReasoningEffort {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ReasoningEffort {
+    type Error = Invalid;
+    fn try_from(s: String) -> Result<Self, Invalid> {
+        let word = s.trim().to_ascii_lowercase();
+        if (1..=16).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+            Ok(Self(word))
+        } else {
+            invalid("reasoning effort is one word the server accepts, e.g. low, medium or high")
+        }
+    }
+}
+
+impl From<ReasoningEffort> for String {
+    fn from(value: ReasoningEffort) -> String {
+        value.0
+    }
 }
 
 /// A JSON object of at most 1 KB, passed through to the server as is.
@@ -1569,6 +1589,15 @@ mod tests {
         assert!(serde_json::from_str::<Fetch>(r#"{"blocked_hosts":["not a host"]}"#).is_err());
         let many: Vec<String> = (0..17).map(|i| format!("h{i}.local")).collect();
         assert!(serde_json::from_value::<Fetch>(serde_json::json!({ "lan_hosts": many })).is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_is_the_servers_word() {
+        let options: ChatOptions = serde_json::from_str(r#"{"reasoning_effort":" Minimal "}"#).unwrap();
+        assert_eq!(options.reasoning_effort.as_ref().map(ReasoningEffort::as_str), Some("minimal"));
+        for bad in [r#""""#, r#""very high""#, r#""x".repeat(17)"#] {
+            assert!(serde_json::from_str::<ChatOptions>(&format!(r#"{{"reasoning_effort":{bad}}}"#)).is_err(), "{bad}");
+        }
     }
 
     #[test]

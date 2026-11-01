@@ -1099,7 +1099,7 @@ fn speech_service(model: Option<&voice_core::settings::Identifier>, server: &voi
 
 /// The chat options in one line, e.g. "temperature 0.7, max 300 tokens, thinking off, timeout 60 s".
 fn generation(options: &voice_core::settings::ChatOptions) -> String {
-    use voice_core::settings::{ReasoningEffort, Thinking};
+    use voice_core::settings::Thinking;
     let mut parts = Vec::new();
     if let Some(t) = options.temperature {
         parts.push(format!("temperature {}", t.get()));
@@ -1115,16 +1115,8 @@ fn generation(options: &voice_core::settings::ChatOptions) -> String {
         Thinking::Off => parts.push("thinking off".into()),
         Thinking::Default => {}
     }
-    if let Some(effort) = options.reasoning_effort {
-        parts.push(
-            match effort {
-                ReasoningEffort::Low => "low effort",
-                ReasoningEffort::Medium => "medium effort",
-                ReasoningEffort::High => "high effort",
-                ReasoningEffort::Xhigh => "extra-high effort",
-            }
-            .into(),
-        );
+    if let Some(effort) = &options.reasoning_effort {
+        parts.push(format!("{} effort", effort.as_str()));
     }
     if !options.stop.get().is_empty() {
         parts.push(format!("{} stop sequences", options.stop.get().len()));

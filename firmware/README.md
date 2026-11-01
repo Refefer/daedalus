@@ -88,7 +88,7 @@ changing one the device already holds does not:
 | `LLM_MODEL`, `LLM_API_KEY` | chat model, bearer key |
 | `LLM_HEADERS` | JSON object of extra headers sent with every request to the endpoint (chat, checks, speech), e.g. `{"X-Api-Key":"…"}`; one named here replaces the device's own (`Authorization` replaces the bearer key) |
 | `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS` | sampling |
-| `LLM_THINKING` (`on`/`off`), `LLM_REASONING_EFFORT` (`low`/`medium`/`high`/`xhigh`) | `chat_template_kwargs.enable_thinking`, `reasoning_effort` (sent unless thinking is off; servers differ: Flash Next takes `low`, `medium` and `xhigh`, its default, and refuses `high`) |
+| `LLM_THINKING` (`on`/`off`), `LLM_REASONING_EFFORT` (a word your server accepts, e.g. `low`/`medium`/`high`) | `chat_template_kwargs.enable_thinking`, `reasoning_effort` (sent unless thinking is off; servers name their levels differently, and template-specific knobs go in `LLM_CHAT_TEMPLATE_KWARGS`) |
 | `LLM_STOP` | stop sequences, `|`-separated |
 | `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` | JSON objects: template arguments, and fields merged into the request last (e.g. `{"top_k":20}`; an object merges into the device's own, so `{"chat_template_kwargs":{"reasoning_effort":"low"}}` keeps `enable_thinking`) |
 | `LLM_TIMEOUT_S` | how long to wait for the server, 5–300 s (default 60) |

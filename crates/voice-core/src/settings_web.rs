@@ -237,8 +237,8 @@ pub const SCHEMA: &[Field] = &[
                     optional(
                         "reasoning_effort",
                         "Reasoning effort",
-                        Kind::Choice(&[("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high")]),
-                        "Not sent while thinking is off. Servers differ: some take low, medium and xhigh only",
+                        Kind::Text { max: 16, multiline: false, suggestions: &[("Low", "low"), ("Medium", "medium"), ("High", "high")] },
+                        "Sent as reasoning_effort, not while thinking is off. Servers name their levels differently: use one yours accepts (Other… for its own word)",
                     ),
                     helped("stop", "Stop sequences", Kind::Strings { max_items: 4 }, ""),
                     optional(

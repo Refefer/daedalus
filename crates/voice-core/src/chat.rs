@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::settings::{ChatOptions, ReasoningEffort, Thinking};
+use crate::settings::{ChatOptions, Thinking};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -123,15 +123,9 @@ pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options
         body["stop"] = options.stop.get().into();
     }
     if options.thinking != Thinking::Off
-        && let Some(effort) = options.reasoning_effort
+        && let Some(effort) = &options.reasoning_effort
     {
-        body["reasoning_effort"] = match effort {
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium => "medium",
-            ReasoningEffort::High => "high",
-            ReasoningEffort::Xhigh => "xhigh",
-        }
-        .into();
+        body["reasoning_effort"] = effort.as_str().into();
     }
     let mut kwargs = options.chat_template_kwargs.as_ref().map(|k| k.get().clone()).unwrap_or_default();
     match options.thinking {
@@ -518,13 +512,13 @@ mod tests {
     #[test]
     fn extra_objects_merge_into_the_devices_own() {
         let options: ChatOptions = serde_json::from_str(
-            r#"{"thinking":"on","reasoning_effort":"xhigh",
+            r#"{"thinking":"on","reasoning_effort":"Minimal",
                 "extra_params":{"chat_template_kwargs":{"reasoning_effort":"low"},"top_k":20}}"#,
         )
         .unwrap();
         let body: Value = serde_json::from_str(&build_request("m", &[], &[], &options)).unwrap();
         assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true, "reasoning_effort": "low"}));
-        assert_eq!((body["reasoning_effort"].as_str(), body["top_k"].as_i64()), (Some("xhigh"), Some(20)));
+        assert_eq!((body["reasoning_effort"].as_str(), body["top_k"].as_i64()), (Some("minimal"), Some(20)));
     }
 
     #[test]
