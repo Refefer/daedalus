@@ -327,6 +327,16 @@ bounded!(
     /// How often a program runs, in minutes.
     Every(u16), 1..=1440, default 15, "every_minutes must be 1–1440"
 );
+/// "every 15 min", "every hour", "every 4 hours", "every day": how often a program runs, for people.
+pub fn every_text(minutes: u16) -> String {
+    match minutes {
+        1440 => "every day".to_owned(),
+        60 => "every hour".to_owned(),
+        m if m % 60 == 0 => format!("every {} hours", m / 60),
+        m => format!("every {m} min"),
+    }
+}
+
 bounded!(
     /// Structured answers (`ask`, `agent` steps) a program may use per hour.
     LlmBudget(u8), 0..=12, default 2, "llm_per_hour must be 0–12"
@@ -399,6 +409,12 @@ pub fn check_state(state: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intervals_read_naturally() {
+        let texts: Vec<String> = [1, 15, 60, 90, 240, 1440].into_iter().map(every_text).collect();
+        assert_eq!(texts, ["every 1 min", "every 15 min", "every hour", "every 90 min", "every 4 hours", "every day"]);
+    }
     use serde_json::json;
 
     fn draft() -> Value {

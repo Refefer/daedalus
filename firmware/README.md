@@ -34,7 +34,7 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 |---|---|---|---|---|
 | main | 0 | 1 | internal 8 KB | init, then the settings writer (flash writes need an internal-RAM stack) |
 | `ui` | 1 | 5 | internal 24 KB | Slint event loop, rendering, touch, backlight, battery polling |
-| `line-copy` | 0 | 2 | PSRAM | copies rendered lines into the PSRAM framebuffer |
+| `line-copy` | 0 | 2 | PSRAM | copies rendered lines (and, while the canvas scrolls, the previous frame's lines) into the PSRAM framebuffer |
 | `capture` | 0 | 8 | internal 6 KB | I2S read, gain, resample, AFE feed (AEC runs here) |
 | `speech` | 0 | 7 | internal 6 KB | AFE fetch: wake word, VAD, listening window, mic level |
 | `playback` | 1 | 6 | PSRAM | speaker output |
@@ -225,7 +225,7 @@ speak the text for its own microphone to hear, which tests recordings and the no
   screen), `POST /api/scene` (show a scene as `ui_show` would; `{}` clears it), `POST
   /api/touch` (`{"tap": [x, y]}` or `{"drag": [x0, y0, x1, y1], "steps": n}`, one step a
   frame). `/api/status` has `last_restart` (a crash shows here), the last frame's render and
-  copy times and pixels, and frame totals (`frames`) to time a scripted scroll. The assistant's
+  copy times, pixels and lines shifted (copied from the frame before while scrolling), and frame totals (`frames`) to time a scripted scroll. The assistant's
   `screen_look` tool sends the same screenshot to the chat model as a picture (offered unless the
   model refuses pictures).
 - **Wi-Fi setup:** the screen shows a hotspot name and password with a QR code to join, and a
@@ -250,6 +250,12 @@ Carried over from the xiaozhi board code and confirmed here:
 - Rendering: three PSRAM framebuffers, Slint's line renderer into internal RAM with copies on core
   0, buffers retired on the frame-complete interrupt. Idle screens render only when something
   changes (once a minute for the clock).
+- Scrolling the canvas copies the lines the previous frame already showed, moved by the scroll
+  distance, and renders only the lines scrolled into view; the copy runs on core 0 while Slint
+  prepares its scene (which it still does for the whole canvas: ~35–45 ms). Once the canvas
+  rests it is redrawn in full, which corrects anything that changed while it moved. Scrolling the
+  four-day weather scene went from 115 ms to ~65 ms a frame; four stat cards and a chart, ~70 to
+  ~37 ms.
 - Scrolling the full-width transcript renders at about 13 fps (295 kpx per frame at ~72 ms); the
   narrower S2 list reached 30 fps. Bubble style and wrapping don't change it; text density does.
 - Under heavy scrolling with every AFE stage on (only while listening), core 0 can be saturated

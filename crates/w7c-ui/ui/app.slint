@@ -43,6 +43,13 @@ export component AppWindow inherits Window {
     property <bool> covered: root.screen != Screen.home;
     property <bool> sheet-covers: transcript.y <= Theme.bar-height;
 
+    // Where the canvas is, how far it's scrolled, and whether it's all that's drawn there (no
+    // sheet, dialog or keyboard over it): a scrolling frame can then copy the previous one.
+    out property <length> canvas-top: canvas.y;
+    out property <length> canvas-height: canvas.height;
+    out property <length> canvas-scroll: canvas.scroll;
+    out property <bool> canvas-alone: canvas.visible && !transcript.visible && !Status.capture-confirm && !Status.capture-menu && !KeyboardModel.open;
+
     GlyphCoverage { }
 
     TopBar {
@@ -51,7 +58,7 @@ export component AppWindow inherits Window {
         visible: !root.covered;
     }
 
-    Canvas {
+    canvas := Canvas {
         y: Theme.bar-height;
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;

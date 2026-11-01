@@ -67,7 +67,14 @@ pub fn render(lists: &Lists, reminders: &[ReminderRow], live: &[LiveRow], shown:
     };
     sections.push(ListSection { title: "Reminders".into(), detail: count(reminders.len(), "None set", "1 set", "set").into() });
     let failing = live.iter().filter(|p| p.failing).count();
-    let live_detail = if failing > 0 { format!("{failing} need attention") } else { count(live.len(), "None yet", "1 running", "running") };
+    let running = live.iter().filter(|p| p.enabled).count();
+    let live_detail = match (failing, running, live.len() - running) {
+        (0, 0, 0) => "None yet".to_owned(),
+        (0, n, 0) => format!("{n} running"),
+        (0, 0, n) => format!("{n} paused"),
+        (0, n, m) => format!("{n} running, {m} paused"),
+        (n, _, _) => format!("{n} need attention"),
+    };
     sections.push(ListSection { title: "Live programs".into(), detail: live_detail.into() });
 
     let index = match &*shown {
@@ -159,6 +166,12 @@ mod tests {
         let r = render(&lists, &[], &[live], &mut shown, true);
         assert_eq!((r.kind, r.selected, r.live.len()), (2, 2, 1));
         assert_eq!(r.sections[2].detail, "1 need attention");
+        let paused = LiveRow { id: "clock".into(), name: "Clock".into(), detail: "Every 1 min".into(), enabled: false, failing: false };
+        let fine = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: false };
+        let r = render(&lists, &[], &[paused.clone()], &mut Section::Live, true);
+        assert_eq!(r.sections[2].detail, "1 paused");
+        let r = render(&lists, &[], &[paused, fine], &mut Section::Live, true);
+        assert_eq!(r.sections[2].detail, "1 running, 1 paused");
         let r = render(&lists, &[], &[], &mut Section::Live, true);
         assert!(r.message.starts_with("No live programs"));
         assert!(render(&lists, &[], &[], &mut Section::First, false).message.contains("memory card"));

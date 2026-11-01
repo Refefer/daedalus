@@ -9,6 +9,11 @@
 //! copied exactly once, by whichever thread claims it. Lines of one frame go to disjoint parts of
 //! the framebuffer, so the order they land in doesn't matter.
 //!
+//! A frame may also take lines from the previous frame instead of rendering them (see [`Shift`]).
+//! Those are queued as chunks before rendering starts, so the helper copies them (PSRAM to PSRAM)
+//! while the renderer prepares its scene; the UI thread copies what is left at the end. Chunks
+//! are claimed like slots.
+//!
 //! The helper spins briefly when the ring is empty (the next line is usually microseconds away),
 //! then parks until the UI thread fills a slot: during long renders, a helper that only spun
 //! would keep core 0's idle task (and the task watchdog) from ever running.
@@ -25,9 +30,13 @@ use esp_idf_svc::hal::cpu::Core;
 use crate::task::{Stack, spawn};
 use w7c_ui::slint::platform::software_renderer::{LineBufferProvider, Rgb565Pixel};
 
-use crate::board::LCD_WIDTH;
+use crate::board::{LCD_HEIGHT, LCD_WIDTH};
 
 const SLOTS: usize = 8;
+
+/// Lines per chunk of a shift.
+const CHUNK_LINES: usize = 8;
+const CHUNKS: usize = LCD_HEIGHT.div_ceil(CHUNK_LINES);
 
 /// How long the helper spins on an empty ring before parking.
 const SPIN_FOR: Duration = Duration::from_micros(200);
@@ -62,8 +71,33 @@ impl Slot {
     }
 }
 
+/// Lines of the previous frame to copy into the framebuffer.
+struct Chunk {
+    state: AtomicU8,
+    /// Source, destination offset in the framebuffer, and pixel count.
+    job: UnsafeCell<(*const u16, usize, usize)>,
+}
+
+impl Chunk {
+    /// Copies the chunk if it is full and this thread wins the claim (as `Slot::try_copy`).
+    fn try_copy(&self, framebuffer: *mut u16) -> bool {
+        if self.state.compare_exchange(FULL, COPYING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        // SAFETY: as for slots; the source frame is borrowed by the `Frame` until every chunk is
+        // empty.
+        unsafe {
+            let (src, dst, len) = *self.job.get();
+            std::ptr::copy_nonoverlapping(src, framebuffer.add(dst), len);
+        }
+        self.state.store(EMPTY, Ordering::Release);
+        true
+    }
+}
+
 struct Ring {
     slots: [Slot; SLOTS],
+    chunks: [Chunk; CHUNKS],
     /// True while a frame is being rendered; the helper spins only then.
     active: AtomicBool,
     /// The helper is parked (or about to): the producer must unpark it after filling a slot.
@@ -84,6 +118,7 @@ static RING: Ring = Ring {
             dst: UnsafeCell::new((0, 0)),
         }
     }; SLOTS],
+    chunks: [const { Chunk { state: AtomicU8::new(EMPTY), job: UnsafeCell::new((std::ptr::null(), 0, 0)) } }; CHUNKS],
     active: AtomicBool::new(false),
     parked: AtomicBool::new(false),
     framebuffer: AtomicPtr::new(std::ptr::null_mut()),
@@ -100,13 +135,46 @@ impl LineCopier {
         Ok(Self { helper: handle.thread().clone() })
     }
 
-    /// A line provider for one frame into `framebuffer`; the frame's lines are all in the
-    /// framebuffer once the returned value is dropped.
-    pub fn frame<'a>(&'a self, framebuffer: &'a mut [Rgb565Pixel]) -> Frame<'a> {
+    /// A line provider for one frame into `framebuffer`, taking lines from the previous frame
+    /// where `shift` says so; the frame's lines are all in the framebuffer once the returned
+    /// value is dropped.
+    pub fn frame<'a>(&'a self, framebuffer: &'a mut [Rgb565Pixel], shift: Option<Shift<'a>>) -> Frame<'a> {
         RING.framebuffer.store(framebuffer.as_mut_ptr().cast(), Ordering::Release);
+        let copied = shift.as_ref().map_or(0..0, Shift::copied);
+        assert!(copied.end * LCD_WIDTH <= framebuffer.len(), "shifted lines outside the framebuffer");
+        if let Some(shift) = &shift {
+            for (chunk, first) in RING.chunks.iter().zip(copied.clone().step_by(CHUNK_LINES)) {
+                let lines = CHUNK_LINES.min(copied.end - first);
+                let from = first.saturating_add_signed(shift.by) * LCD_WIDTH;
+                let src = shift.previous[from..from + lines * LCD_WIDTH].as_ptr();
+                // SAFETY: every chunk is empty between frames (see `Drop`), so this thread owns it.
+                unsafe { *chunk.job.get() = (src, first * LCD_WIDTH, lines * LCD_WIDTH) };
+                chunk.state.store(FULL, Ordering::Release);
+            }
+        }
         RING.active.store(true, Ordering::Release);
         self.helper.unpark();
-        Frame { copier: self, framebuffer, next: 0 }
+        Frame { copier: self, framebuffer, shift, copied, next: 0 }
+    }
+}
+
+/// Lines a frame takes from the previous frame: in a scrolled area, the lines both frames show
+/// are the previous frame's lines, moved by the scroll distance.
+pub struct Shift<'a> {
+    /// The previous frame, complete.
+    pub previous: &'a [u16],
+    /// The lines that scrolled (the same in both frames).
+    pub lines: Range<usize>,
+    /// How far the content moved up: line `y` now shows what line `y + by` showed.
+    pub by: isize,
+}
+
+impl Shift<'_> {
+    /// The lines that come from the previous frame: those whose content was on screen there.
+    fn copied(&self) -> Range<usize> {
+        let (start, end) = (self.lines.start as isize, self.lines.end as isize);
+        let range = (start - self.by.min(0)).max(start)..(end - self.by.max(0)).min(end);
+        if range.is_empty() { 0..0 } else { range.start as usize..range.end as usize }
     }
 }
 
@@ -114,8 +182,20 @@ pub struct Frame<'a> {
     copier: &'a LineCopier,
     /// Held so nothing else touches the framebuffer while lines are copied into it.
     framebuffer: &'a mut [Rgb565Pixel],
+    /// Keeps the previous frame borrowed while chunks are copied from it.
+    #[allow(dead_code)]
+    shift: Option<Shift<'a>>,
+    /// The lines copied from the previous frame (not rendered).
+    copied: Range<usize>,
     /// The slot to fill next (round robin).
     next: usize,
+}
+
+impl Frame<'_> {
+    /// Lines taken from the previous frame.
+    pub fn shifted(&self) -> usize {
+        self.copied.len()
+    }
 }
 
 impl Frame<'_> {
@@ -138,6 +218,9 @@ impl LineBufferProvider for &mut Frame<'_> {
     type TargetPixel = Rgb565Pixel;
 
     fn process_line(&mut self, line: usize, range: Range<usize>, render_fn: impl FnOnce(&mut [Rgb565Pixel])) {
+        if self.copied.contains(&line) {
+            return; // a chunk brings the whole line (the canvas is all that's drawn there)
+        }
         let slot = &RING.slots[self.next];
         self.next = (self.next + 1) % SLOTS;
         self.reclaim(slot);
@@ -162,6 +245,14 @@ impl Drop for Frame<'_> {
         for slot in &RING.slots {
             self.reclaim(slot);
         }
+        let framebuffer = RING.framebuffer.load(Ordering::Relaxed);
+        for chunk in &RING.chunks {
+            while chunk.state.load(Ordering::Acquire) != EMPTY {
+                if !chunk.try_copy(framebuffer) {
+                    std::hint::spin_loop(); // the helper is mid-copy: eight lines
+                }
+            }
+        }
     }
 }
 
@@ -173,7 +264,11 @@ fn helper_loop() {
             continue;
         }
         let framebuffer = RING.framebuffer.load(Ordering::Acquire);
-        let copied = RING.slots.iter().filter(|slot| slot.try_copy(framebuffer)).count();
+        // Rendered lines first (the UI thread may be waiting for a slot), then one chunk.
+        let mut copied = RING.slots.iter().filter(|slot| slot.try_copy(framebuffer)).count();
+        if copied == 0 && RING.chunks.iter().any(|chunk| chunk.try_copy(framebuffer)) {
+            copied = 1;
+        }
         if copied > 0 {
             idle_since = None;
         } else if idle_since.get_or_insert_with(Instant::now).elapsed() < SPIN_FOR {
@@ -190,7 +285,8 @@ fn helper_loop() {
 /// a stray unpark only makes the next `park` return at once).
 fn park() {
     RING.parked.store(true, Ordering::Release);
-    let pending = RING.slots.iter().any(|slot| slot.state.load(Ordering::Acquire) == FULL);
+    let pending = RING.slots.iter().any(|slot| slot.state.load(Ordering::Acquire) == FULL)
+        || RING.chunks.iter().any(|chunk| chunk.state.load(Ordering::Acquire) == FULL);
     if !pending {
         std::thread::park();
     }

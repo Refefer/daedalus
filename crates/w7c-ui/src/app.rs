@@ -151,6 +151,22 @@ pub struct App {
     /// The agent turned the screen off: it stays off until touched, night or not.
     off_by_agent: Cell<bool>,
     ticker: slint::Timer,
+    /// Bumped whenever the controller changes what the canvas shows (see [`CanvasView`]).
+    canvas_generation: Cell<u32>,
+}
+
+/// Where the canvas is on the screen and how far its content is scrolled: a platform that
+/// scrolls by copying lines of the previous frame needs both (see [`App::canvas_view`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasView {
+    /// The canvas's first line on the screen, and its height in lines.
+    pub top: usize,
+    pub height: usize,
+    /// How far the content is scrolled, in pixels (fractional while a fling slows down).
+    pub scroll: f32,
+    /// Changes whenever the controller changes what the canvas shows (a scene, the clock), so
+    /// lines are never copied across such a change.
+    pub generation: u32,
 }
 
 thread_local! {
@@ -198,6 +214,7 @@ impl App {
             power: Cell::new(ScreenPower::On),
             off_by_agent: Cell::new(false),
             ticker: slint::Timer::default(),
+            canvas_generation: Cell::new(0),
         });
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
         app.connect();
@@ -442,6 +459,7 @@ impl App {
         let key = now.map(|t| (t, clock_24h));
         if key != self.shown_minute.get() {
             self.shown_minute.set(key);
+            self.canvas_changed();
             let clock = self.window.global::<Clock>();
             match now {
                 Some(t) => {
@@ -519,10 +537,26 @@ impl App {
     }
 
     fn render_scene(&self) {
+        self.canvas_changed();
         *self.canvas.borrow_mut() = self.compose_canvas();
         let rows = self.with_scene(|scene| scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut()));
         self.window.set_rows(rows);
         self.show_screens();
+    }
+
+    fn canvas_changed(&self) {
+        self.canvas_generation.set(self.canvas_generation.get().wrapping_add(1));
+    }
+
+    /// The canvas, when nothing else is drawn over it.
+    pub fn canvas_view(&self) -> Option<CanvasView> {
+        let w = &self.window;
+        w.get_canvas_alone().then(|| CanvasView {
+            top: w.get_canvas_top().max(0.0) as usize,
+            height: w.get_canvas_height().max(0.0) as usize,
+            scroll: w.get_canvas_scroll(),
+            generation: self.canvas_generation.get(),
+        })
     }
 
     /// Fills the notes screen from the current notes and section.
@@ -766,6 +800,7 @@ impl App {
                     {
                         entry.checked = checked;
                         data.items.set_row_data(item as usize, entry);
+                        app.canvas_changed();
                     }
                     app.backend.widget_input(w, WidgetInput::ItemToggled { item: item as usize, checked });
                 });

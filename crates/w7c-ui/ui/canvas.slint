@@ -435,6 +435,8 @@ component Card inherits Rectangle {
 // it, so a one-card scene (the home clock) takes the whole canvas.
 export component Canvas inherits Rectangle {
     in property <[RowData]> rows;
+    // How far the content is scrolled (for the device, which scrolls by copying the last frame).
+    out property <length> scroll: -flick.content-y;
 
     property <length> column: (self.width - 2 * Theme.gap - 3 * Theme.gap) / 4;
 

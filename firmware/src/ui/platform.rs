@@ -19,7 +19,7 @@ use w7c_ui::{Speaker, UiEvent};
 use crate::board::lcd::{Lcd, REFRESH_PERIOD};
 
 use super::damage::{Copier, Rect};
-use super::line_copy::LineCopier;
+use super::line_copy::{LineCopier, Shift};
 use crate::board::touch::{Gt911, Point};
 use crate::board::{LCD_HEIGHT, LCD_WIDTH};
 
@@ -64,14 +64,22 @@ const IDLE_POLL: Duration = Duration::from_millis(10);
 static LAST_RENDER_US: AtomicU32 = AtomicU32::new(0);
 static LAST_COPY_US: AtomicU32 = AtomicU32::new(0);
 static LAST_DIRTY_PX: AtomicU32 = AtomicU32::new(0);
+/// Lines of the last frame taken from the frame before (scrolling), not rendered.
+static LAST_SHIFTED: AtomicU32 = AtomicU32::new(0);
 /// Frames drawn since start, and their render time (ms): differences time a scripted scroll.
 static FRAMES: AtomicU32 = AtomicU32::new(0);
 static RENDER_MS_TOTAL: AtomicU32 = AtomicU32::new(0);
 
-/// (render µs, copy µs, pixels) of the last frame, and (frames, render ms) since start.
-pub fn last_frame() -> ((u32, u32, u32), (u32, u32)) {
+/// (render µs, copy µs, pixels, lines shifted) of the last frame, and (frames, render ms) since
+/// start.
+pub fn last_frame() -> ((u32, u32, u32, u32), (u32, u32)) {
     (
-        (LAST_RENDER_US.load(Ordering::Relaxed), LAST_COPY_US.load(Ordering::Relaxed), LAST_DIRTY_PX.load(Ordering::Relaxed)),
+        (
+            LAST_RENDER_US.load(Ordering::Relaxed),
+            LAST_COPY_US.load(Ordering::Relaxed),
+            LAST_DIRTY_PX.load(Ordering::Relaxed),
+            LAST_SHIFTED.load(Ordering::Relaxed),
+        ),
         (FRAMES.load(Ordering::Relaxed), RENDER_MS_TOTAL.load(Ordering::Relaxed)),
     )
 }
@@ -209,6 +217,12 @@ impl Platform for EspPlatform {
         });
         // A touch that woke the screen is swallowed until it is released.
         let mut swallowing = false;
+        // Scrolling the canvas copies the lines the previous frame already showed, moved by the
+        // scroll distance, and renders only the lines scrolled into view. Anything that changed
+        // inside the canvas meanwhile (a pressed card, a countdown, an easing fling's sub-pixel
+        // positions) is then out of date, so once the canvas comes to rest it is drawn in full.
+        let mut last_view: Option<w7c_ui::CanvasView> = None;
+        let mut redraw_at_rest = false;
 
         loop {
             self.run_jobs();
@@ -285,21 +299,38 @@ impl Platform for EspPlatform {
                 }
                 let target = lcd.acquire();
                 let started = Instant::now();
-                let buffer = lcd.pixels(target);
+                let view = self.app.borrow().upgrade().and_then(|app| app.canvas_view());
+                let shift_by = match (last_view, view) {
+                    (Some(was), Some(now))
+                        if (was.top, was.height, was.generation) == (now.top, now.height, now.generation)
+                            && was.scroll != now.scroll =>
+                    {
+                        Some(now.scroll.round() as isize - was.scroll.round() as isize)
+                    }
+                    _ => None,
+                };
+                last_view = view;
+                let shown = lcd.shown();
+                let (buffer, previous) = lcd.pixels_pair(target, shown);
                 // SAFETY: Rgb565Pixel is #[repr(transparent)] over u16.
                 let pixels = unsafe {
                     std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<Rgb565Pixel>(), buffer.len())
                 };
+                let mut shifted = 0;
                 let region = match mode {
                     RenderMode::Lines => {
                         let lines = StagedLines { framebuffer: pixels, line: [Rgb565Pixel(0); LCD_WIDTH] };
                         renderer.render_by_line(lines)
                     }
                     RenderMode::LinesOffloaded => {
-                        let mut frame = line_copier.frame(pixels);
-                        renderer.render_by_line(&mut frame)
+                        let shift = view.zip(shift_by).map(|(v, by)| Shift { previous, lines: v.top..v.top + v.height, by });
+                        let mut frame = line_copier.frame(pixels, shift);
+                        let region = renderer.render_by_line(&mut frame);
+                        shifted = frame.shifted();
+                        region
                     }
                 };
+                redraw_at_rest |= shifted > 0;
                 let rendered_at = Instant::now();
                 let redrawn: Vec<Rect> = region
                     .iter()
@@ -325,6 +356,7 @@ impl Platform for EspPlatform {
                 LAST_RENDER_US.store((rendered_at - started).as_micros() as u32, Ordering::Relaxed);
                 LAST_COPY_US.store((copied_at - rendered_at).as_micros() as u32, Ordering::Relaxed);
                 LAST_DIRTY_PX.store(dirty_px, Ordering::Relaxed);
+                LAST_SHIFTED.store(shifted as u32, Ordering::Relaxed);
                 FRAMES.fetch_add(1, Ordering::Relaxed);
                 RENDER_MS_TOTAL.fetch_add((rendered_at - started).as_millis() as u32, Ordering::Relaxed);
                 history = [redrawn, std::mem::take(&mut history[0])];
@@ -345,6 +377,9 @@ impl Platform for EspPlatform {
                 if let Some(seen) = touch_seen.take() {
                     stats.last_touch_latency = Some(seen.elapsed());
                 }
+            } else if redraw_at_rest && !self.window.has_active_animations() {
+                redraw_at_rest = false;
+                self.window.request_redraw();
             } else if !self.window.has_active_animations() {
                 let wait = slint::platform::duration_until_next_timer_update().map_or(IDLE_POLL, |d| d.min(IDLE_POLL));
                 std::thread::sleep(wait.max(Duration::from_millis(1)));

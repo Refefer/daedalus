@@ -21,7 +21,7 @@ use anyhow::{Result, anyhow, bail};
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys;
 use serde_json::json;
-use voice_core::live::{Draft, Grants, Placement, Program, ProgramId};
+use voice_core::live::{Draft, Grants, Placement, Program, ProgramId, every_text};
 use voice_core::scene::{Scene, ToolAction};
 use w7c_ui::{Speaker, UiEvent, UiHandle};
 
@@ -331,7 +331,7 @@ fn show_preview(id: u32, program: &Program, report: &Report) -> bool {
         }
     }
     let approval = match &report.error {
-        None => json!({ "span": 4, "title": format!("Keep \"{}\" running every {} min?", program.name.as_str(), program.every_minutes.get()), "widgets": [
+        None => json!({ "span": 4, "title": format!("Keep \"{}\" running {}?", program.name.as_str(), every_text(program.every_minutes.get())), "widgets": [
             button("As the home screen", "home"), button("As a card on home", "card"), button("Not now", "none"),
         ] }),
         Some(e) => json!({ "span": 4, "title": "The test round failed", "widgets": [
@@ -397,16 +397,19 @@ fn approve_now(id: u32, placement: Option<Placement>) {
         return;
     };
     let saved = save_new(pending, placement);
-    let note = match &saved {
-        Ok(program) => format!(
-            "The user approved the live program \"{}\": it now runs every {} minutes, {}.",
-            program.name.as_str(),
-            program.every_minutes.get(),
-            if placement == Placement::Home { "as the home screen" } else { "as a card on the home screen" }
-        ),
-        Err(e) => format!("Saving the approved live program failed: {e:#}"),
+    let place = if placement == Placement::Home { "as the home screen" } else { "as a card on the home screen" };
+    // The owner reads one line; the assistant is told what happened.
+    let (shown, note) = match &saved {
+        Ok(program) => {
+            let every = every_text(program.every_minutes.get());
+            (
+                format!("Saved \"{}\": runs {every}, {place}.", program.name.as_str()),
+                format!("The user approved the live program \"{}\": it now runs {every}, {place}.", program.name.as_str()),
+            )
+        }
+        Err(e) => (format!("Couldn't save the program: {e:#}"), format!("Saving the approved live program failed: {e:#}")),
     };
-    UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: note.clone() });
+    UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: shown });
     crate::agent::send(crate::agent::Request::Note(note));
     if let Ok(program) = saved {
         run_scheduled(&program.id);
@@ -553,8 +556,8 @@ pub fn refresh() {
         .into_iter()
         .map(|p| {
             let mut detail = format!(
-                "Every {} min · {}",
-                p.every_minutes,
+                "{} · {}",
+                capitalized(&every_text(p.every_minutes)),
                 if p.placement == Placement::Home { "the home screen" } else { "a card" }
             );
             if !p.enabled {
@@ -599,4 +602,9 @@ pub fn log_tail(query: &str, lines: usize) -> Result<String> {
 pub fn approve_pending(placement: Option<Placement>) -> bool {
     let id = PENDING.lock().expect("pending lock").as_ref().map(|p| p.id);
     id.is_some_and(|id| send(Job::Approve { id, placement }).is_ok())
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }

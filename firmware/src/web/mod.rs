@@ -369,13 +369,13 @@ fn status() -> Value {
             sys::esp_timer_get_time() / 1_000_000,
         )
     };
-    let ((render_us, copy_us, pixels), (frames, render_ms_total)) = crate::ui::last_frame();
+    let ((render_us, copy_us, pixels, shifted), (frames, render_ms_total)) = crate::ui::last_frame();
     json!({
         "name": hostname(),
         "firmware": env!("CARGO_PKG_VERSION"),
         "uptime_s": uptime_s,
         "last_restart": last_restart(),
-        "last_frame": json!({ "render_ms": render_us / 1000, "copy_ms": copy_us / 1000, "pixels": pixels }),
+        "last_frame": json!({ "render_ms": render_us / 1000, "copy_ms": copy_us / 1000, "pixels": pixels, "lines_shifted": shifted }),
         "frames": json!({ "count": frames, "render_ms": render_ms_total }),
         "time": time,
         "wifi": crate::net::describe(),
