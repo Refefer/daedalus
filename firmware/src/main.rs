@@ -81,7 +81,14 @@ fn main() -> Result<()> {
     log::info!("w7c firmware {} starting", env!("CARGO_PKG_VERSION"));
 
     let peripherals = Peripherals::take()?;
-    let store = settings::Store::open(EspDefaultNvsPartition::take()?)?;
+    // Reading the stored settings nests deeply (serde); main's 8 KB internal stack overflowed
+    // into the interrupt table once the settings grew, so it runs on a roomy PSRAM stack.
+    let partition = EspDefaultNvsPartition::take()?;
+    let (opened, store) = std::sync::mpsc::channel();
+    task::spawn(c"settings", Core::Core0, 5, task::Stack::Psram(32 * 1024), move || {
+        opened.send(settings::Store::open(partition)).ok();
+    })?;
+    let store = store.recv().map_err(|_| anyhow::anyhow!("the settings thread stopped"))??;
     let settings = settings::current();
     clock::set_time_zone(&settings.time.tz);
     let bus = I2cBus::new(board::I2C_SDA, board::I2C_SCL)?;

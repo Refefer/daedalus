@@ -70,7 +70,7 @@ pub fn start(ip: &str) -> Result<Web> {
         tls: Some((cert, key)),
         port: 443,
         ctrl_port: 32768,
-        stack_size: 12 * 1024,
+        stack_size: 20 * 1024,
         max_sockets: 4,
         max_handlers: 28,
         priority: 4,
