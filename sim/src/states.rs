@@ -58,8 +58,9 @@ pub fn settings() -> Settings {
     for (ssid, password) in [("Cabin", "correct horse battery"), ("HomeNet", "staple-1234")] {
         settings.wifi.add(WifiNetwork { ssid: ssid.try_into().unwrap(), password: password.try_into().unwrap() });
     }
-    settings.assistant.base_url = Some("http://192.168.1.20/v1".try_into().unwrap());
-    settings.assistant.chat_model = Some("my-chat-model".try_into().unwrap());
+    settings.providers = serde_json::from_str(r#"[{"name":"lan","base_url":"http://192.168.1.20/v1"}]"#).unwrap();
+    settings.language_models = serde_json::from_str(r#"[{"name":"chat","provider":"lan","model":"my-chat-model"}]"#).unwrap();
+    settings.assistant.chat = Some("chat".try_into().unwrap());
     settings
 }
 

@@ -195,8 +195,7 @@ fn context_text(context: &Context) -> Option<String> {
 
 fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) -> Result<()> {
     let settings = crate::settings::current();
-    let api = Api::new(&settings.assistant).ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?.with_cancel(cancelled);
-    let model = settings.assistant.chat_model.clone().ok_or_else(|| anyhow::anyhow!("no chat model is set"))?;
+    let api = Api::new(&settings).ok_or_else(|| anyhow::anyhow!("no chat model is set"))?.with_cancel(cancelled);
     let mut system = SYSTEM.to_owned();
     if let Some(t) = crate::clock::local_time() {
         system.push_str("\n\n");
@@ -220,7 +219,7 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
     let mut messages = vec![Message::new(Role::System, system)];
     messages.extend(history.snapshot(now));
     messages.push(Message::new(Role::User, job.question.clone()));
-    let body = build_request(model.as_str(), &messages, &[], &settings.assistant.chat);
+    let body = build_request(api.model_id(), &messages, &[], api.options());
 
     let mut response = api.chat(&body)?;
     let mut sse = SseParser::default();

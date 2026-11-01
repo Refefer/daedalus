@@ -526,7 +526,7 @@ impl Worker {
     }
 
     fn api(&self) -> Option<Api> {
-        Api::new(&crate::settings::current().assistant).map(|api| api.with_cancel(never))
+        Api::new(&crate::settings::current()).map(|api| api.with_cancel(never))
     }
 
     /// The remembered corrections and this session's own.
@@ -582,7 +582,6 @@ impl Worker {
     /// are offered again next time).
     fn update(&self, notes: &mut Notes, lines: &[String], finished: bool) -> bool {
         let Some(api) = self.api() else { return false };
-        let Some(model) = api.assistant().chat_model.clone() else { return false };
         // Corrections made since (remembered or for this session) reach the notes and the lines.
         let fixes = self.corrections();
         notes.correct(&fixes);
@@ -590,7 +589,7 @@ impl Worker {
         let mut vocabulary: Vec<&str> = fixes.iter().map(|c| c.correct.as_str()).collect();
         vocabulary.dedup();
         let messages = notes.update_messages(&lines, finished, &vocabulary);
-        let request = build_request_once(model.as_str(), &messages, &api.assistant().chat);
+        let request = build_request_once(api.model_id(), &messages, api.options());
         let started = Instant::now();
         match api.chat_once(&request).map(|answer| Update::parse(&answer)) {
             Ok(Ok(update)) => {

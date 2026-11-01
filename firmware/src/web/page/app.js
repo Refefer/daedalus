@@ -159,7 +159,8 @@ function fieldNode(f, parent, path) {
 function listNode(f, parent, path) {
   if (!Array.isArray(parent[f.key])) parent[f.key] = [];
   const items = parent[f.key];
-  const box = el('fieldset', {}, el('legend', { text: f.label }));
+  const box = el('fieldset', {}, el('legend', { text: f.label }),
+    f.help ? el('p', { class: 'help', text: f.help }) : null);
   items.forEach((item, i) => {
     box.append(el('div', { class: 'item' },
       el('div', { class: 'item-head' }, el('button', {
@@ -173,7 +174,14 @@ function listNode(f, parent, path) {
       type: 'button', class: 'quiet', text: 'Add',
       onclick: () => {
         const item = {};
-        for (const c of f.fields) item[c.key] = c.type === 'bool' ? true : c.optional ? null : '';
+        for (const c of f.fields) {
+          // A reference starts at the first entry it can name; numbers at their schema's floor
+          // when required (a provider's timeout), so a new entry is valid as added.
+          if (c.type === 'ref') item[c.key] = c.optional ? null : ((doc[c.source] || [])[0]?.name ?? '');
+          else if (c.type === 'int' && !c.optional) item[c.key] = c.key === 'timeout_s' ? 60 : c.min;
+          else if (c.type === 'strings') item[c.key] = [];
+          else item[c.key] = c.type === 'bool' ? true : c.optional ? null : '';
+        }
         items.push(item);
         touched();
         render();
@@ -200,6 +208,23 @@ function controlFor(f, parent, path) {
           onchange: (e) => set(e.target.value === '' ? (f.optional ? null : '') : Number(e.target.value)),
         }),
         f.unit ? el('span', { class: 'unit', text: f.unit }) : null);
+    case 'ref': {
+      // A name from another list of this document (providers, models): picked from the names
+      // there now, so new and renamed entries show up without a reload.
+      const select = el('select', { onchange: (e) => set(e.target.value === '' ? null : e.target.value) });
+      const fill = () => {
+        const names = (doc[f.source] || []).map((entry) => entry.name).filter(Boolean);
+        const current = parent[f.key];
+        select.replaceChildren(
+          f.optional || !names.length ? el('option', { value: '', text: names.length ? 'Not set' : 'Add one below first' }) : null,
+          ...names.map((n) => el('option', { value: n, text: n })),
+          current && !names.includes(current) ? el('option', { value: current, text: `${current} (not in the list)` }) : null);
+        select.value = current ?? '';
+      };
+      select.addEventListener('focus', fill);
+      fill();
+      return select;
+    }
     case 'choice': {
       const select = el('select', { onchange: (e) => set(e.target.value === '' ? null : e.target.value) },
         f.optional ? el('option', { value: '', text: 'Not set' }) : null,

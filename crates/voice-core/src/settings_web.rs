@@ -15,9 +15,6 @@ use crate::settings::{
 /// What a set secret looks like on the page; posting it back keeps the stored value.
 pub const MASK: &str = "****";
 
-/// Where the settings hold an endpoint's key and headers (masked on the way out).
-const ENDPOINTS: [&str; 3] = ["/assistant", "/assistant/speech_to_text", "/assistant/text_to_speech"];
-
 /// The settings with every secret replaced by [`MASK`] (or left empty/null when unset).
 pub fn redacted(settings: &Settings) -> Value {
     let mut value: Value = serde_json::from_str(&settings.to_json()).expect("settings serialise to JSON");
@@ -26,12 +23,12 @@ pub fn redacted(settings: &Settings) -> Value {
             *v = MASK.into();
         }
     };
-    for at in ENDPOINTS {
-        if let Some(key) = value.pointer_mut(&format!("{at}/api_key")) {
+    for provider in value.get_mut("providers").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(key) = provider.get_mut("api_key") {
             mask(key);
         }
         // Header values often carry a gateway's key.
-        for header in value.pointer_mut(&format!("{at}/headers")).and_then(Value::as_object_mut).into_iter().flat_map(|h| h.values_mut()) {
+        for header in provider.get_mut("headers").and_then(Value::as_object_mut).into_iter().flat_map(|h| h.values_mut()) {
             mask(header);
         }
     }
@@ -52,28 +49,29 @@ pub fn merge_secrets(posted: &mut Value, current: &Settings) -> Result<(), Strin
     if !posted.is_object() {
         return Err("settings must be a JSON object".into());
     }
-    for at in ENDPOINTS {
-        let (saved_key, saved_headers) = match at {
-            "/assistant/speech_to_text" => current.assistant.speech_to_text.own().map(|e| (e.api_key.as_ref(), Some(&e.headers))),
-            "/assistant/text_to_speech" => current.assistant.text_to_speech.own().map(|e| (e.api_key.as_ref(), Some(&e.headers))),
-            _ => Some((current.assistant.api_key.as_ref(), Some(&current.assistant.headers))),
-        }
-        .unwrap_or((None, None));
-        let path = at.trim_start_matches('/').replace('/', ".");
-        if let Some(api_key) = posted.pointer_mut(&format!("{at}/api_key")) {
-            if api_key.as_str() == Some(MASK) {
-                *api_key = saved_key.map_or(Value::Null, |k| k.as_str().into());
-            } else if api_key.as_str() == Some("") {
-                *api_key = Value::Null;
-            }
-        }
-        if let Some(headers) = posted.pointer_mut(&format!("{at}/headers")).and_then(Value::as_object_mut) {
-            for (name, value) in headers.iter_mut() {
-                if value.as_str() == Some(MASK) {
-                    let Some(saved) = saved_headers.and_then(|h| h.get(name)) else {
-                        return Err(format!("{path}.headers.{name}: enter its value again"));
+    // Providers' keys and header values by provider name; a renamed one needs them again.
+    if let Some(providers) = posted.get_mut("providers").and_then(Value::as_array_mut) {
+        for (i, provider) in providers.iter_mut().enumerate() {
+            let name = provider["name"].as_str().unwrap_or_default().to_owned();
+            let saved = current.providers.iter().find(|p| p.name.as_str() == name);
+            if let Some(api_key) = provider.get_mut("api_key") {
+                if api_key.as_str() == Some(MASK) {
+                    let Some(key) = saved.and_then(|p| p.api_key.as_ref()) else {
+                        return Err(format!("providers[{i}].api_key: enter it again for {name:?}"));
                     };
-                    *value = saved.into();
+                    *api_key = key.as_str().into();
+                } else if api_key.as_str() == Some("") {
+                    *api_key = Value::Null;
+                }
+            }
+            if let Some(headers) = provider.get_mut("headers").and_then(Value::as_object_mut) {
+                for (header, value) in headers.iter_mut() {
+                    if value.as_str() == Some(MASK) {
+                        let Some(kept) = saved.and_then(|p| p.headers.get(header)) else {
+                            return Err(format!("providers[{i}].headers.{header}: enter its value again"));
+                        };
+                        *value = kept.into();
+                    }
                 }
             }
         }
@@ -146,6 +144,8 @@ pub enum Kind {
     Inline(&'static [Field]),
     /// Fields of the same object shown together under a heading (no key of its own).
     Group(&'static [Field]),
+    /// The name of an entry in the top-level list `list` (picked from the names there).
+    Ref { list: &'static str },
     List { max_items: usize, fields: &'static [Field] },
 }
 
@@ -173,17 +173,15 @@ const fn int(min: i64, max: i64, unit: &'static str) -> Kind {
     Kind::Int { min, max, unit }
 }
 
-/// A speech service's own server (`settings::SpeechServer`), shown in its group.
-const SPEECH_SERVER: &[Field] = &[
-    optional(
-        "base_url",
-        "Server",
-        text(256),
-        "Another OpenAI-compatible server (base URL with /v1). Empty: the chat server, with its key and headers",
-    ),
-    optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
-    optional("headers", "Extra headers", Kind::Json, "Sent with every request to this server, e.g. {\"X-Api-Key\": \"…\"}"),
-];
+const fn reference(key: &'static str, label: &'static str, list: &'static str, help: &'static str) -> Field {
+    Field { key, label, kind: Kind::Ref { list }, optional: false, help }
+}
+
+const fn optional_reference(key: &'static str, label: &'static str, list: &'static str, help: &'static str) -> Field {
+    Field { key, label, kind: Kind::Ref { list }, optional: true, help }
+}
+
+const NAME_HELP: &str = "What the assistant's settings call it: a-z, 0-9, _ and -";
 
 /// Every setting, section by section, in the order the page shows them.
 pub const SCHEMA: &[Field] = &[
@@ -192,102 +190,34 @@ pub const SCHEMA: &[Field] = &[
         "Assistant",
         Kind::Object(&[
             group(
-                "Chat",
+                "Models",
                 &[
-                    optional(
-                        "base_url",
-                        "Server",
-                        text(256),
-                        "OpenAI-compatible base URL, including /v1. Speech and checks use it too unless given their own below",
+                    optional_reference("chat", "Chat", "language_models", "The language model that answers and uses tools"),
+                    optional_reference(
+                        "checks",
+                        "Quick checks",
+                        "language_models",
+                        "Yes/no checks (was that meant for me? is this page trying to instruct me?) and structured answers. Not set: the chat model",
                     ),
-                    optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
-                    optional(
-                        "headers",
-                        "Extra headers",
-                        Kind::Json,
-                        "Sent with every request to this server, e.g. {\"X-Api-Key\": \"…\"}. One named here replaces the device's own (Authorization replaces the API key). Values show as **** once saved",
-                    ),
-                    optional("chat_model", "Model", text(128), ""),
+                    optional_reference("speech_to_text", "Speech to text", "speech_to_text_models", ""),
+                    optional_reference("text_to_speech", "Text to speech", "text_to_speech_models", ""),
+                ],
+            ),
+            group(
+                "Conversation",
+                &[
                     optional(
                         "system_prompt",
                         "System prompt",
                         Kind::Text { max: 4096, multiline: true, suggestions: &[] },
                         "Empty: the built-in prompt",
                     ),
-                ],
-            ),
-            group(
-                "Chat requests",
-                &[field(
-                    "chat",
-                    "Request options",
-                    Kind::Inline(&[
-                        optional("temperature", "Temperature", Kind::Number { min: 0.0, max: 2.0, step: 0.01 }, ""),
-                        optional("top_p", "Top-p", Kind::Number { min: 0.0, max: 1.0, step: 0.01 }, ""),
-                        optional("max_tokens", "Max tokens", int(1, u32::MAX as i64, ""), ""),
-                        helped("stop", "Stop sequences", Kind::Strings { max_items: 4 }, ""),
-                        optional(
-                            "chat_template_kwargs",
-                            "Chat template arguments",
-                            Kind::Json,
-                            "Sent as chat_template_kwargs, for servers whose chat templates take arguments",
-                        ),
-                        optional(
-                            "extra_params",
-                            "Extra request fields",
-                            Kind::Json,
-                            "Merged into every request last: whatever your model takes that isn't above, e.g. {\"top_k\": 20} or {\"reasoning_effort\": \"low\"}. Objects merge into the device's own",
-                        ),
-                        helped(
-                            "max_tool_rounds",
-                            "Tool rounds per turn",
-                            int(ToolRounds::MIN as i64, ToolRounds::MAX as i64, ""),
-                            "0 turns tools off",
-                        ),
-                        helped(
-                            "timeout_s",
-                            "Timeout",
-                            int(TimeoutSecs::MIN as i64, TimeoutSecs::MAX as i64, "s"),
-                            "How long to wait for any server, speech included",
-                        ),
-                    ]),
-                )],
-            ),
-            group(
-                "Speech to text",
-                &[
-                    field("speech_to_text", "Server", Kind::Inline(SPEECH_SERVER)),
-                    optional("stt_model", "Model", text(128), "Empty: the server's default"),
-                ],
-            ),
-            group(
-                "Text to speech",
-                &[
-                    field("text_to_speech", "Server", Kind::Inline(SPEECH_SERVER)),
-                    optional("tts_model", "Model", text(128), "Empty: the server's default"),
-                    optional("voice", "Voice", text(128), "Empty: the server's default"),
-                ],
-            ),
-            group(
-                "Quick checks",
-                &[
-                    optional(
-                        "checker_model",
-                        "Model",
-                        text(128),
-                        "Yes/no checks (was that meant for me? is this page trying to instruct me?) and structured answers, on the chat server. Empty: the chat model",
+                    helped(
+                        "max_tool_rounds",
+                        "Tool rounds per turn",
+                        int(ToolRounds::MIN as i64, ToolRounds::MAX as i64, ""),
+                        "0 turns tools off",
                     ),
-                    optional(
-                        "check_params",
-                        "Extra request fields",
-                        Kind::Json,
-                        "Merged into the checks' requests after the chat's, for quick answers, e.g. turning the model's thinking off the way your server takes it",
-                    ),
-                ],
-            ),
-            group(
-                "Conversation",
-                &[
                     helped(
                         "listen_for",
                         "Stop listening after",
@@ -304,6 +234,81 @@ pub const SCHEMA: &[Field] = &[
                 ],
             ),
         ]),
+    ),
+    helped(
+        "providers",
+        "Providers",
+        Kind::List {
+            max_items: 8,
+            fields: &[
+                helped("name", "Name", text(32), NAME_HELP),
+                helped("base_url", "Server", text(256), "OpenAI-compatible base URL, including /v1"),
+                optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
+                optional(
+                    "headers",
+                    "Extra headers",
+                    Kind::Json,
+                    "Sent with every request to this server, e.g. {\"X-Api-Key\": \"…\"}. One named here replaces the device's own (Authorization replaces the API key). Values show as **** once saved",
+                ),
+                field("timeout_s", "Timeout", int(TimeoutSecs::MIN as i64, TimeoutSecs::MAX as i64, "s")),
+            ],
+        },
+        "The servers models run on",
+    ),
+    helped(
+        "language_models",
+        "Language models",
+        Kind::List {
+            max_items: 8,
+            fields: &[
+                helped("name", "Name", text(32), NAME_HELP),
+                reference("provider", "Provider", "providers", ""),
+                optional("model", "Model", text(128), "The id to ask the server for. Empty: its default"),
+                optional("temperature", "Temperature", Kind::Number { min: 0.0, max: 2.0, step: 0.01 }, ""),
+                optional("top_p", "Top-p", Kind::Number { min: 0.0, max: 1.0, step: 0.01 }, ""),
+                optional("max_tokens", "Max tokens", int(1, u32::MAX as i64, ""), ""),
+                helped("stop", "Stop sequences", Kind::Strings { max_items: 4 }, ""),
+                optional(
+                    "chat_template_kwargs",
+                    "Chat template arguments",
+                    Kind::Json,
+                    "Sent as chat_template_kwargs, for servers whose chat templates take arguments",
+                ),
+                optional(
+                    "extra_params",
+                    "Extra request fields",
+                    Kind::Json,
+                    "Merged into every request last: whatever this model takes that isn't above, e.g. {\"top_k\": 20} or {\"reasoning_effort\": \"low\"}. Objects merge into the device's own",
+                ),
+            ],
+        },
+        "A model on a provider with its own settings. The same server model can be listed twice, e.g. a quick one for the checks with its thinking turned off",
+    ),
+    field(
+        "speech_to_text_models",
+        "Speech-to-text models",
+        Kind::List {
+            max_items: 4,
+            fields: &[
+                helped("name", "Name", text(32), NAME_HELP),
+                reference("provider", "Provider", "providers", ""),
+                optional("model", "Model", text(128), "Empty: the server's default"),
+            ],
+        },
+    ),
+    field(
+        "text_to_speech_models",
+        "Text-to-speech models",
+        Kind::List {
+            max_items: 4,
+            fields: &[
+                helped("name", "Name", text(32), NAME_HELP),
+                reference("provider", "Provider", "providers", ""),
+                optional("model", "Model", text(128), "Empty: the server's default"),
+                optional("voice", "Voice", text(128), "Empty: the server's default"),
+                optional("extra_params", "Extra request fields", Kind::Json, "Merged into each speech request last"),
+            ],
+        },
     ),
     field(
         "display",
@@ -503,6 +508,10 @@ impl Field {
                 out["type"] = "group".into();
                 out["fields"] = fields.iter().map(Field::to_json).collect();
             }
+            Kind::Ref { list } => {
+                out["type"] = "ref".into();
+                out["source"] = (*list).into();
+            }
             Kind::List { max_items, fields } => {
                 out["type"] = "list".into();
                 out["max_items"] = (*max_items).into();
@@ -527,14 +536,17 @@ mod tests {
         let mut s = Settings::default();
         s.wifi.add(WifiNetwork { ssid: "home".try_into().unwrap(), password: "correct horse".try_into().unwrap() });
         s.wifi.add(WifiNetwork { ssid: "cafe".try_into().unwrap(), password: "".try_into().unwrap() });
-        s.assistant.api_key = Some(Secret::try_from("sk-123").unwrap());
-        s.assistant.headers = vec![("X-Gateway-Key".to_owned(), "gw-secret".to_owned())].try_into().unwrap();
-        s.assistant.text_to_speech = crate::settings::Endpoint {
-            base_url: "https://speech.example.com/v1".try_into().unwrap(),
-            api_key: Some(Secret::try_from("sk-tts").unwrap()),
-            headers: vec![("X-Org".to_owned(), "org-secret".to_owned())].try_into().unwrap(),
-        }
-        .into();
+        s.providers = serde_json::from_value(json!([
+            { "name": "lan", "base_url": "http://192.168.1.2:8090/v1", "api_key": "sk-123", "headers": { "X-Gateway-Key": "gw-secret" } },
+            { "name": "hosted", "base_url": "https://speech.example.com/v1", "api_key": "sk-tts", "headers": { "X-Org": "org-secret" } },
+        ]))
+        .unwrap();
+        s.language_models = serde_json::from_value(json!([{ "name": "chat", "provider": "lan", "model": "m", "temperature": 0.7 }])).unwrap();
+        s.speech_to_text_models = serde_json::from_value(json!([{ "name": "stt", "provider": "lan" }])).unwrap();
+        s.text_to_speech_models = serde_json::from_value(json!([{ "name": "tts", "provider": "hosted", "voice": "alloy" }])).unwrap();
+        s.assistant.chat = Some("chat".try_into().unwrap());
+        s.assistant.speech_to_text = Some("stt".try_into().unwrap());
+        s.assistant.text_to_speech = Some("tts".try_into().unwrap());
         s.mcp = vec![McpServer {
             name: "home".try_into().unwrap(),
             url: "http://h:1".try_into().unwrap(),
@@ -558,10 +570,8 @@ mod tests {
         let text = v.to_string();
         assert!(!text.contains("correct horse") && !text.contains("sk-123") && !text.contains("\"tok\""));
         assert!(!text.contains("gw-secret") && !text.contains("sk-tts") && !text.contains("org-secret"));
-        assert_eq!(v["assistant"]["text_to_speech"]["api_key"], MASK);
-        assert_eq!(v["assistant"]["speech_to_text"]["api_key"], Value::Null);
-        assert_eq!(v["assistant"]["api_key"], MASK);
-        assert_eq!(v["assistant"]["headers"]["X-Gateway-Key"], MASK);
+        assert_eq!((&v["providers"][0]["api_key"], &v["providers"][1]["api_key"]), (&json!(MASK), &json!(MASK)));
+        assert_eq!(v["providers"][0]["headers"]["X-Gateway-Key"], MASK);
         assert_eq!(v["wifi"][1]["password"], MASK);
         assert_eq!(v["wifi"][0]["password"], "", "open network stays empty");
         assert_eq!(v["mcp"][0]["token"], MASK);
@@ -576,12 +586,12 @@ mod tests {
     fn merge_replaces_clears_and_requires_new_passwords() {
         let current = sample();
         let mut v = redacted(&current);
-        v["assistant"]["api_key"] = "".into();
+        v["providers"][0]["api_key"] = "".into();
         v["mcp"][0]["token"] = "new-token".into();
         v["wifi"][1]["password"] = "a new password".into();
         merge_secrets(&mut v, &current).unwrap();
         let s = Settings::from_json_strict(v.to_string().as_bytes()).unwrap();
-        assert_eq!(s.assistant.api_key, None);
+        assert_eq!(s.providers.iter().next().unwrap().api_key, None);
         assert!(matches!(&s.mcp.iter().next().unwrap().auth, McpAuth::Bearer(t) if t.as_str() == "new-token"));
         assert_eq!(s.wifi.iter().nth(1).unwrap().password.as_str(), "a new password");
 
@@ -590,15 +600,21 @@ mod tests {
         v["mcp"][0]["name"] = "renamed".into();
         assert_eq!(merge_secrets(&mut v, &current).unwrap_err(), "mcp[0].token: enter it again for \"renamed\"");
 
-        // A header's value is kept by name; a new name needs its value.
+        // A provider's key and header values are kept by its name; a renamed one needs them again.
         let mut v = redacted(&current);
-        v["assistant"]["headers"]["X-Tenant"] = "home".into();
+        v["providers"][0]["headers"]["X-Tenant"] = "home".into();
         merge_secrets(&mut v, &current).unwrap();
         let s = Settings::from_json_strict(v.to_string().as_bytes()).unwrap();
-        assert_eq!((s.assistant.headers.get("x-gateway-key"), s.assistant.headers.get("X-Tenant")), (Some("gw-secret"), Some("home")));
+        let lan = s.providers.iter().next().unwrap();
+        assert_eq!((lan.headers.get("x-gateway-key"), lan.headers.get("X-Tenant")), (Some("gw-secret"), Some("home")));
+        assert_eq!(lan.api_key.as_ref().map(Secret::as_str), Some("sk-123"));
         let mut v = redacted(&current);
-        v["assistant"]["headers"] = json!({ "X-Other": MASK });
-        assert_eq!(merge_secrets(&mut v, &current).unwrap_err(), "assistant.headers.X-Other: enter its value again");
+        v["providers"][0]["headers"] = json!({ "X-Other": MASK });
+        assert_eq!(merge_secrets(&mut v, &current).unwrap_err(), "providers[0].headers.X-Other: enter its value again");
+        let mut v = redacted(&current);
+        v["providers"][1]["name"] = "elsewhere".into();
+        v["text_to_speech_models"][0]["provider"] = "elsewhere".into();
+        assert_eq!(merge_secrets(&mut v, &current).unwrap_err(), "providers[1].api_key: enter it again for \"elsewhere\"");
 
         let mut v = redacted(&current);
         v["wifi"][1]["ssid"] = "elsewhere".into();
@@ -607,8 +623,9 @@ mod tests {
 
     #[test]
     fn strict_parse_names_the_path() {
-        let err = Settings::from_json_strict(br#"{"assistant":{"base_url":"ftp://x"}}"#).unwrap_err();
-        assert_eq!(err, "assistant.base_url: a URL must start with http:// or https://");
+        let err = Settings::from_json_strict(br#"{"providers":[{"name":"x","base_url":"ftp://x"}]}"#).unwrap_err();
+        assert!(err.starts_with("providers"), "{err}");
+        assert!(err.contains("a URL must start with http:// or https://"), "{err}");
         let err = Settings::from_json_strict(br#"{"display":{"brightness":120}}"#).unwrap_err();
         assert!(err.starts_with("display.brightness: "), "{err}");
         let err = Settings::from_json_strict(br#"{"display":{"colour":1}}"#).unwrap_err();

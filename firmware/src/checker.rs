@@ -1,7 +1,7 @@
 //! The quick checks and the structured answerer (`voice_core::checks`, `voice_core::structured`)
-//! as requests to the checker model: Settings → Assistant → Quick checks → Model, else the chat model,
-//! with no sampling randomness and the owner's check request fields merged in last (whatever
-//! makes their model answer quickly; nothing model-specific is assumed).
+//! as requests to the quick checks' language model (Settings → Assistant → Quick checks, else the
+//! chat model), with no sampling randomness. Whatever makes a model answer quickly (its thinking
+//! off, say) is that model's own request fields: nothing model-specific is assumed here.
 
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,56 +10,41 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use esp_idf_svc::sys;
 use serde_json::Value;
-use voice_core::chat::{Message, Role, build_request_once, merge};
+use voice_core::chat::{Message, Role, build_request_once};
 use voice_core::checks::Check;
-use voice_core::settings::{ChatOptions, Hundredths, JsonObject, TimeoutSecs};
+use voice_core::settings::{Hundredths, RequestOptions};
 use voice_core::structured::{self, Shape};
 
 use crate::agent::api::{Api, HttpStatus};
 
 /// The follow-up check's wait for the server (someone is waiting to be answered); slower counts as
 /// a check that couldn't run. Other checks wait as long as any request.
-const ADDRESSED_TIMEOUT: TimeoutSecs = TimeoutSecs::LOWEST;
+const ADDRESSED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Longest structured answer.
 const EXTRACT_TOKENS: u32 = 2048;
 /// The server refused `response_format` once; until a reboot, ask without it.
 static NO_SCHEMA: AtomicBool = AtomicBool::new(false);
 
 pub struct Checker {
-    model: String,
-    options: ChatOptions,
-    /// `assistant.check_params`, merged into each request last.
-    overrides: Option<JsonObject>,
+    options: RequestOptions,
     quick: Api,
     full: Api,
 }
 
 impl Checker {
-    /// `None` without an endpoint or a model. Requests stop when `cancel` says so.
+    /// `None` without a model for the checks (or the chat). Requests stop when `cancel` says so.
     pub fn new(cancel: fn() -> bool) -> Option<Self> {
-        let assistant = crate::settings::current().assistant;
-        let model = assistant.checker_model.as_ref().or(assistant.chat_model.as_ref())?.as_str().to_owned();
-        let mut options = assistant.chat.clone();
+        let settings = crate::settings::current();
+        let full = Api::for_checks(&settings)?.with_cancel(cancel);
+        let quick = Api::for_checks(&settings)?.with_cancel(cancel).with_chat_timeout(ADDRESSED_TIMEOUT);
+        let mut options = full.options().clone();
         options.temperature = Hundredths::try_from(0.0).ok();
-        let mut quick = assistant.clone();
-        quick.chat.timeout_s = ADDRESSED_TIMEOUT;
-        Some(Self {
-            model,
-            options,
-            overrides: assistant.check_params.clone(),
-            quick: Api::new(&quick)?.with_cancel(cancel),
-            full: Api::new(&assistant)?.with_cancel(cancel),
-        })
+        Some(Self { options, quick, full })
     }
 
-    /// A non-streamed request with the check request fields merged in.
-    fn request(&self, messages: &[Message], options: &ChatOptions) -> Value {
-        let mut request: Value =
-            serde_json::from_str(&build_request_once(&self.model, messages, options)).expect("our own JSON");
-        if let Some(overrides) = &self.overrides {
-            merge(&mut request, overrides.get());
-        }
-        request
+    /// A non-streamed request to the checks' model.
+    fn request(&self, messages: &[Message], options: &RequestOptions) -> Value {
+        serde_json::from_str(&build_request_once(self.full.model_id(), messages, options)).expect("our own JSON")
     }
 
     /// Asks `check`; whether the guarded work may go on (each check fails to its own safe side).

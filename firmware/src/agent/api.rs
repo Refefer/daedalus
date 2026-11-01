@@ -1,5 +1,6 @@
-//! The OpenAI-compatible endpoint: transcription, streamed chat and streamed speech, as
-//! blocking HTTP(S) requests on the calling thread.
+//! The OpenAI-compatible servers: transcription, streamed chat and streamed speech, as blocking
+//! HTTP(S) requests on the calling thread. Each role (chat or the checks, speech to text, text
+//! to speech) uses its own model on its own provider (`voice_core::settings::models`).
 
 use std::time::Duration;
 
@@ -7,44 +8,58 @@ use anyhow::{Context, Result, anyhow};
 use esp_idf_svc::sys;
 use voice_core::audio::{FormPart, multipart, wav};
 use voice_core::http::Url;
-use voice_core::settings::{Assistant, Headers, Secret, SpeechServer};
+use voice_core::settings::{LanguageModel, Provider, RequestOptions, Resolved, Settings, SpeechToTextModel, TextToSpeechModel};
 
 use super::http::{self, Response};
 
 /// Upload rate of the microphone audio.
 const STT_RATE: u32 = 16_000;
 
-/// One server the device talks to: the assistant's endpoint, or a speech service's own.
+/// A provider the device talks to.
 #[derive(Clone)]
 struct Connection {
     url: Url,
     base: String,
     authorization: Option<String>,
-    headers: Headers,
+    headers: voice_core::settings::Headers,
+    timeout: Duration,
+    /// "chat on lan (http://…)", for messages.
+    label: String,
 }
 
 impl Connection {
-    fn new(base: &str, api_key: Option<&Secret>, headers: &Headers) -> Option<Self> {
-        let url = Url::parse(base).map_err(|e| log::warn!("endpoint {base}: {e}")).ok()?;
-        let authorization = api_key.map(|k| format!("Bearer {}", k.as_str()));
-        Some(Self { url, base: base.to_owned(), authorization, headers: headers.clone() })
+    fn new(provider: &Provider, model_name: &str) -> Option<Self> {
+        let base = provider.base_url.as_str();
+        let url = Url::parse(base).map_err(|e| log::warn!("provider {}: {e}", provider.name.as_str())).ok()?;
+        Some(Self {
+            url,
+            base: base.to_owned(),
+            authorization: provider.api_key.as_ref().map(|k| format!("Bearer {}", k.as_str())),
+            headers: provider.headers.clone(),
+            timeout: Duration::from_secs(u64::from(provider.timeout_s.get())),
+            label: format!("{model_name} on {} ({base})", provider.name.as_str()),
+        })
     }
+}
 
-    /// A speech service's own server, or `fallback` (the assistant's).
-    fn for_speech(server: &SpeechServer, fallback: &Connection) -> Option<Self> {
-        match server.own() {
-            Some(e) => Self::new(e.base_url.as_str(), e.api_key.as_ref(), &e.headers),
-            None => Some(fallback.clone()),
-        }
+/// A role's model and the connection to its provider.
+#[derive(Clone)]
+struct Role<M> {
+    to: Connection,
+    model: M,
+}
+
+impl<M: Clone + voice_core::settings::Named> Role<M> {
+    fn new(resolved: Resolved<'_, M>) -> Option<Self> {
+        Some(Self { to: Connection::new(resolved.provider, resolved.model.name().as_str())?, model: resolved.model.clone() })
     }
 }
 
 pub struct Api {
-    /// Chat (and the checks).
-    chat: Connection,
-    speech_to_text: Connection,
-    text_to_speech: Connection,
-    assistant: Assistant,
+    /// The language model this client asks (the chat model, or the checks' for the checker).
+    chat: Role<LanguageModel>,
+    speech_to_text: Option<Role<SpeechToTextModel>>,
+    text_to_speech: Option<Role<TextToSpeechModel>>,
     /// Requests give up when this returns true (the agent's turn was interrupted).
     cancel: fn() -> bool,
 }
@@ -69,14 +84,21 @@ impl std::fmt::Display for HttpStatus {
 impl std::error::Error for HttpStatus {}
 
 impl Api {
-    /// `None` without a usable endpoint in the settings.
-    pub fn new(assistant: &Assistant) -> Option<Self> {
-        let chat = Connection::new(assistant.base_url.as_ref()?.as_str(), assistant.api_key.as_ref(), &assistant.headers)?;
+    /// With the chat model; `None` when none is set (or its provider is unusable).
+    pub fn new(settings: &Settings) -> Option<Self> {
+        Self::asking(settings, settings.chat()?)
+    }
+
+    /// With the quick checks' model (the chat model unless one is set).
+    pub fn for_checks(settings: &Settings) -> Option<Self> {
+        Self::asking(settings, settings.checks()?)
+    }
+
+    fn asking(settings: &Settings, model: Resolved<'_, LanguageModel>) -> Option<Self> {
         Some(Self {
-            speech_to_text: Connection::for_speech(&assistant.speech_to_text, &chat)?,
-            text_to_speech: Connection::for_speech(&assistant.text_to_speech, &chat)?,
-            chat,
-            assistant: assistant.clone(),
+            chat: Role::new(model)?,
+            speech_to_text: settings.speech_to_text().and_then(Role::new),
+            text_to_speech: settings.text_to_speech().and_then(Role::new),
             cancel: super::cancelled,
         })
     }
@@ -87,21 +109,32 @@ impl Api {
         self
     }
 
-    pub fn speech_to_text_base(&self) -> &str {
-        &self.speech_to_text.base
+    /// Chat requests wait at most `timeout` (the follow-up check, which someone is waiting on).
+    pub fn with_chat_timeout(mut self, timeout: Duration) -> Self {
+        self.chat.to.timeout = self.chat.to.timeout.min(timeout);
+        self
     }
 
-    pub fn text_to_speech_base(&self) -> &str {
-        &self.text_to_speech.base
+    /// The model id to put in chat requests ("" for the server's default).
+    pub fn model_id(&self) -> &str {
+        self.chat.model.model.as_ref().map_or("", |m| m.as_str())
     }
 
-    /// The configured wait for the server (a loaded server can be slow for every request).
-    fn timeout(&self) -> Duration {
-        Duration::from_secs(u64::from(self.assistant.chat.timeout_s.get()))
+    /// How the language model is asked.
+    pub fn options(&self) -> &RequestOptions {
+        &self.chat.model.options
+    }
+
+    pub fn speech_to_text_label(&self) -> &str {
+        self.speech_to_text.as_ref().map_or("no speech-to-text model", |r| r.to.label.as_str())
+    }
+
+    pub fn text_to_speech_label(&self) -> &str {
+        self.text_to_speech.as_ref().map_or("no text-to-speech model", |r| r.to.label.as_str())
     }
 
     fn post(&self, to: &Connection, path: &str, content_type: &str, body: &[u8]) -> Result<Body> {
-        let timeout = self.timeout();
+        let timeout = to.timeout;
         let mut headers = vec![("Content-Type", content_type), ("Accept-Encoding", "identity")];
         if let Some(auth) = &to.authorization {
             headers.push(("Authorization", auth.as_str()));
@@ -129,7 +162,8 @@ impl Api {
                 value: b"json",
                 file: None,
             }];
-        if let Some(model) = &self.assistant.stt_model {
+        let role = self.speech_to_text.as_ref().ok_or_else(|| anyhow!("no speech-to-text model is set"))?;
+        if let Some(model) = &role.model.model {
             parts.push(FormPart { name: "model", value: model.as_str().as_bytes(), file: None });
         }
         // SAFETY: hardware RNG.
@@ -137,7 +171,7 @@ impl Api {
         let body = multipart(&parts, &boundary);
         drop(audio);
         let mut response = self.post(
-            &self.speech_to_text,
+            &role.to,
             "/audio/transcriptions",
             &format!("multipart/form-data; boundary={boundary}"),
             &body,
@@ -153,35 +187,35 @@ impl Api {
 
     /// A non-streamed chat completion (`voice_core::chat::build_request_once`): the answer's text.
     pub fn chat_once(&self, request: &str) -> Result<String> {
-        let mut response = self.post(&self.chat, "/chat/completions", "application/json", request.as_bytes())?;
+        let mut response = self.post(&self.chat.to, "/chat/completions", "application/json", request.as_bytes())?;
         let body = response.text(256 * 1024, &self.cancel)?;
         voice_core::chat::completion_text(&body).map_err(|e| anyhow!(e))
     }
 
     /// A non-streamed chat completion's whole body (for answers with tool calls).
     pub fn chat_once_body(&self, request: &str) -> Result<String> {
-        let mut response = self.post(&self.chat, "/chat/completions", "application/json", request.as_bytes())?;
+        let mut response = self.post(&self.chat.to, "/chat/completions", "application/json", request.as_bytes())?;
         response.text(256 * 1024, &self.cancel)
-    }
-
-    pub fn assistant(&self) -> &Assistant {
-        &self.assistant
     }
 
     /// Starts a streamed chat completion; the body is an event stream.
     pub fn chat(&self, request: &str) -> Result<Body> {
-        self.post(&self.chat, "/chat/completions", "application/json", request.as_bytes())
+        self.post(&self.chat.to, "/chat/completions", "application/json", request.as_bytes())
     }
 
     /// Starts speech for `text`; the body is 24 kHz mono s16le PCM.
     pub fn speech(&self, text: &str) -> Result<Body> {
+        let role = self.text_to_speech.as_ref().ok_or_else(|| anyhow!("no text-to-speech model is set"))?;
         let mut request = serde_json::json!({ "input": text, "response_format": "pcm" });
-        if let Some(voice) = &self.assistant.voice {
+        if let Some(voice) = &role.model.voice {
             request["voice"] = voice.as_str().into();
         }
-        if let Some(model) = &self.assistant.tts_model {
+        if let Some(model) = &role.model.model {
             request["model"] = model.as_str().into();
         }
-        self.post(&self.text_to_speech, "/audio/speech", "application/json", request.to_string().as_bytes())
+        if let Some(extra) = &role.model.extra_params {
+            voice_core::chat::merge(&mut request, extra.get());
+        }
+        self.post(&role.to, "/audio/speech", "application/json", request.to_string().as_bytes())
     }
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::settings::ChatOptions;
+use crate::settings::RequestOptions;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -101,12 +101,16 @@ impl Message {
 
 /// The body of `POST /chat/completions` (streamed). `tools` is an array of OpenAI tool
 /// definitions; an empty array sends none. Unset options are left out.
-pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options: &ChatOptions) -> String {
+pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options: &RequestOptions) -> String {
     let mut body = json!({
         "model": model,
         "stream": true,
         "messages": messages.iter().map(Message::to_json).collect::<Vec<_>>(),
     });
+    if model.is_empty() {
+        // No model id set: the server's default.
+        body.as_object_mut().expect("an object").remove("model");
+    }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
     }
@@ -150,14 +154,14 @@ pub fn merge(body: &mut Value, fields: &serde_json::Map<String, Value>) {
 
 /// A non-streamed request without tools, for background work (the note taker): the whole answer
 /// comes back as one JSON response.
-pub fn build_request_once(model: &str, messages: &[Message], options: &ChatOptions) -> String {
+pub fn build_request_once(model: &str, messages: &[Message], options: &RequestOptions) -> String {
     let mut body: Value = serde_json::from_str(&build_request(model, messages, &[], options)).expect("our own JSON");
     body["stream"] = false.into();
     body.to_string()
 }
 
 /// A non-streamed request that offers tools (a live program's `agent()`).
-pub fn build_request_once_with_tools(model: &str, messages: &[Message], tools: &[Value], options: &ChatOptions) -> String {
+pub fn build_request_once_with_tools(model: &str, messages: &[Message], tools: &[Value], options: &RequestOptions) -> String {
     let mut body: Value = serde_json::from_str(&build_request(model, messages, tools, options)).expect("our own JSON");
     body["stream"] = false.into();
     body.to_string()
@@ -391,7 +395,7 @@ mod tests {
             "m",
             &[Message::new(Role::User, "hi")],
             &[function_tool("t", "d", json!({"type": "object"}))],
-            &ChatOptions::default(),
+            &RequestOptions::default(),
         ))
         .unwrap();
         assert_eq!((request["stream"].as_bool(), request["tools"][0]["function"]["name"].as_str()), (Some(false), Some("t")));
@@ -400,7 +404,7 @@ mod tests {
     #[test]
     fn non_streamed_requests_and_answers() {
         let messages = vec![Message::new(Role::User, "hi")];
-        let body: Value = serde_json::from_str(&build_request_once("m", &messages, &ChatOptions::default())).unwrap();
+        let body: Value = serde_json::from_str(&build_request_once("m", &messages, &RequestOptions::default())).unwrap();
         assert_eq!(body["stream"], false);
         assert!(body.get("tools").is_none());
         let answer = r#"{"choices":[{"message":{"role":"assistant","content":"<think>hmm</think> {\"a\":1} "}}]}"#;
@@ -454,7 +458,7 @@ mod tests {
             Message::tool_result("c1", "ok"),
         ];
         let tools = [function_tool("set_volume", "Sets it.", json!({"type": "object"}))];
-        let body: Value = serde_json::from_str(&build_request("m", &messages, &tools, &ChatOptions::default())).unwrap();
+        let body: Value = serde_json::from_str(&build_request("m", &messages, &tools, &RequestOptions::default())).unwrap();
         assert_eq!(
             body,
             json!({
@@ -473,13 +477,15 @@ mod tests {
                 }}],
             })
         );
-        let plain: Value = serde_json::from_str(&build_request("m", &messages[..1], &[], &ChatOptions::default())).unwrap();
+        let plain: Value = serde_json::from_str(&build_request("m", &messages[..1], &[], &RequestOptions::default())).unwrap();
         assert!(plain.get("tools").is_none());
+        let unnamed: Value = serde_json::from_str(&build_request("", &messages[..1], &[], &RequestOptions::default())).unwrap();
+        assert!(unnamed.get("model").is_none(), "no model id: the server's default");
     }
 
     #[test]
     fn applies_chat_options() {
-        let options: ChatOptions = serde_json::from_str(
+        let options: RequestOptions = serde_json::from_str(
             r#"{"temperature":0.7,"max_tokens":300,"stop":["END"],
                 "chat_template_kwargs":{"x":1},"extra_params":{"temperature":0.2,"seed":7,"reasoning_effort":"low"}}"#,
         )
@@ -493,14 +499,14 @@ mod tests {
         assert_eq!(body["temperature"], 0.2);
         assert_eq!((body["seed"].as_i64(), body["reasoning_effort"].as_str()), (Some(7), Some("low")));
         let default: Value =
-            serde_json::from_str(&build_request("m", &[], &[], &ChatOptions::default())).unwrap();
+            serde_json::from_str(&build_request("m", &[], &[], &RequestOptions::default())).unwrap();
         assert!(default.get("chat_template_kwargs").is_none() && default.get("temperature").is_none());
         assert!(default.get("reasoning_effort").is_none(), "nothing model-specific by default");
     }
 
     #[test]
     fn extra_objects_merge_at_any_depth() {
-        let options: ChatOptions = serde_json::from_str(
+        let options: RequestOptions = serde_json::from_str(
             r#"{"chat_template_kwargs":{"a":1},"extra_params":{"chat_template_kwargs":{"b":2},"top_k":20}}"#,
         )
         .unwrap();
@@ -529,7 +535,7 @@ mod tests {
     #[test]
     fn pictures_go_as_parts_and_are_not_remembered() {
         let shot = Message::user_with_image("The screen now.", "data:image/png;base64,AAAA".into());
-        let body: Value = serde_json::from_str(&build_request("m", &[shot.clone()], &[], &ChatOptions::default())).unwrap();
+        let body: Value = serde_json::from_str(&build_request("m", &[shot.clone()], &[], &RequestOptions::default())).unwrap();
         assert_eq!(body["messages"][0]["content"][0], json!({ "type": "text", "text": "The screen now." }));
         assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
         let mut h = History::new(2, Duration::from_secs(600));

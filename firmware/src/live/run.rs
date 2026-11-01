@@ -354,8 +354,7 @@ fn run_agent(ctx: &RefCell<RunCtx>, goal: &str, tools: &[String], max_steps: u64
         (c.cancel, c.program.clone())
     };
     let settings = crate::settings::current();
-    let model = settings.assistant.chat_model.clone().ok_or("no chat model is set")?;
-    let api = crate::agent::api::Api::new(&settings.assistant).ok_or("no assistant endpoint is set")?.with_cancel(cancel);
+    let api = crate::agent::api::Api::new(&settings).ok_or("no chat model is set")?.with_cancel(cancel);
     let mut definitions = Vec::new();
     for name in tools {
         let callable = Callable::find(name, cancel).ok_or_else(|| format!("agent(): there is no tool {name}"))?;
@@ -380,7 +379,7 @@ fn run_agent(ctx: &RefCell<RunCtx>, goal: &str, tools: &[String], max_steps: u64
     for step in 0..=max_steps {
         spend_llm(ctx)?;
         let offered: &[Value] = if step == max_steps { &[] } else { &definitions };
-        let request = build_request_once_with_tools(model.as_str(), &messages, offered, &settings.assistant.chat);
+        let request = build_request_once_with_tools(api.model_id(), &messages, offered, api.options());
         let body = api.chat_once_body(&request).map_err(|e| format!("agent(): {e:#}"))?;
         let (text, calls) = completion_message(&body)?;
         if calls.is_empty() {

@@ -287,7 +287,7 @@ impl Agent {
                     }
                 }
                 Ok(Request::Say(text)) => {
-                    if let Some(api) = Api::new(&crate::settings::current().assistant) {
+                    if let Some(api) = Api::new(&crate::settings::current()) {
                         let mut splitter = SentenceSplitter::default();
                         let mut sentences = splitter.push(&text);
                         sentences.extend(splitter.finish());
@@ -313,7 +313,7 @@ impl Agent {
                         });
                         let settings = crate::settings::current();
                         if settings.assistant.say_idle
-                            && let Some(api) = Api::new(&settings.assistant)
+                            && let Some(api) = Api::new(&settings)
                         {
                             self.say(&api, "I'll stop listening now.");
                             self.player().wait_idle(Duration::from_secs(10));
@@ -361,7 +361,7 @@ impl Agent {
         set_capture(Capture::Busy);
         self.ui.send(UiEvent::Assistant(AssistantState::Thinking));
         let settings = crate::settings::current();
-        let heard = match Api::new(&settings.assistant).map(|api| api.transcribe(&samples)) {
+        let heard = match Api::new(&settings).map(|api| api.transcribe(&samples)) {
             Some(Ok(text)) => text,
             Some(Err(e)) => {
                 log::warn!("dictation: {e:#}");
@@ -489,8 +489,11 @@ impl Agent {
 
     fn converse(&mut self, input: Input, follow_up: bool) -> Outcome {
         let settings = crate::settings::current();
-        let Some(api) = Api::new(&settings.assistant) else {
-            return Outcome { error: Some("No assistant endpoint is set.".into()), ..Outcome::default() };
+        let Some(api) = Api::new(&settings) else {
+            return Outcome {
+                error: Some("No chat model is set: choose one under Assistant on the web page.".into()),
+                ..Outcome::default()
+            };
         };
         let transcript = match input {
             Input::Text(text) => text,
@@ -510,7 +513,7 @@ impl Agent {
                     Err(e) => {
                         log::error!("transcription failed: {e:#}");
                         return Outcome {
-                            error: Some(format!("Can't reach speech to text at {}.", api.speech_to_text_base())),
+                            error: Some(format!("Can't reach speech to text ({}).", api.speech_to_text_label())),
                             ..Outcome::default()
                         };
                     }
@@ -526,9 +529,6 @@ impl Agent {
         }
         self.ui.send(UiEvent::Said { speaker: Speaker::User, text: transcript.clone() });
 
-        let Some(model) = settings.assistant.chat_model.clone() else {
-            return Outcome { error: Some("No chat model is set.".into()), ..Outcome::default() };
-        };
         let mut user = transcript;
         if !self.notes.is_empty() {
             user = format!("[On screen: {}] {user}", self.notes.join(" "));
@@ -545,7 +545,7 @@ impl Agent {
         self.offered = crate::mcp::offered(&cancelled);
         let mut tool_definitions = tools::definitions(&self.offered, self.authoring);
         // Rounds that may call tools; one more, without tools, makes the model answer in words.
-        let usual_rounds = usize::from(settings.assistant.chat.max_tool_rounds.get());
+        let usual_rounds = usize::from(settings.assistant.max_tool_rounds.get());
         let rounds = |authoring: bool| if authoring { usual_rounds.max(AUTHORING_TOOL_ROUNDS) } else { usual_rounds };
         let mut tool_rounds = rounds(self.authoring);
         let mut preview_offered = self.authoring;
@@ -567,7 +567,7 @@ impl Agent {
             let tools: &[serde_json::Value] = if round == tool_rounds { &[] } else { &tool_definitions };
             let mut request = messages.clone();
             request.extend(exchange.iter().cloned());
-            let body = build_request(model.as_str(), &request, tools, &settings.assistant.chat);
+            let body = build_request(api.model_id(), &request, tools, api.options());
             drop(request);
             let (round_text, calls, markup) = match self.stream_reply(&api, &body) {
                 Ok(result) => result,
@@ -644,7 +644,7 @@ impl Agent {
 
         if let Some(error) = self.speech_failed.take() {
             log::error!("speech failed: {error}");
-            outcome.error = Some(format!("Can't get speech from {}: {error:.160}", api.text_to_speech_base()));
+            outcome.error = Some(format!("Can't get speech from {}: {error:.160}", api.text_to_speech_label()));
             return outcome;
         }
         if !cancelled() && self.spoken.is_empty() {

@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use voice_core::mcp::ToolGrants;
 use voice_core::scene::Scene;
-use voice_core::settings::{Assistant, BaseUrl, ChatOptions, Identifier, Secret, Settings, WifiNetwork};
+use voice_core::settings::{Settings, WifiNetwork};
 use voice_core::web::Token;
 use w7c_ui::{UiEvent, UiHandle};
 
@@ -330,89 +330,94 @@ impl Store {
     }
 }
 
-/// Fills assistant settings that are still unset from `firmware/local.env` (at every boot, so
-/// adding a value there and reflashing takes effect). Returns whether anything changed.
+/// With no providers yet, makes them from `firmware/local.env` (at every boot, so adding values
+/// there and reflashing takes effect on a device that has none): provider `default` from
+/// `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_HEADERS` and `LLM_TIMEOUT_S`; language model `chat` from
+/// `LLM_MODEL` and the sampling variables (`LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`,
+/// `LLM_STOP` `|`-separated, `LLM_CHAT_TEMPLATE_KWARGS` and `LLM_EXTRA_PARAMS` JSON objects);
+/// `checks` (chat with `LLM_CHECK_PARAMS` merged in) when that is set; speech models on
+/// `default`; `LLM_MAX_TOOL_ROUNDS`. Providers set on the device always win. Returns whether
+/// anything changed.
 fn fill_from_build_env(settings: &mut Settings) -> bool {
-    let a = &mut settings.assistant;
-    let filled = |a: &Assistant| {
-        (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some(), a.headers.is_empty(), a.check_params.is_some())
+    use serde_json::{Value, json};
+    let env = |v: Option<&'static str>| v.map(str::trim).filter(|v| !v.is_empty());
+    if !settings.providers.is_empty() {
+        return false;
+    }
+    let Some(base) = env(option_env!("LLM_BASE_URL")) else { return false };
+    let json_env = |name: &str, v: Option<&'static str>| -> Option<Value> {
+        let v = env(v)?;
+        serde_json::from_str(v).map_err(|e| log::warn!("{name} in local.env: {e}; ignored")).ok()
     };
-    let before = filled(a);
-    if a.base_url.is_none() {
-        a.base_url = option_env!("LLM_BASE_URL").and_then(|v| BaseUrl::try_from(v).ok());
-    }
-    if a.chat_model.is_none() {
-        a.chat_model = option_env!("LLM_MODEL").and_then(|v| Identifier::try_from(v).ok());
-    }
-    if a.api_key.is_none() {
-        a.api_key = option_env!("LLM_API_KEY").and_then(|v| Secret::try_from(v).ok());
-    }
-    if a.check_params.is_none()
-        && let Some(json) = option_env!("LLM_CHECK_PARAMS")
-    {
-        match serde_json::from_str(json) {
-            Ok(params) => a.check_params = Some(params),
-            Err(e) => log::warn!("LLM_CHECK_PARAMS in local.env: {e}"),
-        }
-    }
-    if a.headers.is_empty()
-        && let Some(json) = option_env!("LLM_HEADERS")
-    {
-        match serde_json::from_str(json) {
-            Ok(headers) => a.headers = headers,
-            Err(e) => log::warn!("LLM_HEADERS in local.env: {e}"),
-        }
-    }
-    let mut changed = before != filled(a);
-    if let Some(options) = fill_chat_options(&a.chat)
-        && options != a.chat
-    {
-        a.chat = options;
-        changed = true;
-    }
-    changed
-}
+    let number = |v: Option<&'static str>| env(v).and_then(|v| v.parse::<f64>().ok()).map(Value::from);
+    let integer = |v: Option<&'static str>| env(v).and_then(|v| v.parse::<u64>().ok()).map(Value::from);
 
-/// `current` with each chat option that is still at its default replaced by the one from
-/// `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_STOP` (`|`-separated),
-/// `LLM_CHAT_TEMPLATE_KWARGS` and `LLM_EXTRA_PARAMS` (JSON objects), `LLM_TIMEOUT_S` and
-/// `LLM_MAX_TOOL_ROUNDS`. `None` when none of them is set.
-fn fill_chat_options(current: &ChatOptions) -> Option<ChatOptions> {
-    use serde_json::Value;
-    let defaults = serde_json::to_value(ChatOptions::default()).ok()?;
-    let Value::Object(mut object) = serde_json::to_value(current).ok()? else { return None };
-    let mut found = false;
-    let number = |v: &str| v.trim().parse::<f64>().ok().map(Value::from);
-    let integer = |v: &str| v.trim().parse::<u64>().ok().map(Value::from);
-    let json = |v: &str| serde_json::from_str::<Value>(v).ok();
-    let stops = |v: &str| Some(Value::from(v.split('|').map(str::to_owned).collect::<Vec<_>>()));
-    let fields: [(&str, Option<&str>, &dyn Fn(&str) -> Option<Value>); 8] = [
-        ("temperature", option_env!("LLM_TEMPERATURE"), &number),
-        ("top_p", option_env!("LLM_TOP_P"), &number),
-        ("max_tokens", option_env!("LLM_MAX_TOKENS"), &integer),
-        ("stop", option_env!("LLM_STOP"), &stops),
-        ("chat_template_kwargs", option_env!("LLM_CHAT_TEMPLATE_KWARGS"), &json),
-        ("extra_params", option_env!("LLM_EXTRA_PARAMS"), &json),
-        ("timeout_s", option_env!("LLM_TIMEOUT_S"), &integer),
-        ("max_tool_rounds", option_env!("LLM_MAX_TOOL_ROUNDS"), &integer),
-    ];
-    for (key, raw, parse) in fields {
-        let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { continue };
-        found = true;
-        if object.get(key) != defaults.get(key) {
-            continue; // set on the device
-        }
-        match parse(raw) {
-            Some(value) => {
-                object.insert(key.into(), value);
-            }
-            None => log::warn!("local.env: can't read the {key} chat option; ignored"),
+    let mut provider = json!({ "name": "default", "base_url": base });
+    if let Some(key) = env(option_env!("LLM_API_KEY")) {
+        provider["api_key"] = key.into();
+    }
+    if let Some(headers) = json_env("LLM_HEADERS", option_env!("LLM_HEADERS")) {
+        provider["headers"] = headers;
+    }
+    if let Some(t) = integer(option_env!("LLM_TIMEOUT_S")) {
+        provider["timeout_s"] = t;
+    }
+    let mut chat = json!({ "name": "chat", "provider": "default" });
+    if let Some(model) = env(option_env!("LLM_MODEL")) {
+        chat["model"] = model.into();
+    }
+    for (key, value) in [
+        ("temperature", number(option_env!("LLM_TEMPERATURE"))),
+        ("top_p", number(option_env!("LLM_TOP_P"))),
+        ("max_tokens", integer(option_env!("LLM_MAX_TOKENS"))),
+        ("stop", env(option_env!("LLM_STOP")).map(|v| Value::from(v.split('|').map(str::to_owned).collect::<Vec<_>>()))),
+        ("chat_template_kwargs", json_env("LLM_CHAT_TEMPLATE_KWARGS", option_env!("LLM_CHAT_TEMPLATE_KWARGS"))),
+        ("extra_params", json_env("LLM_EXTRA_PARAMS", option_env!("LLM_EXTRA_PARAMS"))),
+    ] {
+        if let Some(value) = value {
+            chat[key] = value;
         }
     }
-    if !found {
-        return None;
+    let mut language = vec![chat.clone()];
+    let mut assistant = json!({ "chat": "chat", "speech_to_text": "speech-to-text", "text_to_speech": "text-to-speech" });
+    if let Some(Value::Object(params)) = json_env("LLM_CHECK_PARAMS", option_env!("LLM_CHECK_PARAMS")) {
+        let mut checks = chat;
+        checks["name"] = "checks".into();
+        if !checks["extra_params"].is_object() {
+            checks["extra_params"] = json!({});
+        }
+        voice_core::chat::merge(&mut checks["extra_params"], &params);
+        language.push(checks);
+        assistant["checks"] = "checks".into();
     }
-    serde_json::from_value(Value::Object(object)).map_err(|e| log::warn!("local.env chat options: {e}; ignored")).ok()
+    if let Some(rounds) = integer(option_env!("LLM_MAX_TOOL_ROUNDS")) {
+        assistant["max_tool_rounds"] = rounds;
+    }
+    let speech = |name: &str| json!([{ "name": name, "provider": "default" }]);
+    let parsed = (|| -> Result<(), String> {
+        let providers = serde_json::from_value(json!([provider])).map_err(|e| format!("provider: {e}"))?;
+        let language = serde_json::from_value(Value::Array(language)).map_err(|e| format!("language model: {e}"))?;
+        let stt = serde_json::from_value(speech("speech-to-text")).map_err(|e| e.to_string())?;
+        let tts = serde_json::from_value(speech("text-to-speech")).map_err(|e| e.to_string())?;
+        let mut roles: voice_core::settings::Assistant = serde_json::from_value(assistant).map_err(|e| format!("assistant: {e}"))?;
+        let kept = &settings.assistant;
+        (roles.system_prompt, roles.follow_ups, roles.listen_for, roles.say_idle) =
+            (kept.system_prompt.clone(), kept.follow_ups, kept.listen_for, kept.say_idle);
+        (settings.providers, settings.language_models, settings.speech_to_text_models, settings.text_to_speech_models) =
+            (providers, language, stt, tts);
+        settings.assistant = roles;
+        Ok(())
+    })();
+    match parsed {
+        Ok(()) => {
+            log::info!("made provider \"default\" and its models from local.env");
+            true
+        }
+        Err(e) => {
+            log::warn!("local.env models: {e}; ignored");
+            false
+        }
+    }
 }
 
 /// Defaults plus the Wi-Fi network `firmware/local.env` provided at build time (first boot).

@@ -1004,20 +1004,35 @@ impl App {
         model.set_night_enabled(settings.display.night.enabled);
         model.set_night_hours(format!("{} to {}", settings.display.night.from.as_str(), settings.display.night.to.as_str()).into());
 
-        let a = &settings.assistant;
-        let or_unset = |v: Option<&str>| SharedString::from(v.unwrap_or("Not set"));
+        // Each role: its model, the id it asks for, and the provider it's on.
+        fn role(name: &str, id: Option<&voice_core::settings::Identifier>, provider: &voice_core::settings::Provider) -> SharedString {
+            format!("{name} ({} on {})", id.map_or("server default", |m| m.as_str()), provider.name.as_str()).into()
+        }
+        let unset = || SharedString::from("Not set");
+        let chat = settings.chat();
         let rows = vec![
-            ItemData { text: "Endpoint".into(), detail: or_unset(a.base_url.as_ref().map(|u| u.as_str())), checked: false },
-            ItemData { text: "Chat model".into(), detail: or_unset(a.chat_model.as_ref().map(|m| m.as_str())), checked: false },
-            ItemData { text: "Speech to text".into(), detail: speech_service(a.stt_model.as_ref(), &a.speech_to_text), checked: false },
-            ItemData { text: "Text to speech".into(), detail: speech_service(a.tts_model.as_ref(), &a.text_to_speech), checked: false },
-            ItemData { text: "Voice".into(), detail: or_unset(a.voice.as_ref().map(|m| m.as_str())), checked: false },
+            ItemData { text: "Chat".into(), detail: chat.map_or_else(unset, |r| role(r.model.name.as_str(), r.model.model.as_ref(), r.provider)), checked: false },
             ItemData {
-                text: "API key".into(),
-                detail: if a.api_key.is_some() { "Set" } else { "Not set" }.into(),
+                text: "Quick checks".into(),
+                detail: settings.checks().map_or_else(unset, |r| role(r.model.name.as_str(), r.model.model.as_ref(), r.provider)),
                 checked: false,
             },
-            ItemData { text: "Generation".into(), detail: generation(&a.chat).into(), checked: false },
+            ItemData {
+                text: "Speech to text".into(),
+                detail: settings.speech_to_text().map_or_else(unset, |r| role(r.model.name.as_str(), r.model.model.as_ref(), r.provider)),
+                checked: false,
+            },
+            ItemData {
+                text: "Text to speech".into(),
+                detail: settings.text_to_speech().map_or_else(unset, |r| role(r.model.name.as_str(), r.model.model.as_ref(), r.provider)),
+                checked: false,
+            },
+            ItemData {
+                text: "Generation".into(),
+                detail: chat.map_or_else(String::new, |r| generation(&r.model.options, r.provider.timeout_s.get(), settings.assistant.max_tool_rounds.get())).into(),
+                checked: false,
+            },
+            ItemData { text: "Providers".into(), detail: settings.providers.len().to_string().into(), checked: false },
             ItemData { text: "MCP servers".into(), detail: settings.mcp.iter().count().to_string().into(), checked: false },
         ];
         model.set_assistant(ModelRc::new(VecModel::from(rows)));
@@ -1088,17 +1103,8 @@ impl App {
     }
 }
 
-/// A speech service's model, and its server when it has its own: "whisper-1 at https://…".
-fn speech_service(model: Option<&voice_core::settings::Identifier>, server: &voice_core::settings::SpeechServer) -> SharedString {
-    let model = model.map_or("Server default", |m| m.as_str());
-    match server.own() {
-        Some(e) => format!("{model} at {}", e.base_url.as_str()).into(),
-        None => model.into(),
-    }
-}
-
 /// The chat options in one line, e.g. "temperature 0.7, max 300 tokens, timeout 60 s".
-fn generation(options: &voice_core::settings::ChatOptions) -> String {
+fn generation(options: &voice_core::settings::RequestOptions, timeout_s: u16, tool_rounds: u8) -> String {
     let mut parts = Vec::new();
     if let Some(t) = options.temperature {
         parts.push(format!("temperature {}", t.get()));
@@ -1115,8 +1121,8 @@ fn generation(options: &voice_core::settings::ChatOptions) -> String {
     if options.chat_template_kwargs.is_some() || options.extra_params.is_some() {
         parts.push("extra parameters".into());
     }
-    parts.push(format!("timeout {} s", options.timeout_s.get()));
-    parts.push(match options.max_tool_rounds.get() {
+    parts.push(format!("timeout {timeout_s} s"));
+    parts.push(match tool_rounds {
         0 => "no tools".into(),
         1 => "1 tool round".into(),
         n => format!("{n} tool rounds"),

@@ -11,8 +11,9 @@ use std::num::NonZeroU16;
 use serde::{Deserialize, Serialize};
 
 /// The settings schema version written by this build. 2: model-specific switches (thinking,
-/// reasoning effort) moved into the free request fields.
-pub const VERSION: u32 = 2;
+/// reasoning effort) moved into the free request fields. 3: providers and models, which the
+/// assistant's roles pick by name.
+pub const VERSION: u32 = 3;
 
 /// A rejected value, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,95 +326,27 @@ impl From<WifiNetworks> for Vec<WifiNetwork> {
     }
 }
 
-/// The OpenAI-compatible endpoint and models. Nothing is assumed: unset fields stay unset
-/// until the user (or the build environment) provides them.
+/// What the assistant uses and how it converses. Each role names a model from the model lists
+/// (see [`models`]); nothing is assumed until the owner (or the build environment) sets it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Assistant {
-    pub base_url: Option<BaseUrl>,
-    pub api_key: Option<Secret>,
-    /// Sent with every request to the endpoint: chat, checks, speech to text, and speech.
-    pub headers: Headers,
-    pub chat_model: Option<Identifier>,
-    /// For the quick checks and structured answers; unset, the chat model.
-    pub checker_model: Option<Identifier>,
-    /// Merged into the checks' and structured answers' requests after the chat options (objects
-    /// merge), e.g. whatever turns a model's thinking off where it has any.
-    pub check_params: Option<JsonObject>,
-    pub stt_model: Option<Identifier>,
-    pub tts_model: Option<Identifier>,
-    pub voice: Option<Identifier>,
-    /// Where speech is transcribed: the endpoint above unless set.
-    pub speech_to_text: SpeechServer,
-    /// Where replies are turned into speech: the endpoint above unless set.
-    pub text_to_speech: SpeechServer,
+    /// The language model that answers and calls tools.
+    pub chat: Option<Name>,
+    /// The language model for the quick checks and structured answers; unset, the chat model.
+    pub checks: Option<Name>,
+    pub speech_to_text: Option<Name>,
+    pub text_to_speech: Option<Name>,
     pub system_prompt: Option<LongText>,
-    /// How chat requests are made (the same knobs as ai-town's endpoints).
-    pub chat: ChatOptions,
+    pub max_tool_rounds: ToolRounds,
     /// Questions answered in a row without the wake word; unset: no limit (the conversation
-    /// still closes after 30 s of silence, on goodbye, or when speech wasn't meant for it).
+    /// still closes after `listen_for` without speech, on goodbye, or when speech wasn't meant
+    /// for it).
     pub follow_ups: Option<FollowUps>,
     /// How long the device listens for a follow-up (or a first question) before it stops.
     pub listen_for: ListenSecs,
     /// Also say out loud that it stopped listening (it's always shown).
     pub say_idle: bool,
-}
-
-/// Another OpenAI-compatible server for one speech service.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Endpoint {
-    pub base_url: BaseUrl,
-    pub api_key: Option<Secret>,
-    pub headers: Headers,
-}
-
-/// The server for speech to text or text to speech: the assistant's endpoint (with its key and
-/// headers), or one of its own. A key or headers without a URL is refused rather than ignored.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawSpeechServer", into = "RawSpeechServer")]
-pub struct SpeechServer(Option<Endpoint>);
-
-impl SpeechServer {
-    /// Its own server, if set.
-    pub fn own(&self) -> Option<&Endpoint> {
-        self.0.as_ref()
-    }
-}
-
-impl From<Endpoint> for SpeechServer {
-    fn from(endpoint: Endpoint) -> Self {
-        Self(Some(endpoint))
-    }
-}
-
-/// The stored and posted form: every field optional (the web page sends an empty section as
-/// nulls).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct RawSpeechServer {
-    base_url: Option<BaseUrl>,
-    api_key: Option<Secret>,
-    headers: Headers,
-}
-
-impl TryFrom<RawSpeechServer> for SpeechServer {
-    type Error = Invalid;
-    fn try_from(raw: RawSpeechServer) -> Result<Self, Invalid> {
-        match raw.base_url {
-            Some(base_url) => Ok(Self(Some(Endpoint { base_url, api_key: raw.api_key, headers: raw.headers }))),
-            None if raw.api_key.is_none() && raw.headers.is_empty() => Ok(Self(None)),
-            None => invalid("base_url: set the server's address, or clear its key and headers to use the assistant's"),
-        }
-    }
-}
-
-impl From<SpeechServer> for RawSpeechServer {
-    fn from(value: SpeechServer) -> Self {
-        match value.0 {
-            Some(e) => Self { base_url: Some(e.base_url), api_key: e.api_key, headers: e.headers },
-            None => Self::default(),
-        }
-    }
 }
 
 /// A value in hundredths, 0..=`MAX` (stored and written as a decimal: 0.7).
@@ -652,23 +585,11 @@ bounded!(
     ListenSecs(u8), 5..=120, default 20, "listen_for must be 5–120 seconds"
 );
 
-/// Request options for chat completions. Unset options are left out of the request, so the
-/// server's defaults apply.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ChatOptions {
-    pub temperature: Option<Hundredths<200>>,
-    pub top_p: Option<Hundredths<100>>,
-    pub max_tokens: Option<std::num::NonZeroU32>,
-    pub stop: StopList,
-    /// Sent as `chat_template_kwargs`, for servers whose chat templates take arguments.
-    pub chat_template_kwargs: Option<JsonObject>,
-    /// Merged into the request last (objects merge into the device's own): whatever the model
-    /// needs that the device doesn't send by itself, such as `reasoning_effort`.
-    pub extra_params: Option<JsonObject>,
-    pub timeout_s: TimeoutSecs,
-    pub max_tool_rounds: ToolRounds,
-}
+pub mod models;
+pub use models::{
+    LanguageModel, LanguageModels, Name, Named, Provider, Providers, RequestOptions, Resolved, SpeechToTextModel, SpeechToTextModels,
+    TextToSpeechModel, TextToSpeechModels,
+};
 
 /// An MCP server the assistant may use (its tools still need approving).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1250,6 +1171,10 @@ impl Default for Fetch {
 pub struct Settings {
     pub wifi: WifiNetworks,
     pub assistant: Assistant,
+    pub providers: Providers,
+    pub language_models: LanguageModels,
+    pub speech_to_text_models: SpeechToTextModels,
+    pub text_to_speech_models: TextToSpeechModels,
     pub mcp: McpServers,
     pub fetch: Fetch,
     pub display: Display,
@@ -1304,6 +1229,10 @@ struct Stored<'a> {
     version: u32,
     wifi: &'a WifiNetworks,
     assistant: &'a Assistant,
+    providers: &'a Providers,
+    language_models: &'a LanguageModels,
+    speech_to_text_models: &'a SpeechToTextModels,
+    text_to_speech_models: &'a TextToSpeechModels,
     mcp: &'a McpServers,
     fetch: &'a Fetch,
     display: &'a Display,
@@ -1343,6 +1272,10 @@ impl Settings {
             version: VERSION,
             wifi: &self.wifi,
             assistant: &self.assistant,
+            providers: &self.providers,
+            language_models: &self.language_models,
+            speech_to_text_models: &self.speech_to_text_models,
+            text_to_speech_models: &self.text_to_speech_models,
             mcp: &self.mcp,
             fetch: &self.fetch,
             display: &self.display,
@@ -1374,6 +1307,9 @@ impl Settings {
         {
             migrate_v1_assistant(assistant);
         }
+        if version < 3 {
+            migrate_v2(&mut map);
+        }
         let mut warnings = Vec::new();
         let mut section = |name: &str| map.remove(name);
         fn take<T: Default + serde::de::DeserializeOwned>(
@@ -1399,6 +1335,10 @@ impl Settings {
         let settings = Settings {
             wifi: take("wifi", section("wifi"), &mut warnings),
             assistant: take("assistant", section("assistant"), &mut warnings),
+            providers: take("providers", section("providers"), &mut warnings),
+            language_models: take("language_models", section("language_models"), &mut warnings),
+            speech_to_text_models: take("speech_to_text_models", section("speech_to_text_models"), &mut warnings),
+            text_to_speech_models: take("text_to_speech_models", section("text_to_speech_models"), &mut warnings),
             mcp: take("mcp", section("mcp"), &mut warnings),
             fetch: take("fetch", section("fetch"), &mut warnings),
             display: take("display", section("display"), &mut warnings),
@@ -1407,6 +1347,8 @@ impl Settings {
             web: take("web", section("web"), &mut warnings),
             recording: take("recording", section("recording"), &mut warnings),
         };
+        let mut settings = settings;
+        warnings.extend(settings.repair_references());
         Ok((settings, warnings))
     }
 
@@ -1423,6 +1365,14 @@ impl Settings {
             wifi: WifiNetworks,
             #[serde(default)]
             assistant: Assistant,
+            #[serde(default)]
+            providers: Providers,
+            #[serde(default)]
+            language_models: LanguageModels,
+            #[serde(default)]
+            speech_to_text_models: SpeechToTextModels,
+            #[serde(default)]
+            text_to_speech_models: TextToSpeechModels,
             #[serde(default)]
             mcp: McpServers,
             #[serde(default)]
@@ -1452,9 +1402,13 @@ impl Settings {
         if doc.version.is_some_and(|v| v > VERSION) {
             return Err(format!("settings version {} is newer than this firmware", doc.version.unwrap_or(0)));
         }
-        Ok(Settings {
+        let settings = Settings {
             wifi: doc.wifi,
             assistant: doc.assistant,
+            providers: doc.providers,
+            language_models: doc.language_models,
+            speech_to_text_models: doc.speech_to_text_models,
+            text_to_speech_models: doc.text_to_speech_models,
             mcp: doc.mcp,
             fetch: doc.fetch,
             display: doc.display,
@@ -1462,8 +1416,210 @@ impl Settings {
             time: doc.time,
             web: doc.web,
             recording: doc.recording,
-        })
+        };
+        settings.check_references()?;
+        Ok(settings)
     }
+
+    /// The chat model with its provider, if set and both exist.
+    pub fn chat(&self) -> Option<Resolved<'_, LanguageModel>> {
+        models::resolve(&self.providers, &self.language_models, self.assistant.chat.as_ref())
+    }
+
+    /// The quick checks' model: its own, else the chat model.
+    pub fn checks(&self) -> Option<Resolved<'_, LanguageModel>> {
+        models::resolve(&self.providers, &self.language_models, self.assistant.checks.as_ref()).or_else(|| self.chat())
+    }
+
+    pub fn speech_to_text(&self) -> Option<Resolved<'_, SpeechToTextModel>> {
+        models::resolve(&self.providers, &self.speech_to_text_models, self.assistant.speech_to_text.as_ref())
+    }
+
+    pub fn text_to_speech(&self) -> Option<Resolved<'_, TextToSpeechModel>> {
+        models::resolve(&self.providers, &self.text_to_speech_models, self.assistant.text_to_speech.as_ref())
+    }
+
+    /// Every name refers to something that exists: each model's provider, each role's model.
+    /// The first that doesn't, with its path.
+    pub fn check_references(&self) -> Result<(), String> {
+        if let Some((i, p)) = models::missing_provider(&self.providers, &self.language_models) {
+            return Err(format!("language_models[{i}].provider: no provider named {p:?}"));
+        }
+        if let Some((i, p)) = models::missing_provider(&self.providers, &self.speech_to_text_models) {
+            return Err(format!("speech_to_text_models[{i}].provider: no provider named {p:?}"));
+        }
+        if let Some((i, p)) = models::missing_provider(&self.providers, &self.text_to_speech_models) {
+            return Err(format!("text_to_speech_models[{i}].provider: no provider named {p:?}"));
+        }
+        let a = &self.assistant;
+        let missing = |role: &str, name: &Option<Name>, kind: &str, exists: bool| match name {
+            Some(n) if !exists => Err(format!("assistant.{role}: no {kind} named {:?}", n.as_str())),
+            _ => Ok(()),
+        };
+        missing("chat", &a.chat, "language model", a.chat.as_ref().is_some_and(|n| self.language_models.get(n).is_some()))?;
+        missing("checks", &a.checks, "language model", a.checks.as_ref().is_some_and(|n| self.language_models.get(n).is_some()))?;
+        missing(
+            "speech_to_text",
+            &a.speech_to_text,
+            "speech-to-text model",
+            a.speech_to_text.as_ref().is_some_and(|n| self.speech_to_text_models.get(n).is_some()),
+        )?;
+        missing(
+            "text_to_speech",
+            &a.text_to_speech,
+            "text-to-speech model",
+            a.text_to_speech.as_ref().is_some_and(|n| self.text_to_speech_models.get(n).is_some()),
+        )
+    }
+
+    /// For stored settings: drops models whose provider is gone and roles whose model is gone,
+    /// so the device still starts; what was dropped, as warnings.
+    fn repair_references(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        while let Err(problem) = self.check_references() {
+            warnings.push(format!("{problem}; dropped"));
+            let providers = self.providers.clone();
+            let has = |p: &Name| providers.get(p).is_some();
+            if problem.starts_with("language_models") {
+                self.language_models.retain(|m| has(&m.provider));
+            } else if problem.starts_with("speech_to_text_models") {
+                self.speech_to_text_models.retain(|m| has(&m.provider));
+            } else if problem.starts_with("text_to_speech_models") {
+                self.text_to_speech_models.retain(|m| has(&m.provider));
+            } else if problem.starts_with("assistant.chat") {
+                self.assistant.chat = None;
+            } else if problem.starts_with("assistant.checks") {
+                self.assistant.checks = None;
+            } else if problem.starts_with("assistant.speech_to_text") {
+                self.assistant.speech_to_text = None;
+            } else {
+                self.assistant.text_to_speech = None;
+            }
+        }
+        warnings
+    }
+}
+
+/// Version 2 kept one endpoint on the assistant (with speech servers as overrides) and the
+/// chat options beside it. Version 3 names providers and models: the endpoint becomes provider
+/// `default` (and speech servers of their own `speech-to-text`/`text-to-speech`), the chat
+/// options become language model `chat`, the checks (when they had a model or fields of their
+/// own) language model `checks` with those fields merged in last as before, and the speech
+/// settings speech models. Requests stay exactly as they were.
+fn migrate_v2(map: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::{Map, Value, json};
+    let Some(Value::Object(mut old)) = map.remove("assistant") else { return };
+    let take = |old: &mut Map<String, Value>, key: &str| old.remove(key).filter(|v| !v.is_null());
+    let mut chat = match take(&mut old, "chat") {
+        Some(Value::Object(chat)) => chat,
+        _ => Map::new(),
+    };
+    let timeout = chat.remove("timeout_s");
+    let rounds = chat.remove("max_tool_rounds");
+    let provider = |base: Value, key: Option<Value>, headers: Option<Value>, name: &str| {
+        let mut p = json!({ "name": name, "base_url": base });
+        if let Some(key) = key {
+            p["api_key"] = key;
+        }
+        if let Some(headers) = headers {
+            p["headers"] = headers;
+        }
+        if let Some(t) = &timeout {
+            p["timeout_s"] = t.clone();
+        }
+        p
+    };
+    let mut providers = Vec::new();
+    let mut assistant = Map::new();
+    let main = take(&mut old, "base_url");
+    let (key, headers) = (take(&mut old, "api_key"), take(&mut old, "headers"));
+    if let Some(base) = main.clone() {
+        providers.push(provider(base, key, headers, "default"));
+    }
+    // A speech service's own server, else the default one.
+    let mut speech_provider = |section: Option<Value>, name: &str| -> Option<String> {
+        let own = section.and_then(|s| match s {
+            Value::Object(mut s) => {
+                let base = s.remove("base_url").filter(|v| !v.is_null())?;
+                Some(provider(base, s.remove("api_key").filter(|v| !v.is_null()), s.remove("headers").filter(|v| !v.is_null()), name))
+            }
+            _ => None,
+        });
+        match own {
+            Some(p) => {
+                providers.push(p);
+                Some(name.to_owned())
+            }
+            None => main.as_ref().map(|_| "default".to_owned()),
+        }
+    };
+    let stt_provider = speech_provider(take(&mut old, "speech_to_text"), "speech-to-text");
+    let tts_provider = speech_provider(take(&mut old, "text_to_speech"), "text-to-speech");
+
+    let mut language = Vec::new();
+    if main.is_some() {
+        let mut model = chat.clone();
+        model.insert("name".into(), "chat".into());
+        model.insert("provider".into(), "default".into());
+        if let Some(id) = old.get("chat_model").filter(|v| !v.is_null()) {
+            model.insert("model".into(), id.clone());
+        }
+        language.push(Value::Object(model));
+        assistant.insert("chat".into(), "chat".into());
+        let checker = take(&mut old, "checker_model");
+        let params = take(&mut old, "check_params");
+        if checker.is_some() || params.is_some() {
+            let mut model = chat.clone();
+            model.insert("name".into(), "checks".into());
+            model.insert("provider".into(), "default".into());
+            if let Some(id) = checker.or_else(|| old.get("chat_model").filter(|v| !v.is_null()).cloned()) {
+                model.insert("model".into(), id);
+            }
+            if let Some(Value::Object(params)) = params {
+                let extra = model.entry("extra_params").or_insert(Value::Null);
+                if !extra.is_object() {
+                    *extra = json!({});
+                }
+                crate::chat::merge(extra, &params);
+            }
+            language.push(Value::Object(model));
+            assistant.insert("checks".into(), "checks".into());
+        }
+    }
+    let mut stt = Vec::new();
+    if let Some(provider) = stt_provider {
+        let mut m = json!({ "name": "speech-to-text", "provider": provider });
+        if let Some(id) = take(&mut old, "stt_model") {
+            m["model"] = id;
+        }
+        stt.push(m);
+        assistant.insert("speech_to_text".into(), "speech-to-text".into());
+    }
+    let mut tts = Vec::new();
+    if let Some(provider) = tts_provider {
+        let mut m = json!({ "name": "text-to-speech", "provider": provider });
+        if let Some(id) = take(&mut old, "tts_model") {
+            m["model"] = id;
+        }
+        if let Some(voice) = take(&mut old, "voice") {
+            m["voice"] = voice;
+        }
+        tts.push(m);
+        assistant.insert("text_to_speech".into(), "text-to-speech".into());
+    }
+    if let Some(rounds) = rounds {
+        assistant.insert("max_tool_rounds".into(), rounds);
+    }
+    for key in ["system_prompt", "follow_ups", "listen_for", "say_idle"] {
+        if let Some(v) = old.remove(key) {
+            assistant.insert(key.into(), v);
+        }
+    }
+    map.insert("assistant".into(), Value::Object(assistant));
+    map.insert("providers".into(), Value::Array(providers));
+    map.insert("language_models".into(), Value::Array(language));
+    map.insert("speech_to_text_models".into(), Value::Array(stt));
+    map.insert("text_to_speech_models".into(), Value::Array(tts));
 }
 
 #[cfg(test)]
@@ -1540,7 +1696,7 @@ mod tests {
             ssid: "home".try_into().unwrap(),
             password,
         });
-        settings.assistant.api_key = Some("sk-secret".try_into().unwrap());
+        settings.providers = serde_json::from_str(r#"[{"name":"lan","base_url":"http://h/v1","api_key":"sk-secret"}]"#).unwrap();
         let debug = format!("{settings:?}");
         assert!(
             !debug.contains("hunter2") && !debug.contains("sk-secret"),
@@ -1595,22 +1751,121 @@ mod tests {
         assert!(serde_json::from_value::<Fetch>(serde_json::json!({ "lan_hosts": many })).is_err());
     }
 
+    /// Providers and models as the page writes them: a gateway, a chat and a quick model on it,
+    /// speech on a hosted server.
+    const MODELS: &[u8] = br#"{"version":3,
+        "providers":[{"name":"lan","base_url":"http://192.168.1.2:8090/v1","headers":{"X-Class":"priority"}},
+                     {"name":"hosted","base_url":"https://api.example.com/v1","api_key":"sk-1","timeout_s":30}],
+        "language_models":[{"name":"chat","provider":"lan","model":"big","temperature":0.7,"extra_params":{"top_k":20}},
+                           {"name":"quick","provider":"lan","model":"big","extra_params":{"chat_template_kwargs":{"enable_thinking":false}}}],
+        "speech_to_text_models":[{"name":"whisper","provider":"hosted","model":"whisper-1"}],
+        "text_to_speech_models":[{"name":"voice","provider":"hosted","model":"tts-1","voice":"alloy"}],
+        "assistant":{"chat":"chat","checks":"quick","speech_to_text":"whisper","text_to_speech":"voice"}}"#;
+
     #[test]
-    fn speech_servers_default_to_the_assistant() {
-        let assistant: Assistant = serde_json::from_str("{}").unwrap();
-        assert!(assistant.speech_to_text.own().is_none() && assistant.text_to_speech.own().is_none());
-        let empty: Assistant = serde_json::from_str(r#"{"text_to_speech":{"base_url":null,"api_key":null,"headers":null}}"#).unwrap();
-        assert!(empty.text_to_speech.own().is_none(), "the page's empty section");
-        let own: Assistant = serde_json::from_str(
-            r#"{"text_to_speech":{"base_url":"https://api.example.com/v1","api_key":"sk-1","headers":{"X-Org":"me"}}}"#,
-        )
-        .unwrap();
-        let e = own.text_to_speech.own().unwrap();
-        assert_eq!((e.base_url.as_str(), e.headers.get("x-org")), ("https://api.example.com/v1", Some("me")));
-        let err = Settings::from_json_strict(br#"{"assistant":{"speech_to_text":{"api_key":"sk-1"}}}"#).unwrap_err();
-        assert!(err.contains("set the server's address"), "{err}");
-        let back: Assistant = serde_json::from_str(&serde_json::to_string(&own).unwrap()).unwrap();
-        assert_eq!(back, own);
+    fn roles_resolve_to_a_model_and_its_provider() {
+        let settings = Settings::from_json_strict(MODELS).unwrap();
+        let chat = settings.chat().unwrap();
+        assert_eq!((chat.model.name.as_str(), chat.provider.name.as_str()), ("chat", "lan"));
+        assert_eq!(settings.checks().unwrap().model.name.as_str(), "quick");
+        let tts = settings.text_to_speech().unwrap();
+        assert_eq!((tts.provider.timeout_s.get(), tts.model.voice.as_ref().map(Identifier::as_str)), (30, Some("alloy")));
+        // No checks model: the chat model.
+        let mut no_checks = settings.clone();
+        no_checks.assistant.checks = None;
+        assert_eq!(no_checks.checks().unwrap().model.name.as_str(), "chat");
+        assert!(Settings::default().chat().is_none());
+        let back = Settings::from_json_strict(settings.to_json().as_bytes()).unwrap();
+        assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn names_must_resolve_and_be_unique() {
+        let doc: serde_json::Value = serde_json::from_slice(MODELS).unwrap();
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut doc = doc.clone();
+            change(&mut doc);
+            Settings::from_json_strict(doc.to_string().as_bytes())
+        };
+        let e = with(&|d| d["language_models"][1]["provider"] = "gone".into()).unwrap_err();
+        assert_eq!(e, "language_models[1].provider: no provider named \"gone\"");
+        let e = with(&|d| d["assistant"]["text_to_speech"] = "whisper".into()).unwrap_err();
+        assert_eq!(e, "assistant.text_to_speech: no text-to-speech model named \"whisper\"");
+        let e = with(&|d| d["providers"][1]["name"] = "lan".into()).unwrap_err();
+        assert!(e.contains("the provider name \"lan\" is used twice"), "{e}");
+        assert!(with(&|d| d["providers"][0]["name"] = "Not A Name".into()).is_err());
+        // Stored settings are repaired, not refused: the device still starts.
+        let mut broken = doc.clone();
+        broken["providers"] = serde_json::json!([]);
+        let (settings, warnings) = Settings::from_json(broken.to_string().as_bytes()).unwrap();
+        assert!(settings.language_models.is_empty() && settings.chat().is_none());
+        assert!(warnings.iter().any(|w| w.contains("no provider named")), "{warnings:?}");
+    }
+
+    #[test]
+    fn version_2_becomes_providers_and_models() {
+        let v2 = br#"{"version":2,"assistant":{"base_url":"http://192.168.8.254:8090/v1","headers":{"x-class":"priority"},
+            "chat_model":"Big","stt_model":null,"voice":"nova",
+            "text_to_speech":{"base_url":"https://api.example.com/v1","api_key":"sk-tts","headers":null},
+            "speech_to_text":{"base_url":null,"api_key":null,"headers":null},
+            "check_params":{"chat_template_kwargs":{"enable_thinking":false}},
+            "chat":{"temperature":1.0,"top_p":0.95,"chat_template_kwargs":{"enable_thinking":true},
+                    "extra_params":{"top_k":20,"chat_template_kwargs":{"x":1}},"timeout_s":90,"max_tool_rounds":8},
+            "follow_ups":null,"listen_for":25,"say_idle":true}}"#;
+        let (settings, warnings) = Settings::from_json(v2).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let names = |v: Vec<&Name>| v.into_iter().map(Name::as_str).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(names(settings.providers.iter().map(|p| &p.name).collect()), ["default", "text-to-speech"]);
+        let chat = settings.chat().unwrap();
+        assert_eq!((chat.model.model.as_ref().map(Identifier::as_str), chat.provider.timeout_s.get()), (Some("Big"), 90));
+        assert_eq!(chat.provider.headers.get("x-class"), Some("priority"));
+        // The checks were the chat options with check_params merged in last.
+        let checks = settings.checks().unwrap().model;
+        assert_eq!(checks.name.as_str(), "checks");
+        assert_eq!(
+            serde_json::to_value(&checks.options.extra_params).unwrap(),
+            serde_json::json!({"top_k": 20, "chat_template_kwargs": {"x": 1, "enable_thinking": false}})
+        );
+        let stt = settings.speech_to_text().unwrap();
+        assert_eq!((stt.provider.name.as_str(), stt.model.model.clone()), ("default", None));
+        let tts = settings.text_to_speech().unwrap();
+        assert_eq!((tts.provider.name.as_str(), tts.provider.api_key.as_ref().map(Secret::as_str)), ("text-to-speech", Some("sk-tts")));
+        assert_eq!(tts.model.voice.as_ref().map(Identifier::as_str), Some("nova"));
+        let a = &settings.assistant;
+        assert_eq!((a.max_tool_rounds.get(), a.listen_for.get(), a.say_idle), (8, 25, true));
+        // Nothing set at all: nothing made up.
+        let (empty, _) = Settings::from_json(br#"{"version":2,"assistant":{}}"#).unwrap();
+        assert!(empty.providers.is_empty() && empty.language_models.is_empty() && empty.chat().is_none());
+    }
+
+    #[test]
+    fn version_1_switches_move_to_the_free_fields() {
+        let v1 = br#"{"version":1,"assistant":{"base_url":"http://h/v1","chat_model":"m",
+            "chat":{"thinking":"on","reasoning_effort":"medium","extra_params":{"top_k":20}}}}"#;
+        let (settings, warnings) = Settings::from_json(v1).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let chat = &settings.chat().unwrap().model.options;
+        assert_eq!(serde_json::to_value(&chat.chat_template_kwargs).unwrap(), serde_json::json!({"enable_thinking": true}));
+        assert_eq!(serde_json::to_value(&chat.extra_params).unwrap(), serde_json::json!({"top_k": 20, "reasoning_effort": "medium"}));
+        // Checks were always sent with thinking off: a checks model says so.
+        let checks = &settings.checks().unwrap().model.options;
+        assert_eq!(checks.extra_params.as_ref().unwrap().get()["chat_template_kwargs"], serde_json::json!({"enable_thinking": false}));
+        assert!(Settings::default().to_json().contains("\"version\":3"));
+    }
+
+    #[test]
+    fn request_options_validate() {
+        let json = r#"{"temperature":0.7,"top_p":1,"max_tokens":300,
+            "stop":["\n\n"],"chat_template_kwargs":{"foo":true},"extra_params":{"seed":1}}"#;
+        let options: RequestOptions = serde_json::from_str(json).unwrap();
+        assert_eq!(options.temperature.unwrap().get(), 0.7);
+        let back: RequestOptions = serde_json::from_str(&serde_json::to_string(&options).unwrap()).unwrap();
+        assert_eq!(back, options);
+        for bad in [r#"{"temperature":2.5}"#, r#"{"stop":["a","b","c","d","e"]}"#, r#"{"extra_params":[1]}"#, r#"{"thinking":"off"}"#] {
+            assert!(serde_json::from_str::<RequestOptions>(bad).is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<Provider>(r#"{"name":"a","base_url":"http://h/v1","timeout_s":1}"#).is_err());
+        assert_eq!(Assistant::default().max_tool_rounds.get(), 6);
     }
 
     #[test]
@@ -1625,59 +1880,15 @@ mod tests {
     }
 
     #[test]
-    fn version_1_switches_move_to_the_free_fields() {
-        let v1 = br#"{"version":1,"assistant":{"chat":{"thinking":"on","reasoning_effort":"medium",
-            "extra_params":{"top_k":20}}}}"#;
-        let (settings, warnings) = Settings::from_json(v1).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        let chat = &settings.assistant.chat;
-        assert_eq!(serde_json::to_value(&chat.chat_template_kwargs).unwrap(), serde_json::json!({"enable_thinking": true}));
-        assert_eq!(serde_json::to_value(&chat.extra_params).unwrap(), serde_json::json!({"top_k": 20, "reasoning_effort": "medium"}));
-        assert_eq!(
-            serde_json::to_value(&settings.assistant.check_params).unwrap(),
-            serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}),
-            "checks were always sent with thinking off"
-        );
-        // Thinking off left the effort out; default sent neither switch.
-        let (off, _) = Settings::from_json(br#"{"version":1,"assistant":{"chat":{"thinking":"off","reasoning_effort":"low"}}}"#).unwrap();
-        assert_eq!(off.assistant.chat.extra_params, None);
-        let (plain, _) = Settings::from_json(br#"{"version":1,"assistant":{"chat":{"thinking":"default"}}}"#).unwrap();
-        assert_eq!((plain.assistant.chat.chat_template_kwargs.clone(), plain.assistant.chat.extra_params.clone()), (None, None));
-        // New installs send nothing model-specific.
-        assert_eq!(Settings::default().assistant.check_params, None);
-        assert!(Settings::default().to_json().contains("\"version\":2"));
-    }
-
-    #[test]
-    fn chat_options_validate_and_round_trip() {
-        let json = r#"{"temperature":0.7,"top_p":1,"max_tokens":300,
-            "stop":["\n\n"],"chat_template_kwargs":{"foo":true},"extra_params":{"seed":1},"timeout_s":90,
-            "max_tool_rounds":0}"#;
-        let options: ChatOptions = serde_json::from_str(json).unwrap();
-        assert_eq!(options.temperature.unwrap().get(), 0.7);
-        assert!(serde_json::from_str::<ChatOptions>(r#"{"thinking":"off"}"#).is_err(), "only version 1 had it");
-        assert_eq!(options.max_tool_rounds.get(), 0);
-        let back: ChatOptions = serde_json::from_str(&serde_json::to_string(&options).unwrap()).unwrap();
-        assert_eq!(back, options);
-        assert!(serde_json::from_str::<ChatOptions>(r#"{"temperature":2.5}"#).is_err());
-        assert!(serde_json::from_str::<ChatOptions>(r#"{"timeout_s":1}"#).is_err());
-        assert!(serde_json::from_str::<ChatOptions>(r#"{"stop":["a","b","c","d","e"]}"#).is_err());
-        assert!(serde_json::from_str::<ChatOptions>(r#"{"extra_params":[1]}"#).is_err());
-        assert!(serde_json::from_str::<ChatOptions>(r#"{"max_tool_rounds":17}"#).is_err());
-        assert_eq!(ChatOptions::default().timeout_s.get(), 60);
-        assert_eq!(ChatOptions::default().max_tool_rounds.get(), 6);
-    }
-
-    #[test]
     fn round_trips() {
         let mut settings = Settings::default();
         settings.wifi.add(network("home", "correct horse"));
-        settings.assistant.base_url = Some("http://192.168.1.2:8090/v1".try_into().unwrap());
+        settings.providers = serde_json::from_str(r#"[{"name":"lan","base_url":"http://192.168.1.2:8090/v1"}]"#).unwrap();
         settings.display.theme = Theme::Light;
         settings.display.sleep_after = SleepAfter::Never;
         settings.time.tz = "CET-1CEST,M3.5.0,M10.5.0/3".try_into().unwrap();
         let json = settings.to_json();
-        assert!(json.contains("\"version\":2"));
+        assert!(json.contains("\"version\":3"));
         let (loaded, warnings) = Settings::from_json(json.as_bytes()).unwrap();
         assert_eq!(loaded, settings);
         assert!(warnings.is_empty());
@@ -1685,23 +1896,17 @@ mod tests {
 
     #[test]
     fn invalid_section_falls_back_alone() {
-        let json = r#"{"version":1,
+        let json = r#"{"version":3,
             "wifi":[{"ssid":"home","password":"correct horse"}],
-            "assistant":{"base_url":"not a url"},
+            "providers":[{"name":"lan","base_url":"not a url"}],
             "display":{"brightness":250}}"#;
         let (settings, warnings) = Settings::from_json(json.as_bytes()).unwrap();
         assert_eq!(settings.wifi.len(), 1);
-        assert_eq!(settings.assistant, Assistant::default());
+        assert!(settings.providers.is_empty());
         assert_eq!(settings.display, Display::default());
         assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(
-            warnings[0].starts_with("assistant.base_url"),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings[1].starts_with("display.brightness"),
-            "{warnings:?}"
-        );
+        assert!(warnings[0].starts_with("providers"), "{warnings:?}");
+        assert!(warnings[1].starts_with("display.brightness"), "{warnings:?}");
     }
 
     #[test]

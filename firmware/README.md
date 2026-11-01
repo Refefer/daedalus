@@ -78,24 +78,20 @@ expects them (`scripts/build-dir.sh`). For host builds of the workspace, a gitig
 ### Local settings
 
 `firmware/local.env` (gitignored, `KEY=VALUE` lines) seeds the settings. The Wi-Fi network
-(`W7C_WIFI_SSID`, `W7C_WIFI_PASSWORD`) only on first boot; the assistant values fill whatever is
-still unset (or at its default) at every boot, so adding one and reflashing takes effect, while
-changing one the device already holds does not:
+(`W7C_WIFI_SSID`, `W7C_WIFI_PASSWORD`) only on first boot. The `LLM_*` values make a provider and
+models when the device has no providers (at every boot, so adding them and reflashing takes effect
+on such a device; once the device has providers, its own settings win):
 
-| Variable | Setting |
+| Variable | Makes |
 |---|---|
-| `LLM_BASE_URL` | OpenAI-compatible endpoint, including `/v1` (chat, and speech unless Settings → Assistant gives speech to text or text to speech a server of its own) |
-| `LLM_MODEL`, `LLM_API_KEY` | chat model, bearer key |
-| `LLM_HEADERS` | JSON object of extra headers sent with every request to the endpoint (chat, checks, speech), e.g. `{"X-Api-Key":"…"}`; one named here replaces the device's own (`Authorization` replaces the bearer key) |
-| `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS` | sampling |
-| `LLM_STOP` | stop sequences, `|`-separated |
-| `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` | JSON objects: template arguments, and fields merged into the request last (objects merge into the device's own). Whatever your model takes goes here, e.g. `{"reasoning_effort":"low","top_k":20}`; the device assumes nothing about thinking or effort |
-| `LLM_CHECK_PARAMS` | JSON object merged into the quick checks' requests last, e.g. whatever makes your model answer without thinking |
-| `LLM_TIMEOUT_S` | how long to wait for the server, 5–300 s (default 60) |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_HEADERS`, `LLM_TIMEOUT_S` | provider `default`: OpenAI-compatible base URL with `/v1`, bearer key, extra headers (JSON object; one named there replaces the device's own, so `Authorization` replaces the key), timeout 5–300 s |
+| `LLM_MODEL`, `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_STOP` (`\|`-separated), `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` (JSON objects) | language model `chat` on it, used for chat. Whatever your model takes goes in the free fields, e.g. `{"reasoning_effort":"low","top_k":20}`; the device assumes nothing about thinking or effort |
+| `LLM_CHECK_PARAMS` | language model `checks`: `chat` with these fields merged into its extra request fields (e.g. whatever makes your model answer without thinking), used for the quick checks |
+| (always) | speech models `speech-to-text` and `text-to-speech` on `default`, the server's defaults |
 | `LLM_MAX_TOOL_ROUNDS` | model rounds per turn that may call tools, 0–16 (default 6; 0 turns tools off). One more round without tools makes the model answer in words |
 
-Unset options are left out of requests, so the server's defaults apply. Settings → Assistant shows
-them. Without Wi-Fi settings the device opens the setup hotspot.
+Unset options are left out of requests, so the server's defaults apply. Without Wi-Fi settings the
+device opens the setup hotspot.
 
 ### Testing without speaking
 
@@ -159,9 +155,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
   uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
   on its schedule. See `docs/live-programs.md` (`src/live/`, `components/w7c_js`).
-- **Quick checks** (Settings → Assistant → Quick checks: a model, and request fields of their own): quick yes/no checks and structured answers
-  (the follow-up check, page screening) go to it; empty, to the chat model, with the check request fields
-  (`check_params`) merged in.
+- **Quick checks** (Settings → Assistant → Quick checks: a language model, else the chat model):
+  quick yes/no checks and structured answers (the follow-up check, page screening). List the
+  chat's server model a second time with its own request fields (its thinking off, say) to make
+  them fast.
   The follow-up check gives up after 5 s (and answers); the others wait like any request. Cases
   and a runner for these checks are in `tools/evals`.
 - **Lists:** "Computer, add milk and eggs to my groceries list", "I got the eggs", "what's on my
@@ -184,26 +181,30 @@ speak the text for its own microphone to hear, which tests recordings and the no
   with `keep: home` becomes the idle screen and survives reboots. The prompt names the live programs on screen, so "make the highs red"
   goes to `live_edit`. While a tool runs, the top bar says what it's doing ("Searching for …",
   "Reading example.com", "Testing the program") where it otherwise says "Thinking".
-- **Servers:** chat, speech to text and text to speech can each use a different
-  OpenAI-compatible server (Settings → Assistant → Speech to text / Text to speech →
-  Server: endpoint, key, extra headers; empty uses the assistant's). Speech to text posts
-  `/audio/transcriptions` (multipart WAV, 16 kHz); text to speech posts `/audio/speech` with
-  `response_format: "pcm"` and plays 24 kHz mono s16le, as hosted and local servers both offer.
-  So the device works against any such service, with or without the local server in `../server`.
+- **Providers and models** (web page, Settings): a provider is an OpenAI-compatible server
+  (name, base URL, key, extra headers, timeout); a model is a provider, the model id to ask for
+  (empty: its default) and that model's own settings: sampling, template arguments and extra
+  request fields for a language model; the voice and extra fields for text to speech. One list
+  per kind (language, speech-to-text, text-to-speech models). Settings → Assistant picks the
+  models for chat, the quick checks, speech to text and text to speech, so each can use a
+  different server, hosted or local, with or without the local server in `../server`. Speech to
+  text posts `/audio/transcriptions` (multipart WAV, 16 kHz); text to speech posts
+  `/audio/speech` with `response_format: "pcm"` and plays 24 kHz mono s16le. Names must resolve:
+  the page refuses a model whose provider doesn't exist, and stored settings with one drop it
+  (with a warning in the log) so the device still starts. Settings stored by older firmware
+  (version 2) become provider `default` and models `chat`, `checks`, `speech-to-text` and
+  `text-to-speech`, sending the same requests as before.
 - **Conversations:** after an answer the device listens for a follow-up without the wake word
   until `assistant.listen_for` seconds pass without speech (default 20; it then says so on screen,
   and out loud with `say_idle`), the user says goodbye, or a check finds the speech wasn't meant
   for it. `follow_ups` can also cap the questions in a row (unset: no cap).
-- **Settings page** (web, Settings tab): the Assistant section is grouped by what each setting
-  is for: Chat (server, key, headers, model, prompt), Chat requests (sampling, template
-  arguments, extra request fields, tool rounds, timeout), Speech to text and Text to speech
-  (each optionally its own server, then model and voice), Quick checks, and Conversation. The
-  page draws groups from the schema (`settings_web.rs`: `Kind::Group` is a heading over fields
-  of one object, `Kind::Inline` a nested object shown in place); the stored settings keep their
-  shape.
+- **Settings page** (web, Settings tab): Assistant (the models it uses, then the conversation
+  settings), Providers, Language models, Speech-to-text models, Text-to-speech models, then the
+  rest. The page draws it from the schema (`settings_web.rs`: `Kind::Group` is a heading over
+  fields of one object, `Kind::Ref` a picker over the names in another list).
 - **Settings:** brightness, theme, screen sleep, whether the assistant may use custom colours
   (web page: Display; off, it uses the theme's tones), volume, time zone and 12/24-hour clock, Wi-Fi
-  networks (forget, or add one through the setup hotspot), assistant endpoint (read-only), the
+  networks (forget, or add one through the setup hotspot), the assistant's models (read-only), the
   web page, about.
 - **Recording:** "Computer, record this meeting" (the `recording_start` tool), the notes button in
   the top bar (Record only), or Start on the web page. Audio goes to `/sdcard/recordings/<date-time>/audio.wav` (16 kHz mono, about 115 MB per
