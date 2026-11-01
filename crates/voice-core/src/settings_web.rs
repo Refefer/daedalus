@@ -26,6 +26,10 @@ pub fn redacted(settings: &Settings) -> Value {
     if let Some(key) = value.pointer_mut("/assistant/api_key") {
         mask(key);
     }
+    // Header values often carry a gateway's key.
+    for header in value.pointer_mut("/assistant/headers").and_then(Value::as_object_mut).into_iter().flat_map(|h| h.values_mut()) {
+        mask(header);
+    }
     for (list, key) in [("wifi", "password"), ("mcp", "token"), ("mcp", "oauth_client_secret")] {
         for item in value.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
             if let Some(secret) = item.get_mut(key) {
@@ -48,6 +52,16 @@ pub fn merge_secrets(posted: &mut Value, current: &Settings) -> Result<(), Strin
             *api_key = current.assistant.api_key.as_ref().map_or(Value::Null, |k| k.as_str().into());
         } else if api_key.as_str() == Some("") {
             *api_key = Value::Null;
+        }
+    }
+    if let Some(headers) = posted.pointer_mut("/assistant/headers").and_then(Value::as_object_mut) {
+        for (name, value) in headers.iter_mut() {
+            if value.as_str() == Some(MASK) {
+                let Some(saved) = current.assistant.headers.get(name) else {
+                    return Err(format!("assistant.headers.{name}: enter its value again"));
+                };
+                *value = saved.into();
+            }
         }
     }
     if let Some(wifi) = posted.get_mut("wifi").and_then(Value::as_array_mut) {
@@ -145,6 +159,12 @@ pub const SCHEMA: &[Field] = &[
         Kind::Object(&[
             optional("base_url", "Endpoint", text(256), "OpenAI-compatible base URL, including /v1"),
             optional("api_key", "API key", Kind::Secret, "Sent as a bearer token; leave empty for none"),
+            optional(
+                "headers",
+                "Extra headers",
+                Kind::Json,
+                "Sent with every request to the endpoint (chat, checks, speech), e.g. {\"X-Api-Key\": \"…\"}. One named here replaces the device's own (Authorization replaces the API key). Values show as **** once saved",
+            ),
             optional("chat_model", "Chat model", text(128), ""),
             optional(
                 "checker_model",
@@ -422,6 +442,7 @@ mod tests {
         s.wifi.add(WifiNetwork { ssid: "home".try_into().unwrap(), password: "correct horse".try_into().unwrap() });
         s.wifi.add(WifiNetwork { ssid: "cafe".try_into().unwrap(), password: "".try_into().unwrap() });
         s.assistant.api_key = Some(Secret::try_from("sk-123").unwrap());
+        s.assistant.headers = vec![("X-Gateway-Key".to_owned(), "gw-secret".to_owned())].try_into().unwrap();
         s.mcp = vec![McpServer {
             name: "home".try_into().unwrap(),
             url: "http://h:1".try_into().unwrap(),
@@ -444,7 +465,9 @@ mod tests {
         let v = redacted(&sample());
         let text = v.to_string();
         assert!(!text.contains("correct horse") && !text.contains("sk-123") && !text.contains("\"tok\""));
+        assert!(!text.contains("gw-secret"));
         assert_eq!(v["assistant"]["api_key"], MASK);
+        assert_eq!(v["assistant"]["headers"]["X-Gateway-Key"], MASK);
         assert_eq!(v["wifi"][1]["password"], MASK);
         assert_eq!(v["wifi"][0]["password"], "", "open network stays empty");
         assert_eq!(v["mcp"][0]["token"], MASK);
@@ -472,6 +495,16 @@ mod tests {
         let mut v = redacted(&current);
         v["mcp"][0]["name"] = "renamed".into();
         assert_eq!(merge_secrets(&mut v, &current).unwrap_err(), "mcp[0].token: enter it again for \"renamed\"");
+
+        // A header's value is kept by name; a new name needs its value.
+        let mut v = redacted(&current);
+        v["assistant"]["headers"]["X-Tenant"] = "home".into();
+        merge_secrets(&mut v, &current).unwrap();
+        let s = Settings::from_json_strict(v.to_string().as_bytes()).unwrap();
+        assert_eq!((s.assistant.headers.get("x-gateway-key"), s.assistant.headers.get("X-Tenant")), (Some("gw-secret"), Some("home")));
+        let mut v = redacted(&current);
+        v["assistant"]["headers"] = json!({ "X-Other": MASK });
+        assert_eq!(merge_secrets(&mut v, &current).unwrap_err(), "assistant.headers.X-Other: enter its value again");
 
         let mut v = redacted(&current);
         v["wifi"][1]["ssid"] = "elsewhere".into();

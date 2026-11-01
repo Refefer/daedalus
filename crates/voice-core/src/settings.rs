@@ -331,6 +331,8 @@ impl From<WifiNetworks> for Vec<WifiNetwork> {
 pub struct Assistant {
     pub base_url: Option<BaseUrl>,
     pub api_key: Option<Secret>,
+    /// Sent with every request to the endpoint: chat, checks, speech to text, and speech.
+    pub headers: Headers,
     pub chat_model: Option<Identifier>,
     /// For the quick checks and structured answers; unset, the chat model (with thinking off).
     pub checker_model: Option<Identifier>,
@@ -418,6 +420,90 @@ impl TryFrom<serde_json::Map<String, serde_json::Value>> for JsonObject {
 impl From<JsonObject> for serde_json::Map<String, serde_json::Value> {
     fn from(value: JsonObject) -> Self {
         value.0
+    }
+}
+
+/// Extra HTTP headers for the assistant's endpoint (a gateway's key, a tenant): up to
+/// [`Headers::MAX`], each name a token as HTTP defines it and each value printable ASCII on one
+/// line, so nothing posted can add a header or end the request head. The headers that frame the
+/// request (`Host`, `Content-Type`, `Content-Length`, `Transfer-Encoding`, `Connection`,
+/// `Accept-Encoding`) can't be set; any other replaces the device's own, so an `Authorization`
+/// here replaces the API key's bearer token. Written as a JSON object; empty is `null`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    try_from = "Option<serde_json::Map<String, serde_json::Value>>",
+    into = "Option<serde_json::Map<String, serde_json::Value>>"
+)]
+pub struct Headers(Vec<(String, String)>);
+
+impl Headers {
+    pub const MAX: usize = 8;
+    pub const MAX_NAME: usize = 64;
+    pub const MAX_VALUE: usize = 1024;
+    /// Set by the device for every request.
+    pub const RESERVED: [&str; 6] =
+        ["host", "content-type", "content-length", "transfer-encoding", "connection", "accept-encoding"];
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    /// The value of `name` (any case).
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl TryFrom<Vec<(String, String)>> for Headers {
+    type Error = Invalid;
+    fn try_from(headers: Vec<(String, String)>) -> Result<Self, Invalid> {
+        if headers.len() > Self::MAX {
+            return invalid(format!("at most {} headers", Self::MAX));
+        }
+        for (i, (name, value)) in headers.iter().enumerate() {
+            // RFC 9110's token characters.
+            let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+            if name.is_empty() || name.len() > Self::MAX_NAME || !name.chars().all(token) {
+                return invalid(format!("{name:?} isn't a header name (letters, digits and - only, at most {})", Self::MAX_NAME));
+            }
+            if Self::RESERVED.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+                return invalid(format!("{name} is set by the device"));
+            }
+            if headers[..i].iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                return invalid(format!("{name} is listed twice"));
+            }
+            if value.len() > Self::MAX_VALUE || !value.chars().all(|c| c == '\t' || (' '..='~').contains(&c)) {
+                return invalid(format!(
+                    "{name}: a value is printable ASCII on one line, at most {} bytes",
+                    Self::MAX_VALUE
+                ));
+            }
+        }
+        Ok(Self(headers))
+    }
+}
+
+impl TryFrom<Option<serde_json::Map<String, serde_json::Value>>> for Headers {
+    type Error = Invalid;
+    fn try_from(map: Option<serde_json::Map<String, serde_json::Value>>) -> Result<Self, Invalid> {
+        let mut headers = Vec::new();
+        for (name, value) in map.into_iter().flatten() {
+            let serde_json::Value::String(value) = value else {
+                return invalid(format!("{name}: a header's value is a string"));
+            };
+            headers.push((name, value));
+        }
+        headers.try_into()
+    }
+}
+
+impl From<Headers> for Option<serde_json::Map<String, serde_json::Value>> {
+    fn from(value: Headers) -> Self {
+        (!value.0.is_empty()).then(|| value.0.into_iter().map(|(n, v)| (n, v.into())).collect())
     }
 }
 
@@ -1281,6 +1367,30 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headers_are_checked() {
+        let parse = |json: &str| serde_json::from_str::<Headers>(json);
+        let ok = parse(r#"{"X-Api-Key":"abc 123","Authorization":"Basic dTpw"}"#).unwrap();
+        assert_eq!(ok.get("x-api-key"), Some("abc 123"));
+        assert_eq!(parse("null").unwrap(), Headers::default());
+        assert_eq!(serde_json::to_string(&Headers::default()).unwrap(), "null");
+        for bad in [
+            r#"{"X-Bad":"one\r\nHost: evil"}"#,
+            r#"{"Bad Name":"v"}"#,
+            r#"{"":"v"}"#,
+            r#"{"content-length":"5"}"#,
+            r#"{"Accept-Encoding":"gzip"}"#,
+            r#"{"X-A":"1","x-a":"2"}"#,
+            r#"{"X-Num":5}"#,
+            r#"{"X-Café":"v"}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let many: serde_json::Map<String, serde_json::Value> =
+            (0..=Headers::MAX).map(|i| (format!("X-{i}"), "v".into())).collect();
+        assert!(Headers::try_from(Some(many)).is_err());
+    }
 
     fn network(ssid: &str, password: &str) -> WifiNetwork {
         WifiNetwork {

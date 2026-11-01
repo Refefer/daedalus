@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use voice_core::mcp::ToolGrants;
 use voice_core::scene::Scene;
-use voice_core::settings::{BaseUrl, ChatOptions, Identifier, Secret, Settings, WifiNetwork};
+use voice_core::settings::{Assistant, BaseUrl, ChatOptions, Identifier, Secret, Settings, WifiNetwork};
 use voice_core::web::Token;
 use w7c_ui::{UiEvent, UiHandle};
 
@@ -334,7 +334,10 @@ impl Store {
 /// adding a value there and reflashing takes effect). Returns whether anything changed.
 fn fill_from_build_env(settings: &mut Settings) -> bool {
     let a = &mut settings.assistant;
-    let before = (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some());
+    let filled = |a: &Assistant| {
+        (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some(), a.headers.is_empty())
+    };
+    let before = filled(a);
     if a.base_url.is_none() {
         a.base_url = option_env!("LLM_BASE_URL").and_then(|v| BaseUrl::try_from(v).ok());
     }
@@ -344,7 +347,15 @@ fn fill_from_build_env(settings: &mut Settings) -> bool {
     if a.api_key.is_none() {
         a.api_key = option_env!("LLM_API_KEY").and_then(|v| Secret::try_from(v).ok());
     }
-    let mut changed = before != (a.base_url.is_some(), a.chat_model.is_some(), a.api_key.is_some());
+    if a.headers.is_empty()
+        && let Some(json) = option_env!("LLM_HEADERS")
+    {
+        match serde_json::from_str(json) {
+            Ok(headers) => a.headers = headers,
+            Err(e) => log::warn!("LLM_HEADERS in local.env: {e}"),
+        }
+    }
+    let mut changed = before != filled(a);
     if let Some(options) = fill_chat_options(&a.chat)
         && options != a.chat
     {

@@ -72,6 +72,11 @@ impl Api {
         if let Some(auth) = &self.authorization {
             headers.push(("Authorization", auth.as_str()));
         }
+        // The configured headers last, each replacing the device's own of the same name.
+        for (name, value) in self.assistant.headers.iter() {
+            headers.retain(|(own, _)| !own.eq_ignore_ascii_case(name));
+            headers.push((name, value));
+        }
         let mut response = http::post(&self.url, path, &headers, body, timeout, &self.cancel)?;
         if !(200..300).contains(&response.status) {
             let detail = response.text(300, &self.cancel).unwrap_or_default();

@@ -86,6 +86,7 @@ changing one the device already holds does not:
 |---|---|
 | `LLM_BASE_URL` | OpenAI-compatible endpoint, including `/v1` (speech and chat) |
 | `LLM_MODEL`, `LLM_API_KEY` | chat model, bearer key |
+| `LLM_HEADERS` | JSON object of extra headers sent with every request to the endpoint (chat, checks, speech), e.g. `{"X-Api-Key":"…"}`; one named here replaces the device's own (`Authorization` replaces the bearer key) |
 | `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS` | sampling |
 | `LLM_THINKING` (`on`/`off`), `LLM_REASONING_EFFORT` (`low`/`medium`/`high`) | `chat_template_kwargs.enable_thinking`, `reasoning_effort` (sent unless thinking is off) |
 | `LLM_STOP` | stop sequences, `|`-separated |

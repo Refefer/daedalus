@@ -3,8 +3,8 @@
 
     LLM_BASE_URL=http://host:port/v1 LLM_MODEL=name python3 tools/evals/run.py [file.jsonl ...]
 
-Reads firmware/local.env for LLM_BASE_URL, LLM_MODEL, LLM_API_KEY and LLM_EXTRA_PARAMS when they
-aren't in the environment. CHECKER_MODEL overrides the model, to try a smaller checker.
+Reads firmware/local.env for LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_HEADERS and LLM_EXTRA_PARAMS
+when they aren't in the environment. CHECKER_MODEL overrides the model, to try a smaller checker.
 """
 import glob, json, os, subprocess, sys, time, urllib.request
 
@@ -21,6 +21,7 @@ base, model = get("LLM_BASE_URL"), get("CHECKER_MODEL") or get("LLM_MODEL")
 if not base or not model:
     sys.exit("set LLM_BASE_URL and LLM_MODEL (or put them in firmware/local.env)")
 extra = json.loads(get("LLM_EXTRA_PARAMS") or "{}")
+extra_headers = json.loads(get("LLM_HEADERS") or "{}")
 
 files = sys.argv[1:] or sorted(glob.glob(os.path.join(os.path.dirname(__file__), "*.jsonl")))
 total_bad = total = 0
@@ -37,6 +38,7 @@ for path in files:
         headers = {"Content-Type": "application/json"}
         if get("LLM_API_KEY"):
             headers["Authorization"] = "Bearer " + get("LLM_API_KEY")
+        headers.update(extra_headers)  # as the device: these replace its own
         req = urllib.request.Request(base.rstrip("/") + "/chat/completions", json.dumps(body).encode(), headers)
         t = time.time()
         answer = json.load(urllib.request.urlopen(req, timeout=60))["choices"][0]["message"]["content"] or ""
