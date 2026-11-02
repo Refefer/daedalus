@@ -341,6 +341,14 @@ impl Platform for EspPlatform {
                         h: size.height as usize,
                     })
                     .collect();
+                let dirty_px: u32 = redrawn.iter().map(|r| (r.w * r.h) as u32).sum();
+                // Nothing changed (a property set to what it already looked like, such as a quiet
+                // mic level): the panel already shows this frame. Presenting the target anyway
+                // would show a different buffer, flickering wherever the buffers differ. The
+                // target stays free and keeps its frame, so `history` still describes it.
+                if dirty_px == 0 && shifted == 0 {
+                    return;
+                }
 
                 // Bring the rest of the target up to date from the newest frame.
                 let missed: Vec<Rect> = history.iter().flatten().copied().collect();
@@ -352,7 +360,6 @@ impl Platform for EspPlatform {
                     log::error!("present failed: {e:#}");
                 }
                 last_frame_work = started.elapsed();
-                let dirty_px: u32 = redrawn.iter().map(|r| (r.w * r.h) as u32).sum();
                 LAST_RENDER_US.store((rendered_at - started).as_micros() as u32, Ordering::Relaxed);
                 LAST_COPY_US.store((copied_at - rendered_at).as_micros() as u32, Ordering::Relaxed);
                 LAST_DIRTY_PX.store(dirty_px, Ordering::Relaxed);

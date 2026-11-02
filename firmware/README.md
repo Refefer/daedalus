@@ -261,10 +261,12 @@ speak the text for its own microphone to hear, which tests recordings and the no
   `GET /api/ask/<job>?from=<chars>` until `done`; downloads are `GET /dl/<ticket>/<file>`
   (tickets last 10 minutes; `Range` works).
 - **Debugging over the network** (opening the serial port restarts the board, clearing whatever
-  went wrong): `GET /api/log` (the last 48 KB of the log), `GET /api/screen` (a PNG of the
+  went wrong): `GET /api/log` (the last 48 KB of the log; after a restart it starts with the last 4 KB
+  logged before it, kept in RTC memory), `GET /api/screen` (a PNG of the
   screen), `POST /api/scene` (show a scene as `ui_show` would; `{}` clears it), `POST
   /api/touch` (`{"tap": [x, y]}` or `{"drag": [x0, y0, x1, y1], "steps": n}`, one step a
-  frame). `/api/status` has `last_restart` (a crash shows here), the last frame's render and
+  frame). `/api/status` has `last_restart` (a crash shows here) and `last_panic` (the
+  task, place and message of a panic that caused it), the last frame's render and
   copy times, pixels and lines shifted (copied from the frame before while scrolling), and frame totals (`frames`) to time a scripted scroll. The assistant's
   `screen_look` tool sends the same screenshot to the chat model as a picture (offered unless the
   model refuses pictures).
@@ -272,9 +274,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
   request to the language models and its answer, as JSON lines in `/sdcard/w7c/chats/`. A
   conversation with the assistant gets its own file (`<date>-<time>-conversation.jsonl`: what was
   heard, each request exactly as sent, each reply with any reasoning, tool calls, finish reason
-  and token counts, each tool's result, the turn's end); checks, web page questions, live
-  programs and the note taker made outside a conversation go to a file a day each
-  (`<date>-checks.jsonl`, `-ask`, `-live`, `-notes`). The oldest go past 200 files or 64 MB.
+  and token counts, each tool's result, the turn's end); checks, web page questions and live
+  programs made outside a conversation go to a file a day each (`<date>-checks.jsonl`, `-ask`,
+  `-live`). The note taker's requests aren't saved: it runs for hours on a small stack beside the
+  recorder, and keeps its own transcript and notes. The oldest go past 200 files or 64 MB.
   The Status tab lists, downloads and deletes them; `GET /api/chats`, `GET /api/chats/<name>`,
   `DELETE /api/chats[/<name>]`. Replay a request with
   `jq -c 'select(.event=="request") | .body' FILE | head -1 | curl -d @- -H 'Content-Type: application/json' URL/chat/completions`.

@@ -526,7 +526,7 @@ impl Worker {
     }
 
     fn api(&self) -> Option<Api> {
-        Api::new(&crate::settings::current()).map(|api| api.with_cancel(never).with_log(crate::chatlog::ChatLog::daily("notes")))
+        Api::new(&crate::settings::current()).map(|api| api.with_cancel(never))
     }
 
     /// The remembered corrections and this session's own.

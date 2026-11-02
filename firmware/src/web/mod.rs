@@ -405,6 +405,7 @@ fn status() -> Value {
         "firmware": env!("CARGO_PKG_VERSION"),
         "uptime_s": uptime_s,
         "last_restart": last_restart(),
+        "last_panic": crate::logbook::last_panic(),
         "last_frame": json!({ "render_ms": render_us / 1000, "copy_ms": copy_us / 1000, "pixels": pixels, "lines_shifted": shifted }),
         "frames": json!({ "count": frames, "render_ms": render_ms_total }),
         "time": time,

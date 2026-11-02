@@ -5,8 +5,9 @@
 //! - `<date>-<time>-conversation.jsonl`: one per conversation with the assistant (wake word to
 //!   closing), with what was heard, every request as sent, every reply (with any reasoning and
 //!   tool calls), the tools' results and each turn's end;
-//! - `<date>-<source>.jsonl`: a day of `checks`, `ask` (web page questions), `live` (programs) or
-//!   `notes` requests and answers, made outside a conversation. (Checks and programs run during
+//! - `<date>-<source>.jsonl`: a day of `checks`, `ask` (web page questions) or `live` (programs)
+//!   requests and answers, made outside a conversation. (Not the note taker's: it runs for hours
+//!   on a small stack beside the recorder, and its requests are in the session's own files.) (Checks and programs run during
 //!   one, on the agent's thread, go in the conversation's file: see [`begin`].)
 //!
 //! Each line is `{"at": local time, "event": …, …}`; a request's `body` is exactly what was sent,
@@ -75,7 +76,6 @@ impl ChatLog {
             return None;
         }
         let dir = dir().map_err(|e| log::warn!("chat log: {e:#}")).ok()?;
-        prune(&dir);
         let stamp = stamp(true);
         let mut path = dir.join(format!("{stamp}-conversation.jsonl"));
         let mut n = 2;
@@ -88,8 +88,8 @@ impl ChatLog {
         Some(log)
     }
 
-    /// Today's file for `source` (`checks`, `ask`, `live`, `notes`), or the conversation this
-    /// thread is having; `None` when chats aren't saved.
+    /// Today's file for `source` (`checks`, `ask`, `live`), or the conversation this thread is
+    /// having; `None` when chats aren't saved. Touches the card only once something is written.
     pub fn daily(source: &str) -> Option<Self> {
         if let Some(log) = current() {
             return Some(log);
@@ -97,12 +97,7 @@ impl ChatLog {
         if !enabled() {
             return None;
         }
-        let dir = dir().map_err(|e| log::warn!("chat log: {e:#}")).ok()?;
-        let path = dir.join(format!("{}-{source}.jsonl", stamp(false)));
-        if !path.exists() {
-            prune(&dir);
-        }
-        Some(Self { path })
+        Some(Self { path: dir_path().join(format!("{}-{source}.jsonl", stamp(false))) })
     }
 
     /// Appends `{"at", "event", ...fields}`; `fields` is an object (anything else goes under `data`).
@@ -140,11 +135,26 @@ impl ChatLog {
 
     fn append(&self, bytes: &[u8]) {
         let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        // A new file: make room for it first.
+        if !self.path.exists()
+            && let Some(dir) = self.path.parent()
+        {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                log::warn!("chat log {}: {e}", dir.display());
+                return;
+            }
+            prune(dir);
+        }
         let result = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| f.write_all(bytes));
         if let Err(e) = result {
             log::warn!("chat log {}: {e}", self.path.display());
         }
     }
+}
+
+/// `/sdcard/w7c/chats`, without touching the card.
+fn dir_path() -> PathBuf {
+    Path::new(sdcard::MOUNT_POINT).join("w7c").join(DIR)
 }
 
 /// `/sdcard/w7c/chats`, created when needed.
