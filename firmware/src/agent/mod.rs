@@ -160,7 +160,7 @@ pub fn start(audio: Audio) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     REQUESTS.set(Mutex::new(tx)).map_err(|_| anyhow!("agent started twice"))?;
     PLAYER.set(audio.player().clone()).ok();
-    spawn(c"agent", Core::Core0, 4, Stack::Psram(24 * 1024), move || {
+    spawn(c"agent", Core::Core0, 4, Stack::Psram(48 * 1024), move || {
         crate::alloc::prefer_psram();
         Agent::new(audio).run(rx);
     })?;
@@ -551,7 +551,7 @@ impl Agent {
             user = format!("[On screen: {}] {user}", self.notes.join(" "));
             self.notes.clear();
         }
-        let mut prompt = system_prompt(&settings);
+        let mut prompt = system_prompt(&settings, self.scene.as_ref(), &self.home);
         if self.authoring {
             prompt.push_str("\n\n");
             prompt.push_str(voice_core::live::AUTHORING_GUIDE);
@@ -998,7 +998,10 @@ fn narrate(api: &Api, player: &Player, words: &str) -> Option<std::thread::JoinH
     .ok()
 }
 
-fn system_prompt(settings: &Settings) -> String {
+/// The instructions for a turn: the owner's (or the default) prompt, then what the model should
+/// know now: the time, a recording, live programs, and what's on screen (`scene`, the one the
+/// agent showed, else `home`), so it can change or rearrange it.
+fn system_prompt(settings: &Settings, scene: Option<&Scene>, home: &Scene) -> String {
     let mut prompt =
         settings.assistant.system_prompt.as_ref().map_or(DEFAULT_SYSTEM_PROMPT, |p| p.as_str()).to_owned();
     prompt.push_str("\n\n");
@@ -1033,6 +1036,18 @@ fn system_prompt(settings: &Settings) -> String {
              live_edit with its name; ui_show only puts up a one-off scene and doesn't have the program's data.",
             running.join("; ")
         ));
+    }
+    match scene {
+        Some(scene) => prompt.push_str(&format!(
+            "\n\nOn screen now is the scene you showed (to change, rearrange or add to it, call ui_show with the whole \
+             scene, edited): {}",
+            scene.to_compact_json()
+        )),
+        None => prompt.push_str(&format!(
+            "\n\nOn screen now is the home screen{}: {}",
+            if running.is_empty() { "" } else { ", with the live programs' cards after its own" },
+            home.to_compact_json()
+        )),
     }
     prompt
 }

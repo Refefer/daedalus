@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 mod chart;
+pub mod guide;
 mod parts;
 mod style;
 mod table;
@@ -787,6 +788,23 @@ impl Scene {
         serde_json::to_string(self).expect("scenes serialise")
     }
 
+    /// The scene as `ui_show` arguments for the model to read, without unset fields.
+    pub fn to_compact_json(&self) -> String {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.retain(|_, v| !v.is_null());
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(self).expect("scenes serialise");
+        strip(&mut value);
+        value.to_string()
+    }
+
     /// The default idle screen: a large clock.
     pub fn default_home() -> Scene {
         Scene {
@@ -917,7 +935,13 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
             "value_arg": { "type": "string" }
         }
     });
-    let points = json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": MAX_CHART_POINTS });
+    let points = json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 2,
+        "maxItems": MAX_CHART_POINTS,
+        "description": "chart: the numbers to plot, e.g. [3, 5, 2]; stat: a small trend line under the figure."
+    });
     let tiles = json!({
         "type": "array",
         "minItems": MIN_TILES,
@@ -953,8 +977,13 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
     let chips = json!({
         "type": "array",
         "maxItems": MAX_CHIPS,
-        "items": { "type": "object", "properties": { "text": { "type": "string" }, "color": color }, "required": ["text"] },
-        "description": "chips: short tags; a plain string works too."
+        "items": {
+            "anyOf": [
+                { "type": "string" },
+                { "type": "object", "properties": { "text": { "type": "string" }, "color": color }, "required": ["text"] }
+            ]
+        },
+        "description": "chips: short tags, each a string or {text, color}."
     });
     let series = json!({
         "type": "array",
@@ -977,8 +1006,17 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
     let items = json!({
         "type": "array",
         "maxItems": MAX_LIST_ITEMS,
-        "items": { "type": "string" },
-        "description": "list: the entries, e.g. [\"milk\", \"eggs\"]."
+        "items": {
+            "anyOf": [
+                { "type": "string" },
+                {
+                    "type": "object",
+                    "properties": { "text": { "type": "string" }, "detail": { "type": "string" }, "checked": { "type": "boolean" } },
+                    "required": ["text"]
+                }
+            ]
+        },
+        "description": "list: the entries, each a string or {text, detail, checked}, e.g. [\"milk\", \"eggs\"]."
     });
     json!({
         "type": "object",
@@ -990,27 +1028,24 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
             button {label, action}; toggle {label, on, action?}; slider {label, value, min?, max?, action?}; \
             tiles {tiles} (equal columns, e.g. a week's forecast); agenda {events} (a day's calendar); \
             gauge {value, min?, max?, label?, unit?, color?}; chips {chips} (tags); divider {label?}.",
+        // In the order a model writes them: servers that hold tool arguments to the schema keep its
+        // property order, so a field listed before one already written can no longer be added.
         "properties": {
             "type": {
                 "type": "string",
                 "enum": ["clock", "text", "stat", "list", "table", "progress", "chart", "countdown", "icon", "qr", "button", "toggle", "slider", "tiles", "agenda", "gauge", "chips", "divider"]
             },
             "id": { "type": "string", "description": "a-z, 0-9, _ and -; lets ui_update change this widget later." },
+            "name": { "type": "string", "enum": icons },
+            "payload": { "type": "string", "description": "QR code content, e.g. a URL." },
+            "label": { "type": "string", "description": "The caption (chart, progress, gauge, icon, ...)." },
             "text": { "type": "string" },
             "size": { "type": "string", "enum": ["small", "body", "large", "huge"] },
-            "align": align,
-            "color": color,
-            "label": { "type": "string", "description": "The caption (chart, progress, gauge, icon, ...)." },
             "value": { "type": ["number", "string"], "description": "stat: the figure; progress: 0..max; slider: min..max; gauge: min..max." },
             "unit": { "type": "string", "description": "stat and gauge: after the figure; chart: after the axis numbers (\"°\", \"%\")." },
-            "trend": { "type": "string", "enum": ["up", "down", "flat"] },
-            "items": items,
-            "checkable": { "type": "boolean" },
-            "rows": rows,
-            "columns": columns,
-            "striped": { "type": "boolean" },
-            "max": { "type": "number" },
             "min": { "type": "number" },
+            "max": { "type": "number" },
+            "trend": { "type": "string", "enum": ["up", "down", "flat"] },
             "style": { "type": "string", "enum": ["line", "area", "bars"] },
             "points": points,
             "series": series,
@@ -1022,24 +1057,26 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
             "y_min": { "type": "number", "description": "chart: bottom of the axis (default: rounded from the data; bars start at 0)." },
             "y_max": { "type": "number", "description": "chart: top of the axis." },
             "grid": { "type": "boolean", "description": "chart: horizontal grid lines (default true)." },
-            "values": { "type": "boolean", "description": "chart: write each value at its point or bar." },
-            "height": { "type": "string", "enum": ["small", "medium", "large"] },
-            "seconds": { "type": "integer", "minimum": 1, "maximum": MAX_COUNTDOWN_SECONDS },
-            "name": { "type": "string", "enum": icons },
-            "payload": { "type": "string", "description": "QR code content, e.g. a URL." },
-            "on": { "type": "boolean" },
-            "date": { "type": "boolean" },
-            "action": action,
+            "values": { "type": "boolean", "description": "chart: true writes each number at its point or bar (a switch; the numbers go in points)." },
+            "items": items,
+            "checkable": { "type": "boolean" },
+            "columns": columns,
+            "rows": rows,
+            "striped": { "type": "boolean" },
             "tiles": tiles,
             "events": events,
-            "chips": chips
+            "chips": chips,
+            "seconds": { "type": "integer", "minimum": 1, "maximum": MAX_COUNTDOWN_SECONDS },
+            "on": { "type": "boolean" },
+            "date": { "type": "boolean" },
+            "align": align,
+            "color": color,
+            "height": { "type": "string", "enum": ["small", "medium", "large"] },
+            "action": action
         },
         "required": ["type"]
     })
 }
-
-/// Appended to `ui_show` errors so the model's next try has a pattern to follow.
-pub const EXAMPLES: &str = r#"Examples: {"type":"list","id":"shopping","items":["milk","eggs"],"checkable":true}; {"type":"stat","label":"High","value":"16","unit":"°C","color":"warn"}; {"type":"text","text":"Rain after 6 pm.","align":"center"}; {"type":"countdown","label":"Tea","seconds":300}; {"type":"chart","style":"bars","points":[63,65,71],"labels":["Sun","Mon","Tue"],"y_min":40,"unit":"°","values":true}; {"type":"table","columns":[{"label":"Day"},{"label":"High"},{"label":"Low"}],"rows":[["Mon","63°","46°"]]}; {"type":"tiles","tiles":[{"label":"Mon","icon":"sun","value":"63°","detail":"46°"},{"label":"Tue","icon":"rain","value":"58°"}]}; {"type":"agenda","events":[{"time":"9:30","title":"Standup","state":"now"}]}."#;
 
 /// JSON Schema for the scene the agent passes to its `ui_show` tool.
 pub fn schema(custom_colors: bool) -> serde_json::Value {

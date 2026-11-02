@@ -120,7 +120,9 @@ impl TryFrom<RawChart> for Chart {
             (None, Some(_)) if raw.color.is_some() => return Err("color: give each series its own color".into()),
             (None, Some(series)) => series,
             (Some(_), Some(_)) => return Err("give points (one series) or series, not both".into()),
-            (None, None) => return Err("points: a chart needs points (or series)".into()),
+            (None, None) => {
+                return Err("points: a chart's numbers go in points, e.g. \"points\": [3, 5, 2] (or in series for several lines)".into());
+            }
         };
         if series.is_empty() || series.len() > MAX_SERIES {
             return Err(format!("series: 1–{MAX_SERIES} series"));
@@ -456,7 +458,7 @@ mod tests {
         assert!(err(r#"{"series":[{"points":[1,2]},{"points":[1]}]}"#).contains("series[1].points"));
         assert!(err(r#"{"points":[1,2],"labels":["a"]}"#).contains("one per point"));
         assert!(err(r#"{"points":[1,2],"y_min":5,"y_max":5}"#).contains("above y_min"));
-        assert!(err(r#"{"label":"x"}"#).contains("needs points"));
+        assert!(err(r#"{"label":"x"}"#).contains("numbers go in points"));
     }
 
     #[test]

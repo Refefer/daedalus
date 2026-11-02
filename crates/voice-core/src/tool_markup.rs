@@ -170,6 +170,12 @@ pub struct Recovery {
 /// `markup` the reply carried. `tools` are the definitions the request offered.
 pub fn recover(native: Vec<ToolCall>, markup: &str, tools: &[Value]) -> Recovery {
     let mut recovery = Recovery { calls: native, ..Recovery::default() };
+    for call in &mut recovery.calls {
+        if let Some((arguments, dropped)) = repair_arguments(&call.arguments) {
+            recovery.log.push(format!("repaired the arguments of {}: dropped {dropped:.80?} after the object", call.name));
+            call.arguments = arguments;
+        }
+    }
     if markup.trim().is_empty() {
         return recovery;
     }
@@ -242,6 +248,20 @@ pub fn recover(native: Vec<ToolCall>, markup: &str, tools: &[Value]) -> Recovery
         }
     }
     recovery
+}
+
+/// Arguments that aren't JSON but start with a complete object: the object, and what followed it.
+/// Some servers' streamed tool calls end with junk after a correct object (a stray `}`, or a
+/// last parameter appended after the object closed); the object is what the model meant, less
+/// at most that last parameter.
+fn repair_arguments(arguments: &str) -> Option<(String, String)> {
+    if serde_json::from_str::<Value>(arguments).is_ok() {
+        return None;
+    }
+    let mut values = serde_json::Deserializer::from_str(arguments).into_iter::<Value>();
+    let Some(Ok(object @ Value::Object(_))) = values.next() else { return None };
+    let rest = arguments[values.byte_offset()..].trim();
+    Some((object.to_string(), rest.to_owned()))
 }
 
 fn is_empty_arguments(arguments: &str) -> bool {
@@ -545,6 +565,21 @@ mod tests {
         // A call that has its arguments is never touched.
         let r = recover(vec![call("ui_show", r#"{"cards":[]}"#)], "<parameter=cards>[1]</parameter>", &tools());
         assert_eq!(r.calls[0].arguments, r#"{"cards":[]}"#);
+    }
+
+    #[test]
+    fn arguments_with_junk_after_the_object_are_repaired() {
+        // As a server's streamed calls arrived: a stray brace, or the last parameter after the end.
+        let r = recover(vec![call("ui_show", r#"{"title": "T", "cards": [{"widgets": []}]}}"#)], "", &tools());
+        assert_eq!(r.calls[0].arguments, r#"{"title":"T","cards":[{"widgets":[]}]}"#);
+        assert!(r.log[0].starts_with("repaired the arguments of ui_show"), "{:?}", r.log);
+        let r = recover(vec![call("ui_show", r#"{"cards": []}, "description": "Showing it"}"#)], "", &tools());
+        assert_eq!(r.calls[0].arguments, r#"{"cards":[]}"#);
+        // Valid, or not starting with a whole object: left alone.
+        for arguments in [r#"{"cards": []}"#, r#"{"cards": ["#, "", "[1]"] {
+            let r = recover(vec![call("ui_show", arguments)], "", &tools());
+            assert_eq!((r.calls[0].arguments.as_str(), r.log.len()), (arguments, 0));
+        }
     }
 
     #[test]

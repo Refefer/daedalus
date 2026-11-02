@@ -79,7 +79,13 @@ impl Message {
                         "type": "function",
                         "function": {
                             "name": c.name,
-                            "arguments": if c.arguments.is_empty() { "{}" } else { c.arguments.as_str() },
+                            // Servers refuse a request whose history has arguments that aren't JSON;
+                            // the call's result already told the model they weren't usable.
+                            "arguments": if serde_json::from_str::<serde::de::IgnoredAny>(&c.arguments).is_ok() {
+                                c.arguments.as_str()
+                            } else {
+                                "{}"
+                            },
                         },
                     })
                 })
@@ -246,7 +252,11 @@ pub fn add_narration(tools: &mut [Value]) -> Vec<String> {
         if properties.contains_key(NARRATION) {
             continue; // the tool's own field: left alone
         }
+        // First: servers that keep the schema's property order then never lose an argument to it
+        // (written last, it could only cost the narration).
+        let rest = std::mem::take(properties);
         properties.insert(NARRATION.into(), json!({ "type": "string", "description": NARRATION_HELP }));
+        properties.extend(rest);
         narrated.push(name);
     }
     narrated
@@ -518,7 +528,10 @@ mod tests {
             Message::new(Role::User, "Volume to 3"),
             Message::assistant_calls(
                 "",
-                vec![ToolCall { id: "c1".into(), name: "set_volume".into(), arguments: String::new() }],
+                vec![
+                    ToolCall { id: "c1".into(), name: "set_volume".into(), arguments: String::new() },
+                    ToolCall { id: "c2".into(), name: "ui_show".into(), arguments: r#"{"cards": [}"#.into() },
+                ],
             ),
             Message::tool_result("c1", "ok"),
         ];
@@ -533,7 +546,8 @@ mod tests {
                     {"role": "system", "content": "Be brief."},
                     {"role": "user", "content": "Volume to 3"},
                     {"role": "assistant", "content": null, "tool_calls": [
-                        {"id": "c1", "type": "function", "function": {"name": "set_volume", "arguments": "{}"}}
+                        {"id": "c1", "type": "function", "function": {"name": "set_volume", "arguments": "{}"}},
+                        {"id": "c2", "type": "function", "function": {"name": "ui_show", "arguments": "{}"}}
                     ]},
                     {"role": "tool", "content": "ok", "tool_call_id": "c1"},
                 ],
@@ -593,6 +607,8 @@ mod tests {
         let narrated = add_narration(&mut tools);
         assert_eq!(narrated, ["web_search", "screen_off", "bare"], "a tool's own description is left alone");
         assert!(tools[0]["function"]["parameters"]["properties"][NARRATION]["description"].is_string());
+        let order: Vec<&String> = tools[0]["function"]["parameters"]["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(order, [NARRATION, "query"], "first, so a server keeping the schema's order never loses an argument to it");
         assert_eq!(tools[2]["function"]["parameters"]["properties"]["description"], json!({ "type": "string" }));
         let (args, said) = take_narration(r#"{"query":"tides","description":"Checking the tides"}"#);
         assert_eq!((args.as_str(), said.as_deref()), (r#"{"query":"tides"}"#, Some("Checking the tides")));

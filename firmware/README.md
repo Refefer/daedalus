@@ -297,6 +297,16 @@ Carried over from the xiaozhi board code and confirmed here:
 
 ## Performance and known issues
 
+- Tool arguments and schema order: some model servers hold a tool call's arguments to the order
+  of the schema's properties, so an optional field listed before one the model has already
+  written is silently dropped (a chart lost its `points`, tiles their icons, agenda events their
+  `state`). Schemas are therefore sent in the order they're written (serde_json's
+  `preserve_order`), with properties in the order a model writes them: `type` first, data next,
+  styling after it (`color` then `height`). The narration parameter goes first. Found and measured
+  by replaying saved chats. The same server's streamed tool calls sometimes add junk after a
+  correct arguments object, which is cut off (`voice_core::tool_markup`). Arguments that still
+  aren't JSON go back to the model as `{}`, because servers refuse a history containing them.
+
 - Rendering: three PSRAM framebuffers, Slint's line renderer into internal RAM with copies on core
   0, buffers retired on the frame-complete interrupt. Idle screens render only when something
   changes (once a minute for the clock).
