@@ -227,7 +227,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
   delete recordings on the web page. The card must be FAT32 (exFAT isn't supported).
 - **Note taker:** "Computer, take notes on this meeting" (`notes_start`), the notes button in the
   top bar (Take notes), or Take notes on the web page. Besides the audio, the device transcribes each stretch of conversation (cut at pauses,
-  8–30 s) into `transcript.txt` and, every 90 s of new conversation (a setting), asks the model
+  8–30 s) into `transcript.txt`, reading each stretch back from `audio.wav` and streaming it to
+  speech to text (a stretch is a position in the file, never a copy in memory; with audio turned
+  off, `audio.wav` is still written as a working file and deleted once everything is
+  transcribed), and, every 90 s of new conversation (a setting), asks the model
   to update the notes: summary, topics, decisions, action items with owners, open questions.
   The live notes replace the home screen while it runs (the assistant's own cards still go over
   them), and are saved as `notes.md`; when it stops, a final pass finishes them. Ask "what did we
@@ -242,7 +245,8 @@ speak the text for its own microphone to hear, which tests recordings and the no
   transcribed, and `notes.md` is replaced (written beside, then swapped in) at every update. If
   the server is busy or unreachable, pieces wait in order and are retried (5 tries, backing off);
   only then is a piece marked "(couldn't transcribe this part)" — its audio is still in
-  `audio.wav` unless audio was turned off.
+  `audio.wav` unless audio was turned off. Waiting pieces are only positions, so a slow server
+  costs no memory.
 - **Questions on the web page (Ask):** type a question on the page and the answer streams in
   there: nothing is spoken and the device carries on (a conversation, a recording, the note
   taker). Ask about the notes being taken now, a past recording's notes and transcript, or

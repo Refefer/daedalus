@@ -206,12 +206,14 @@ pub fn start(kind: SessionKind, title: Option<&str>, keep_audio: bool) -> Result
     if let Some(r) = running.as_ref() {
         bail!("{} is already running (since {} s)", describe_kind(r.meta.kind), r.started.elapsed().as_secs());
     }
+    // Kept afterwards. Note taking writes the audio file either way: the note taker transcribes
+    // from it, and deletes it at the end when it isn't kept.
     let audio = kind == SessionKind::Recording || keep_audio;
     if !sdcard::mounted() {
         bail!("there's no memory card (a FAT32-formatted microSD card is needed)");
     }
     let free = sdcard::space().map(|(_, free)| free).unwrap_or(0);
-    if audio && free < MIN_FREE_TO_START {
+    if free < MIN_FREE_TO_START {
         bail!("the memory card is nearly full ({} MB free)", free >> 20);
     }
     fs::create_dir_all(ROOT).context("creating the recordings folder")?;
@@ -229,13 +231,8 @@ pub fn start(kind: SessionKind, title: Option<&str>, keep_audio: bool) -> Result
         audio,
         finished: false,
     };
-    let wav = if audio {
-        let mut file = File::create(path(&id, RecordingFile::Audio)).context("creating audio.wav")?;
-        file.write_all(&wav_header(RATE, 0))?;
-        Some(file)
-    } else {
-        None
-    };
+    let mut wav = File::create(path(&id, RecordingFile::Audio)).context("creating audio.wav")?;
+    wav.write_all(&wav_header(RATE, 0))?;
     write_meta(&meta)?;
 
     let (full_tx, full_rx) = mpsc::sync_channel(POOL);
@@ -252,7 +249,7 @@ pub fn start(kind: SessionKind, title: Option<&str>, keep_audio: bool) -> Result
     } else {
         None
     };
-    let recorder = Recorder { meta: meta.clone(), wav, full: full_rx, free: free_tx, done: done_tx, notes };
+    let recorder = Recorder { meta: meta.clone(), wav: Some(wav), full: full_rx, free: free_tx, done: done_tx, notes };
     DROPPED.store(0, Ordering::Relaxed);
     WANTS_VAD.store(kind == SessionKind::Notes, Ordering::Relaxed);
     let wake_word = crate::settings::current().recording.wake_word;
@@ -336,6 +333,7 @@ fn write_meta(meta: &RecordingMeta) -> Result<()> {
 
 struct Recorder {
     meta: RecordingMeta,
+    /// The audio file, until it is closed at the end.
     wav: Option<File>,
     full: Receiver<Block>,
     free: SyncSender<Block>,
@@ -389,6 +387,9 @@ impl Recorder {
             }
         }
         self.checkpoint(samples, true);
+        // Closed before the note taker hears the session is over: it reads the file, and may
+        // delete it.
+        self.wav = None;
         if let Some((mut segmenter, tx)) = self.notes.take()
             && let Some(last) = segmenter.finish()
         {
@@ -411,17 +412,25 @@ impl Recorder {
         crate::alloc::release_task(unsafe { sys::xTaskGetCurrentTaskHandle() }.cast());
     }
 
-    /// Feeds a block to the note taker's segmenter.
+    /// Feeds a block (already in the audio file) to the note taker's segmenter. A piece is handed
+    /// over once the file on the card has it, since the note taker reads it from there.
     fn segment(&mut self, block: &Block) {
-        let Some((segmenter, tx)) = self.notes.as_mut() else { return };
+        let Self { notes, wav, meta, .. } = self;
+        let Some((segmenter, tx)) = notes.as_mut() else { return };
         let mut offset = 0;
+        let mut synced = false;
         for f in &block.frames {
             let frame = &block.samples[offset..offset + usize::from(f.len)];
             offset += usize::from(f.len);
-            if let Some(segment) = segmenter.push(frame, f.speech, f.excluded)
-                && tx.try_send(segment).is_err()
-            {
-                log::warn!("recording {}: the note taker is behind; a piece was skipped", self.meta.id);
+            let Some(segment) = segmenter.push(frame, f.speech, f.excluded) else { continue };
+            if !synced && let Some(wav) = wav.as_mut() {
+                synced = true;
+                if let Err(e) = wav.sync_data() {
+                    log::warn!("recording {}: writing the audio out: {e}", meta.id);
+                }
+            }
+            if tx.try_send(segment).is_err() {
+                log::warn!("recording {}: the note taker is behind; a piece was skipped", meta.id);
             }
         }
     }

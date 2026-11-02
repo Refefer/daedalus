@@ -5,8 +5,9 @@
 //! place so logging doesn't allocate.
 //!
 //! A crash restarts the board and loses that ring, so the last lines also go to a small ring in
-//! RTC memory, which a restart leaves alone, with any panic's message beside them. The next start
-//! puts them at the top of its own log, and `GET /api/status` shows the panic.
+//! RTC memory, which a restart leaves alone, with the cause beside them when it is known (a
+//! panic's message, or a failed allocation: those abort without one). The next start puts them
+//! at the top of its own log, and `GET /api/status` shows the cause.
 
 use std::cell::UnsafeCell;
 use std::fmt::{self, Write};
@@ -53,7 +54,7 @@ static KEPT: KeptCell = KeptCell(UnsafeCell::new(MaybeUninit::uninit()));
 /// The ring over `Kept::lines`; its position is copied back into `Kept` after every line.
 static TAIL: Mutex<Option<Ring>> = Mutex::new(None);
 
-/// The previous run's panic message, if it panicked.
+/// What made the previous run crash, if it is known.
 static LAST_PANIC: OnceLock<String> = OnceLock::new();
 
 fn kept() -> *mut Kept {
@@ -149,8 +150,12 @@ pub fn init() {
         keep_panic(info);
         default_hook(info);
     }));
-    if let Some((_, Some(panic))) = previous {
-        log::error!("the last run panicked: {panic}");
+    // SAFETY: plain query.
+    let crashed = unsafe { sys::esp_reset_reason() } == sys::esp_reset_reason_t_ESP_RST_PANIC;
+    if let Some((_, Some(panic))) = previous
+        && crashed
+    {
+        log::error!("the last run crashed: {panic}");
         LAST_PANIC.set(panic).ok();
     }
 }
@@ -205,7 +210,30 @@ fn keep_panic(info: &std::panic::PanicHookInfo<'_>) {
     unsafe { (*kept()).panic_len = text.len as u32 };
 }
 
-/// The previous run's panic message, if it panicked.
+/// Keeps a failed allocation as the cause, should the board now crash (a Rust allocation that
+/// fails aborts). Allocates nothing and takes no lock.
+pub fn keep_alloc_failure(bytes: usize) {
+    // SAFETY: as `keep_panic`.
+    let task = unsafe { std::ffi::CStr::from_ptr(sys::pcTaskGetName(std::ptr::null_mut())) };
+    let mut text = PanicText { len: 0 };
+    // SAFETY: plain heap queries.
+    let (internal, psram) = unsafe {
+        (
+            sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL),
+            sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_SPIRAM),
+        )
+    };
+    let _ = write!(
+        text,
+        "in task {}: allocating {bytes} bytes failed (largest free block: {internal} B internal, {psram} B PSRAM)",
+        task.to_string_lossy()
+    );
+    // SAFETY: as `keep_panic`.
+    unsafe { (*kept()).panic_len = text.len as u32 };
+}
+
+/// What made the previous run crash (a panic's task, place and message, or a failed
+/// allocation), if it is known.
 pub fn last_panic() -> Option<&'static str> {
     LAST_PANIC.get().map(String::as_str)
 }

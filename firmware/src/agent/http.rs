@@ -284,6 +284,24 @@ pub fn presented_certificate(url: &Url, timeout: Duration) -> Result<[u8; 32]> {
     presented.ok_or_else(|| anyhow!("not an https:// server"))
 }
 
+/// A request body sent in pieces as it is read (from the memory card), its length known before.
+pub trait BodySource {
+    /// The body's length in bytes.
+    fn bytes(&self) -> usize;
+    /// Passes the whole body to `send`, in order, exactly [`bytes`](Self::bytes) of it.
+    fn send(&mut self, send: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
+}
+
+impl BodySource for &[u8] {
+    fn bytes(&self) -> usize {
+        self.len()
+    }
+
+    fn send(&mut self, send: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        send(self)
+    }
+}
+
 /// POSTs `body` to `url` + `path` (an endpoint the owner configured); returns once the response
 /// head has arrived.
 pub fn post(
@@ -291,6 +309,19 @@ pub fn post(
     path: &str,
     headers: &[(&str, &str)],
     body: &[u8],
+    timeout: Duration,
+    certificate: Certificate,
+    cancelled: Cancel<'_>,
+) -> Result<Response> {
+    post_from(url, path, headers, &mut { body }, timeout, certificate, cancelled)
+}
+
+/// As [`post`], with a body sent as it is read.
+pub fn post_from(
+    url: &Url,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &mut dyn BodySource,
     timeout: Duration,
     certificate: Certificate,
     cancelled: Cancel<'_>,
@@ -316,7 +347,7 @@ fn request(
     url: &Url,
     path: &str,
     headers: &[(&str, &str)],
-    body: Option<&[u8]>,
+    body: Option<&mut dyn BodySource>,
     timeout: Duration,
     reach: Reach<'_>,
     cancelled: Cancel<'_>,
@@ -327,9 +358,9 @@ fn request(
         Err(e) if e.is::<CertificateChanged>() => return Err(e),
         Err(e) => return Err(e.context(format!("can't reach {}", url.host_header()))),
     };
-    stream.write_all(&request_head(method, url, path, headers, body.map(<[u8]>::len)))?;
+    stream.write_all(&request_head(method, url, path, headers, body.as_ref().map(|b| b.bytes())))?;
     if let Some(body) = body {
-        stream.write_all(body)?;
+        body.send(&mut |piece| stream.write_all(piece))?;
     }
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];

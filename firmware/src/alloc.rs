@@ -77,7 +77,11 @@ unsafe impl GlobalAlloc for RoutingAlloc {
             }
         }
         // SAFETY: forwarded unchanged.
-        unsafe { System.alloc(layout) }
+        let p = unsafe { System.alloc(layout) };
+        if p.is_null() {
+            crate::logbook::keep_alloc_failure(layout.size());
+        }
+        p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -94,6 +98,10 @@ unsafe impl GlobalAlloc for RoutingAlloc {
             }
         }
         // SAFETY: forwarded unchanged.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if p.is_null() {
+            crate::logbook::keep_alloc_failure(new_size);
+        }
+        p
     }
 }

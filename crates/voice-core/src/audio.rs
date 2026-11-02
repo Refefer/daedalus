@@ -26,22 +26,44 @@ pub struct FormPart<'a> {
 pub fn multipart(parts: &[FormPart<'_>], boundary: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(parts.iter().map(|p| p.value.len() + 160).sum());
     for part in parts {
-        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        match part.file {
-            Some((filename, content_type)) => out.extend_from_slice(
-                format!(
-                    "Content-Disposition: form-data; name=\"{}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n",
-                    part.name
-                )
-                .as_bytes(),
-            ),
-            None => out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\n", part.name).as_bytes()),
-        }
+        part_head(&mut out, part.name, part.file, boundary);
         out.extend_from_slice(part.value);
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     out
+}
+
+/// A part's boundary line and headers.
+fn part_head(out: &mut Vec<u8>, name: &str, file: Option<(&str, &str)>, boundary: &str) {
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    match file {
+        Some((filename, content_type)) => out.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n")
+                .as_bytes(),
+        ),
+        None => out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes()),
+    }
+}
+
+/// A `multipart/form-data` body whose first part, `name`, is a WAV file of `samples` 16-bit
+/// mono samples the caller sends itself (streamed from the card): the bytes that go before the
+/// samples (through the WAV header) and after them. `head`, the samples (little-endian) and
+/// `tail` are the body [`multipart`] makes with that WAV first and then `rest`.
+pub fn multipart_around_wav(
+    name: &str,
+    filename: &str,
+    samples: usize,
+    sample_rate: u32,
+    rest: &[FormPart<'_>],
+    boundary: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut head = Vec::with_capacity(256);
+    part_head(&mut head, name, Some((filename, "audio/wav")), boundary);
+    head.extend_from_slice(&crate::capture::wav_header(sample_rate, (samples * 2) as u32));
+    let mut tail = multipart(rest, boundary);
+    tail.splice(0..0, *b"\r\n");
+    (head, tail)
 }
 
 /// Endpointing limits, in milliseconds.
@@ -166,6 +188,22 @@ mod tests {
             "--XYZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"u.wav\"\r\nContent-Type: audio/wav\r\n\r\nAB\r\n\
              --XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n--XYZ--\r\n"
         );
+    }
+
+    #[test]
+    fn a_streamed_wav_makes_the_same_body() {
+        let samples: Vec<i16> = (-300..300).collect();
+        let rest = [FormPart { name: "response_format", value: b"json", file: None }, FormPart { name: "model", value: b"m", file: None }];
+        let audio = wav(&samples, 16_000);
+        let mut parts = vec![FormPart { name: "file", value: &audio, file: Some(("utterance.wav", "audio/wav")) }];
+        parts.extend(rest.iter().map(|p| FormPart { name: p.name, value: p.value, file: None }));
+        let whole = multipart(&parts, "B");
+
+        let (head, tail) = multipart_around_wav("file", "utterance.wav", samples.len(), 16_000, &rest, "B");
+        let mut streamed = head;
+        streamed.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        streamed.extend(tail);
+        assert_eq!(streamed, whole);
     }
 
     /// 20 ms frames at 1 kHz (20 samples), each filled with its index.

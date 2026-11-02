@@ -456,7 +456,7 @@ impl Worker {
             if let Some(segment) = queue.front()
                 && Instant::now() >= retry_at
             {
-                match self.transcribe(segment) {
+                match self.transcribe(&id, segment) {
                     Ok(line) => {
                         failures = 0;
                         if let Some(line) = line {
@@ -494,6 +494,12 @@ impl Worker {
                 }
                 self.show_live();
             }
+        }
+        // Everything is transcribed; without "keep the audio", the file was only for that.
+        if !self.meta.audio
+            && let Err(e) = std::fs::remove_file(path(&id, RecordingFile::Audio))
+        {
+            log::warn!("notes {}: removing the audio: {e}", self.meta.id);
         }
         // The session ended: the last lines and the final notes.
         let had_lines = with_live(|l| l.lines > 0).unwrap_or(false);
@@ -541,14 +547,14 @@ impl Worker {
 
     /// The segment's text as a transcript line, `None` for noise; an error if the server didn't
     /// answer (the piece is tried again).
-    fn transcribe(&self, segment: &Segment) -> anyhow::Result<Option<String>> {
+    fn transcribe(&self, id: &RecordingId, segment: &Segment) -> anyhow::Result<Option<String>> {
         let api = self.api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
         let started = Instant::now();
-        let heard = api.transcribe(&segment.samples)?;
+        let heard = api.transcribe_file(&path(id, RecordingFile::Audio), segment.start, segment.len)?;
         let text = self.corrections().apply(heard.trim()).into_owned();
         log::info!(
             "notes: {} s of speech in {} ms: {text:?}",
-            segment.samples.len() / super::RATE as usize,
+            segment.len / super::RATE as usize,
             started.elapsed().as_millis()
         );
         // The cleaned-up form (lower case, no punctuation) only decides what is noise.

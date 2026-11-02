@@ -1,8 +1,6 @@
 //! Long captures (meetings): what a recording's metadata says, and how the note taker cuts a
 //! continuous stream into pieces for speech-to-text.
 
-use std::collections::VecDeque;
-
 use serde::{Deserialize, Serialize};
 
 /// What a capture session does.
@@ -46,9 +44,12 @@ pub fn clean_title(title: &str) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+/// Bytes of [`wav_header`]: where the samples start in a WAV file.
+pub const WAV_HEADER_BYTES: usize = 44;
+
 /// A 44-byte WAV header for 16-bit mono PCM with `data_bytes` of samples.
-pub fn wav_header(sample_rate: u32, data_bytes: u32) -> [u8; 44] {
-    let mut h = [0u8; 44];
+pub fn wav_header(sample_rate: u32, data_bytes: u32) -> [u8; WAV_HEADER_BYTES] {
+    let mut h = [0u8; WAV_HEADER_BYTES];
     h[0..4].copy_from_slice(b"RIFF");
     h[4..8].copy_from_slice(&data_bytes.saturating_add(36).to_le_bytes());
     h[8..16].copy_from_slice(b"WAVEfmt ");
@@ -86,25 +87,32 @@ impl Default for SegmenterConfig {
     }
 }
 
-/// A piece of conversation to transcribe.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A piece of conversation to transcribe: a stretch of the capture's audio file, which holds
+/// every sample of the stream in order (the samples stay on the card, not in memory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Segment {
     /// Where it starts, from the beginning of the capture.
     pub start_ms: u64,
-    pub samples: Vec<i16>,
+    /// Its first sample, counted from the beginning of the capture.
+    pub start: u64,
+    /// Its length in samples.
+    pub len: usize,
 }
 
 /// Cuts a continuous stream (with the VAD's speech flag per frame) into pieces of 8–30 s at
-/// pauses, so each speech-to-text request has whole sentences and the transcript keeps up.
+/// pauses, so each speech-to-text request has whole sentences and the transcript keeps up. It
+/// only counts samples: a piece is where it lies in the stream.
 pub struct Segmenter {
     config: SegmenterConfig,
     rate: u32,
-    /// Recent audio before speech started (up to the margin).
-    before: VecDeque<i16>,
-    piece: Vec<i16>,
+    /// Samples of quiet just before the current position, up to the margin (where a piece that
+    /// starts now begins).
+    before: usize,
+    /// Samples in the current piece (none: no piece).
+    piece: usize,
     piece_start: u64,
     speech: usize,
-    /// Samples of pause at the end of `piece`.
+    /// Samples of pause at the end of the piece.
     pause: usize,
     /// Samples seen so far.
     position: u64,
@@ -115,8 +123,8 @@ impl Segmenter {
         Self {
             config,
             rate,
-            before: VecDeque::new(),
-            piece: Vec::new(),
+            before: 0,
+            piece: 0,
             piece_start: 0,
             speech: 0,
             pause: 0,
@@ -138,30 +146,26 @@ impl Segmenter {
         let start = self.position;
         self.position += frame.len() as u64;
         if excluded {
-            self.before.clear();
+            self.before = 0;
             return self.cut();
         }
-        if self.piece.is_empty() {
+        if self.piece == 0 {
             if !speech {
-                let margin = self.samples(self.config.margin_ms);
-                self.before.extend(frame);
-                while self.before.len() > margin {
-                    self.before.pop_front();
-                }
+                self.before = (self.before + frame.len()).min(self.samples(self.config.margin_ms));
                 return None;
             }
-            self.piece_start = start - self.before.len() as u64;
-            self.piece.extend(self.before.drain(..));
+            self.piece_start = start - self.before as u64;
+            self.piece = std::mem::take(&mut self.before);
         }
-        self.piece.extend_from_slice(frame);
+        self.piece += frame.len();
         if speech {
             self.speech += frame.len();
             self.pause = 0;
         } else {
             self.pause += frame.len();
         }
-        let long_enough = self.piece.len() >= self.samples(self.config.min_ms);
-        if self.piece.len() >= self.samples(self.config.max_ms)
+        let long_enough = self.piece >= self.samples(self.config.min_ms);
+        if self.piece >= self.samples(self.config.max_ms)
             || (long_enough && self.pause >= self.samples(self.config.pause_ms))
             || self.pause >= self.samples(self.config.long_pause_ms)
         {
@@ -176,7 +180,7 @@ impl Segmenter {
     }
 
     fn cut(&mut self) -> Option<Segment> {
-        let mut piece = std::mem::take(&mut self.piece);
+        let piece = std::mem::take(&mut self.piece);
         let speech = std::mem::take(&mut self.speech);
         let pause = std::mem::take(&mut self.pause);
         if speech < self.samples(self.config.min_speech_ms) {
@@ -184,8 +188,7 @@ impl Segmenter {
         }
         // Keep a margin of the trailing pause, and start the next piece's margin from the rest.
         let keep = pause.saturating_sub(self.samples(self.config.margin_ms));
-        piece.truncate(piece.len() - keep);
-        Some(Segment { start_ms: self.ms(self.piece_start), samples: piece })
+        Some(Segment { start_ms: self.ms(self.piece_start), start: self.piece_start, len: piece - keep })
     }
 }
 
@@ -200,11 +203,12 @@ mod tests {
         for &(ms, speech) in pattern {
             for _ in 0..ms / 10 {
                 if let Some(s) = segmenter.push(&[1; 10], speech, false) {
-                    out.push((s.start_ms, s.samples.len()));
+                    assert_eq!(s.start, s.start_ms, "one sample a millisecond");
+                    out.push((s.start_ms, s.len));
                 }
             }
         }
-        out.extend(segmenter.finish().map(|s| (s.start_ms, s.samples.len())));
+        out.extend(segmenter.finish().map(|s| (s.start_ms, s.len)));
         out
     }
 
@@ -239,10 +243,10 @@ mod tests {
         let mut out = Vec::new();
         for i in 0..300 {
             if let Some(seg) = s.push(&[1; 10], true, (100..200).contains(&i)) {
-                out.push((seg.start_ms, seg.samples.len()));
+                out.push((seg.start_ms, seg.len));
             }
         }
-        out.extend(s.finish().map(|seg| (seg.start_ms, seg.samples.len())));
+        out.extend(s.finish().map(|seg| (seg.start_ms, seg.len)));
         assert_eq!(out, vec![(0, 1000), (2000, 1000)]);
     }
 

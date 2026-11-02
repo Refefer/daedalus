@@ -2,15 +2,19 @@
 //! HTTP(S) requests on the calling thread. Each role (chat or the checks, speech to text, text
 //! to speech) uses its own model on its own provider (`voice_core::settings::models`).
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use esp_idf_svc::sys;
-use voice_core::audio::{FormPart, multipart, wav};
+use voice_core::audio::{FormPart, multipart, multipart_around_wav, wav};
+use voice_core::capture::WAV_HEADER_BYTES;
 use voice_core::http::Url;
 use voice_core::settings::{LanguageModel, Provider, RequestOptions, Resolved, Settings, SpeechToTextModel, TextToSpeechModel};
 
-use super::http::{self, Response};
+use super::http::{self, BodySource, Response};
 use crate::chatlog::ChatLog;
 
 /// Upload rate of the microphone audio.
@@ -170,7 +174,7 @@ impl Api {
         self.text_to_speech.as_ref().map_or("no text-to-speech model", |r| r.to.label.as_str())
     }
 
-    fn post(&self, to: &Connection, path: &str, content_type: &str, body: &[u8]) -> Result<Body> {
+    fn post(&self, to: &Connection, path: &str, content_type: &str, body: &mut dyn BodySource) -> Result<Body> {
         let timeout = to.timeout;
         let mut headers = vec![("Content-Type", content_type), ("Accept-Encoding", "identity")];
         if let Some(auth) = &to.authorization {
@@ -181,7 +185,7 @@ impl Api {
             headers.retain(|(own, _)| !own.eq_ignore_ascii_case(name));
             headers.push((name, value));
         }
-        let mut response = match http::post(&to.url, path, &headers, body, timeout, to.certificate, &self.cancel) {
+        let mut response = match http::post_from(&to.url, path, &headers, body, timeout, to.certificate, &self.cancel) {
             Ok(response) => response,
             Err(e) => {
                 if let Some(changed) = e.downcast_ref::<http::CertificateChanged>() {
@@ -205,29 +209,45 @@ impl Api {
         Ok(response)
     }
 
-    /// Speech to text: 16 kHz mono samples to a transcript.
+    /// Speech to text: 16 kHz mono samples to a transcript (an utterance, a few seconds).
     pub fn transcribe(&self, samples: &[i16]) -> Result<String> {
         let audio = wav(samples, STT_RATE);
-        let mut parts =
-            vec![FormPart { name: "file", value: &audio, file: Some(("utterance.wav", "audio/wav")) }, FormPart {
-                name: "response_format",
-                value: b"json",
-                file: None,
-            }];
-        let role = self.speech_to_text.as_ref().ok_or_else(|| anyhow!("no speech-to-text model is set"))?;
-        if let Some(model) = &role.model.model {
-            parts.push(FormPart { name: "model", value: model.as_str().as_bytes(), file: None });
-        }
-        // SAFETY: hardware RNG.
-        let boundary = format!("w7c-{:08x}{:08x}", unsafe { sys::esp_random() }, unsafe { sys::esp_random() });
+        let mut parts = vec![FormPart { name: "file", value: &audio, file: Some(("utterance.wav", "audio/wav")) }];
+        let model = self.speech_to_text_model()?;
+        parts.extend(transcription_fields(model));
+        let boundary = boundary();
         let body = multipart(&parts, &boundary);
         drop(audio);
-        let mut response = self.post(
-            &role.to,
-            "/audio/transcriptions",
-            &format!("multipart/form-data; boundary={boundary}"),
-            &body,
-        )?;
+        self.transcription(&boundary, &mut body.as_slice())
+    }
+
+    /// Speech to text for `samples` samples from `start` of a 16 kHz mono WAV file on the card (a
+    /// capture's audio, which may still be growing): streamed from the file as it is sent, so a
+    /// long piece costs a few KB of memory rather than three copies of itself.
+    pub fn transcribe_file(&self, file: &Path, start: u64, samples: usize) -> Result<String> {
+        let mut audio = File::open(file).with_context(|| format!("opening {}", file.display()))?;
+        let from = WAV_HEADER_BYTES as u64 + start * 2;
+        let bytes = samples * 2;
+        let on_card = audio.metadata()?.len();
+        if on_card < from + bytes as u64 {
+            anyhow::bail!("{} has {on_card} bytes, short of this piece's end ({})", file.display(), from + bytes as u64);
+        }
+        audio.seek(SeekFrom::Start(from))?;
+        let fields: Vec<FormPart<'_>> = transcription_fields(self.speech_to_text_model()?).collect();
+        let boundary = boundary();
+        let (head, tail) = multipart_around_wav("file", "utterance.wav", samples, STT_RATE, &fields, &boundary);
+        self.transcription(&boundary, &mut FileBody { head, audio, bytes, tail })
+    }
+
+    fn speech_to_text_model(&self) -> Result<&Role<SpeechToTextModel>> {
+        self.speech_to_text.as_ref().ok_or_else(|| anyhow!("no speech-to-text model is set"))
+    }
+
+    /// Sends a transcription request's multipart `body`; the transcript.
+    fn transcription(&self, boundary: &str, body: &mut dyn BodySource) -> Result<String> {
+        let role = self.speech_to_text_model()?;
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let mut response = self.post(&role.to, "/audio/transcriptions", &content_type, body)?;
         let text = response.text(64 * 1024, &self.cancel)?;
         let json: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("transcription response isn't JSON: {text:.200}"))?;
@@ -266,7 +286,7 @@ impl Api {
         if let Some(log) = &self.log {
             log.request(&self.chat.to.label, request);
         }
-        let response = self.post(&self.chat.to, "/chat/completions", "application/json", request.as_bytes());
+        let response = self.post(&self.chat.to, "/chat/completions", "application/json", &mut request.as_bytes());
         if let Err(e) = &response {
             self.log("error", || serde_json::json!({ "error": format!("{e:#}") }));
         }
@@ -286,6 +306,49 @@ impl Api {
         if let Some(extra) = &role.model.extra_params {
             voice_core::chat::merge(&mut request, extra.get());
         }
-        self.post(&role.to, "/audio/speech", "application/json", request.to_string().as_bytes())
+        self.post(&role.to, "/audio/speech", "application/json", &mut request.to_string().as_bytes())
+    }
+}
+
+/// A multipart boundary no audio is likely to contain.
+fn boundary() -> String {
+    // SAFETY: hardware RNG.
+    format!("w7c-{:08x}{:08x}", unsafe { sys::esp_random() }, unsafe { sys::esp_random() })
+}
+
+/// The form fields after the audio: the response format, and the model if one is named.
+fn transcription_fields(role: &Role<SpeechToTextModel>) -> impl Iterator<Item = FormPart<'_>> {
+    let model = role.model.model.as_ref().map(|m| FormPart { name: "model", value: m.as_str().as_bytes(), file: None });
+    std::iter::once(FormPart { name: "response_format", value: b"json", file: None }).chain(model)
+}
+
+/// Bytes of audio read from the card per piece sent.
+const FILE_CHUNK: usize = 4 * 1024;
+
+/// A multipart body around audio read from a file as it is sent.
+struct FileBody {
+    head: Vec<u8>,
+    /// Positioned at the first sample.
+    audio: File,
+    bytes: usize,
+    tail: Vec<u8>,
+}
+
+impl BodySource for FileBody {
+    fn bytes(&self) -> usize {
+        self.head.len() + self.bytes + self.tail.len()
+    }
+
+    fn send(&mut self, send: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        send(&self.head)?;
+        let mut chunk = vec![0u8; FILE_CHUNK];
+        let mut left = self.bytes;
+        while left > 0 {
+            let piece = &mut chunk[..left.min(FILE_CHUNK)];
+            self.audio.read_exact(piece).context("reading the audio from the card")?;
+            send(piece)?;
+            left -= piece.len();
+        }
+        send(&self.tail)
     }
 }
