@@ -1,9 +1,11 @@
 //! Lists (to-dos, groceries, …) in `/sdcard/w7c/lists.json`: edited by the agent's tools, the
-//! lists screen and dictation, each change saved whole and shown at once.
+//! lists screen, dictation and the notes screen (meeting to-dos), each change saved whole and
+//! shown at once. An open item with a due date has a reminder at 9:00 that day, kept in step
+//! here: every change goes through [`change`], which cancels and makes them as needed.
 
 use std::sync::Mutex;
 
-use voice_core::lists::Lists;
+use voice_core::lists::{Lists, ReminderChanges};
 use w7c_ui::{UiEvent, UiHandle};
 
 use crate::board::sdcard;
@@ -52,12 +54,56 @@ pub fn change<R>(f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, S
     let before = lists.clone();
     let result = f(lists)?;
     if *lists != before {
-        let bytes = serde_json::to_vec_pretty(&*lists).unwrap_or_default();
-        if let Err(e) = sdcard::data_file(FILE).and_then(|p| sdcard::write_replacing(&p, &bytes)) {
+        let reminders = lists.settle_reminders(&before);
+        if let Err(e) = save(lists) {
             *lists = before;
-            return Err(format!("saving the lists failed: {e}"));
+            return Err(e);
         }
-        UiHandle.send(UiEvent::Lists(Box::new(lists.clone())));
+        drop(guard);
+        settle(reminders);
     }
     Ok(result)
+}
+
+/// Saves the lists and shows them.
+fn save(lists: &Lists) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(lists).unwrap_or_default();
+    sdcard::data_file(FILE)
+        .and_then(|p| sdcard::write_replacing(&p, &bytes))
+        .map_err(|e| format!("saving the lists failed: {e}"))?;
+    UiHandle.send(UiEvent::Lists(Box::new(lists.clone())));
+    Ok(())
+}
+
+/// Cancels the reminders no item needs and makes the ones items need (outside the lists lock:
+/// the reminders have their own), then records the new ones on their items.
+fn settle(changes: ReminderChanges) {
+    for id in changes.cancel {
+        crate::reminders::cancel_id(id);
+    }
+    let mut made = Vec::new();
+    for (list, id, text, due) in changes.wanted {
+        match crate::reminders::set_due(&text, due) {
+            Ok(Some(reminder)) => made.push((list, id, text, reminder)),
+            Ok(None) => {}
+            Err(e) => log::info!("no reminder for \"{text}\" (due {due}): {e}"),
+        }
+    }
+    if made.is_empty() {
+        return;
+    }
+    let mut guard = LISTS.lock().expect("lists");
+    let Some(lists) = guard.as_mut() else { return };
+    for (list, id, text, reminder) in made {
+        // The same item still (another change may have come in between).
+        let same = lists.list_at(list).and_then(|l| l.items.iter().find(|it| it.id == id)).is_some_and(|it| it.text == text);
+        if same {
+            lists.set_reminder(list, id, Some(reminder));
+        } else {
+            crate::reminders::cancel_id(reminder);
+        }
+    }
+    if let Err(e) = save(lists) {
+        log::warn!("{e}");
+    }
 }

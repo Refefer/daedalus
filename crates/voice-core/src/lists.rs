@@ -4,8 +4,16 @@
 //! Lists are found by name loosely ("todo", "to-do list" and "To-dos" are the same list), items
 //! by id or by their text (exactly, else the one item containing the words); an ambiguous name
 //! is an error that lists the candidates, so the agent can ask.
+//!
+//! An item may have a due date; the firmware keeps a reminder for it (at 9:00 that day) in step
+//! with the lists through [`Lists::settle_reminders`].
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+
+use crate::prompt::WEEKDAYS;
+use crate::reminders::LocalDate;
 
 pub const MAX_LISTS: usize = 20;
 pub const MAX_ITEMS: usize = 100;
@@ -18,6 +26,27 @@ pub struct Item {
     pub text: String,
     #[serde(default)]
     pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<LocalDate>,
+    /// The reminder kept for the due date (its id in the reminders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<u32>,
+}
+
+/// An item to add: its text, and when it's due.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewItem {
+    pub text: String,
+    pub due: Option<LocalDate>,
+}
+
+/// What a change to the lists means for the due-date reminders (see [`Lists::settle_reminders`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReminderChanges {
+    /// Reminders no item needs any more.
+    pub cancel: Vec<u32>,
+    /// Items that need one: list position, item id, the item's text, the due date.
+    pub wanted: Vec<(usize, u32, String, LocalDate)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +100,9 @@ impl List {
         }
         for item in &self.items {
             out.push_str(&format!("\n#{} [{}] {}", item.id, if item.done { "x" } else { " " }, item.text));
+            if let Some(due) = item.due {
+                out.push_str(&format!(" (due {} {due})", WEEKDAYS[usize::from(due.weekday())]));
+            }
         }
         out
     }
@@ -155,11 +187,17 @@ impl Lists {
     /// Adds items to the list (made if needed), skipping ones already on it and not done.
     /// Returns the list's name and how many were added.
     pub fn add_items(&mut self, name: &str, texts: &[String]) -> Result<(String, usize), String> {
+        let items: Vec<NewItem> = texts.iter().map(|text| NewItem { text: text.clone(), due: None }).collect();
+        self.add_entries(name, &items)
+    }
+
+    /// As [`add_items`](Self::add_items), with due dates.
+    pub fn add_entries(&mut self, name: &str, items: &[NewItem]) -> Result<(String, usize), String> {
         let index = self.create(name)?;
         let list = &mut self.lists[index];
         let mut added = 0;
-        for text in texts {
-            let Some(text) = clean(text, MAX_TEXT) else { continue };
+        for item in items {
+            let Some(text) = clean(&item.text, MAX_TEXT) else { continue };
             if list.items.iter().any(|it| !it.done && it.text.eq_ignore_ascii_case(&text)) {
                 continue;
             }
@@ -167,7 +205,7 @@ impl Lists {
                 return Err(format!("\"{}\" is full ({MAX_ITEMS} items); {added} added", list.name));
             }
             list.next_id += 1;
-            list.items.push(Item { id: list.next_id, text, done: false });
+            list.items.push(Item { id: list.next_id, text, done: false, due: item.due, reminder: None });
             added += 1;
         }
         Ok((list.name.clone(), added))
@@ -184,6 +222,16 @@ impl Lists {
 
     pub fn set_done(&mut self, name: &str, item: &str, done: bool) -> Result<Item, String> {
         self.change(name, item, |it| it.done = done)
+    }
+
+    /// Sets or clears the item's due date (its reminder then goes; see `settle_reminders`).
+    pub fn set_due(&mut self, name: &str, item: &str, due: Option<LocalDate>) -> Result<Item, String> {
+        self.change(name, item, |it| {
+            if it.due != due {
+                it.due = due;
+                it.reminder = None;
+            }
+        })
     }
 
     pub fn edit(&mut self, name: &str, item: &str, text: &str) -> Result<Item, String> {
@@ -243,6 +291,38 @@ impl Lists {
         self.lists.get_mut(list)?.items.iter_mut().find(|it| it.id == id)
     }
 
+    /// After a change from `before`: the reminders to cancel (any held before that no open item
+    /// with a due date still holds; their ids are cleared from the items) and the open items with
+    /// a due date that need one (give them theirs with [`set_reminder`](Self::set_reminder)).
+    pub fn settle_reminders(&mut self, before: &Lists) -> ReminderChanges {
+        let held = |it: &Item| !it.done && it.due.is_some();
+        let kept: BTreeSet<u32> = self.items().filter(|it| held(it)).filter_map(|it| it.reminder).collect();
+        let mut cancel: BTreeSet<u32> =
+            before.items().filter_map(|it| it.reminder).filter(|r| !kept.contains(r)).collect();
+        let mut wanted = Vec::new();
+        for (l, list) in self.lists.iter_mut().enumerate() {
+            for it in &mut list.items {
+                if !held(it) {
+                    cancel.extend(it.reminder.take());
+                } else if it.reminder.is_none() {
+                    wanted.push((l, it.id, it.text.clone(), it.due.expect("held")));
+                }
+            }
+        }
+        ReminderChanges { cancel: cancel.into_iter().collect(), wanted }
+    }
+
+    /// Records the reminder made for an item.
+    pub fn set_reminder(&mut self, list: usize, id: u32, reminder: Option<u32>) {
+        if let Some(it) = self.item_at(list, id) {
+            it.reminder = reminder;
+        }
+    }
+
+    fn items(&self) -> impl Iterator<Item = &Item> {
+        self.lists.iter().flat_map(|l| l.items.iter())
+    }
+
     /// One line per list: name and what's left to do.
     pub fn summary(&self) -> String {
         if self.lists.is_empty() {
@@ -293,6 +373,52 @@ mod tests {
         assert!(lists.set_done_at(0, 4, true) && !lists.set_done_at(0, 99, true) && !lists.set_done_at(5, 4, true));
         assert!(lists.edit_at(0, 4, "renamed") && !lists.edit_at(0, 4, "   "));
         assert!(lists.remove_at(0, 4) && !lists.remove_at(0, 4));
+    }
+
+    #[test]
+    fn due_dates_and_their_reminders() {
+        let day = |text: &str| LocalDate::parse(text);
+        let mut lists = Lists::default();
+        let items = [
+            NewItem { text: "Send the deck (Sam)".into(), due: day("2026-11-06") },
+            NewItem { text: "Book the room".into(), due: None },
+        ];
+        assert_eq!(lists.add_entries("To-do", &items).unwrap(), ("To-do".into(), 2));
+        assert_eq!(
+            lists.get("todo").unwrap().to_text(),
+            "\"To-do\" (2 of 2 to do)\n#1 [ ] Send the deck (Sam) (due Friday 2026-11-06)\n#2 [ ] Book the room"
+        );
+        // A new due date wants a reminder; give it one.
+        let before = Lists::default();
+        let changes = lists.settle_reminders(&before);
+        assert_eq!(changes, ReminderChanges { cancel: vec![], wanted: vec![(0, 1, "Send the deck (Sam)".into(), day("2026-11-06").unwrap())] });
+        lists.set_reminder(0, 1, Some(7));
+        // Nothing changed: nothing to do.
+        let before = lists.clone();
+        assert_eq!(lists.settle_reminders(&before), ReminderChanges::default());
+        // Done: the reminder goes, and the item lets go of it.
+        let before = lists.clone();
+        lists.set_done("todo", "deck", true).unwrap();
+        assert_eq!(lists.settle_reminders(&before).cancel, vec![7]);
+        assert_eq!(lists.get("todo").unwrap().items[0].reminder, None);
+        // Open again: it wants a new one.
+        let before = lists.clone();
+        lists.set_done("todo", "deck", false).unwrap();
+        assert_eq!(lists.settle_reminders(&before).wanted.len(), 1);
+        lists.set_reminder(0, 1, Some(8));
+        // A new date: the old reminder goes and a new one is wanted.
+        let before = lists.clone();
+        lists.set_due("todo", "deck", day("2026-11-09")).unwrap();
+        let changes = lists.settle_reminders(&before);
+        assert_eq!((changes.cancel, changes.wanted.len()), (vec![8], 1));
+        lists.set_reminder(0, 1, Some(9));
+        // Removed (or its list deleted): the reminder goes.
+        let before = lists.clone();
+        lists.remove("todo", "deck").unwrap();
+        assert_eq!(lists.settle_reminders(&before), ReminderChanges { cancel: vec![9], wanted: vec![] });
+        // Lists from before due dates still load.
+        let old: Lists = serde_json::from_str(r#"{"lists":[{"name":"todo","items":[{"id":1,"text":"a"}],"next_id":1}]}"#).unwrap();
+        assert_eq!(old.get("todo").unwrap().items[0].due, None);
     }
 
     #[test]

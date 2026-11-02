@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use voice_core::display_text::sanitize;
 use voice_core::live::Placement;
+use voice_core::reminders::LocalDate;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
@@ -604,6 +605,12 @@ impl App {
         })
     }
 
+    /// Today's date, once the clock is set.
+    fn today(&self) -> Option<LocalDate> {
+        let t = self.backend.local_time()?;
+        LocalDate::new(u16::try_from(t.year).ok()?, t.month, t.day)
+    }
+
     /// Fills the notes screen from the current notes and section.
     fn render_notes(&self) {
         let model = self.window.global::<NotesModel>();
@@ -639,6 +646,7 @@ impl App {
                 &self.live_rows.borrow(),
                 &mut self.lists_section.borrow_mut(),
                 self.lists_loaded.get(),
+                self.today(),
             );
             model.set_sections(ModelRc::new(VecModel::from(r.sections)));
             model.set_selected(r.selected);

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
-use voice_core::reminders::{LocalDateTime, Reminder, Reminders, Repeat};
+use voice_core::reminders::{LocalDate, LocalDateTime, Reminder, Reminders, Repeat};
 use w7c_ui::{ReminderRow, Speaker, UiEvent, UiHandle};
 
 use crate::audio::{Player, clips};
@@ -110,6 +110,24 @@ pub fn set(label: &str, at: &str, repeat: &str) -> Result<String, String> {
     let repeat = Repeat::parse(repeat).ok_or("repeat must be once, daily, weekdays or weekly")?;
     with(|r| match r.add(label, at, repeat, now) {
         Ok(added) => (Ok(added.describe(clock_24h(), now.year())), true),
+        Err(e) => (Err(e), false),
+    })?
+}
+
+/// When a list item's due-date reminder sounds.
+const DUE_AT: (u8, u8) = (9, 0);
+
+/// Sets the reminder for a list item due on `due` ("Due: <text>" at 9:00 that day); its id.
+/// `Ok(None)` when 9:00 that day has already passed (the list shows it as due or overdue).
+pub fn set_due(text: &str, due: LocalDate) -> Result<Option<u32>, String> {
+    let now = now().ok_or("the clock isn't set yet")?;
+    let at = due.at(DUE_AT.0, DUE_AT.1).ok_or("no such time")?;
+    if at <= now {
+        return Ok(None);
+    }
+    let label: String = format!("Due: {}", text.split_whitespace().collect::<Vec<_>>().join(" ")).chars().take(60).collect();
+    with(|r| match r.add(&label, at, Repeat::Once, now) {
+        Ok(added) => (Ok(Some(added.id)), true),
         Err(e) => (Err(e), false),
     })?
 }

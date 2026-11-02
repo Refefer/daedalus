@@ -3,6 +3,8 @@
 use serde_json::{Map, Value, json};
 use voice_core::capture::SessionKind;
 use voice_core::chat::function_tool;
+use voice_core::lists::NewItem;
+use voice_core::reminders::LocalDate;
 use voice_core::scene::{self, Keep, Scene};
 use voice_core::settings::{Percent, Theme};
 use w7c_ui::{Speaker, UiEvent};
@@ -283,10 +285,19 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         function_tool(
             "list_add",
             "Add items to a list, making the list if there isn't one by that name. Items already on it are skipped. \
-             \"Add milk and eggs to groceries\": {\"name\": \"Groceries\", \"items\": [\"Milk\", \"Eggs\"]}.",
+             \"Add milk and eggs to groceries\": {\"name\": \"Groceries\", \"items\": [\"Milk\", \"Eggs\"]}. An \
+             item can have a due date, when one was said; work the date out from today's (\"send the report by \
+             Friday\": {\"name\": \"To-do\", \"items\": [{\"text\": \"Send the report\", \"due\": \"2026-11-06\"}]}, \
+             if today is Monday 2026-11-02). The device reminds the user at 9:00 on the due date.",
             json!({
                 "type": "object",
-                "properties": { "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." }, "items": { "type": "array", "items": { "type": "string" } } },
+                "properties": {
+                    "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." },
+                    "items": { "type": "array", "items": { "anyOf": [
+                        { "type": "string" },
+                        { "type": "object", "properties": { "text": { "type": "string" }, "due": { "type": "string", "description": "YYYY-MM-DD" } }, "required": ["text"] },
+                    ] } },
+                },
                 "required": ["name", "items"],
             }),
         ),
@@ -302,11 +313,18 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         ),
         function_tool(
             "list_edit",
-            "Change a list item's text.",
+            "Change a list item's text, or its due date (\"the deck is due Thursday instead\": {\"name\": \"To-do\", \
+             \"item\": \"deck\", \"due\": \"2026-11-05\"}; \"\" clears it). The reminder at 9:00 on the due date \
+             follows.",
             json!({
                 "type": "object",
-                "properties": { "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." }, "item": { "type": "string", "description": "The item: its #id from list_show, or its text or a few of its words." }, "text": { "type": "string" } },
-                "required": ["name", "item", "text"],
+                "properties": {
+                    "name": { "type": "string", "description": "The list's name, e.g. \"Groceries\" or \"To-do\"." },
+                    "item": { "type": "string", "description": "The item: its #id from list_show, or its text or a few of its words." },
+                    "text": { "type": "string", "description": "The new text." },
+                    "due": { "type": "string", "description": "The new due date, YYYY-MM-DD, or \"\" for none." },
+                },
+                "required": ["name", "item"],
             }),
         ),
         function_tool(
@@ -642,13 +660,21 @@ impl Agent {
                 Ok(Err(e)) | Err(e) => ToolResult::error(e),
             },
             "list_add" => {
-                let items: Vec<String> = match args.get("items") {
-                    Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-                    Some(Value::String(one)) => vec![one.clone()],
-                    _ => Vec::new(),
+                let items: Result<Vec<NewItem>, String> = match args.get("items") {
+                    Some(Value::Array(items)) => items.iter().map(new_item).collect(),
+                    Some(one) => new_item(one).map(|item| vec![item]),
+                    None => Ok(Vec::new()),
                 };
+                let items = match items {
+                    Ok(items) => items,
+                    Err(e) => return ToolResult::error(e),
+                };
+                let due = items.iter().filter(|it| it.due.is_some()).count();
                 let name = text("name").unwrap_or("");
-                match crate::lists::change(|l| l.add_items(name, &items)) {
+                match crate::lists::change(|l| l.add_entries(name, &items)) {
+                    Ok((list, added)) if due > 0 => ToolResult::ok(format!(
+                        "added {added} items to \"{list}\" ({due} with a due date; a reminder sounds at 9:00 that day)"
+                    )),
                     Ok((list, added)) => ToolResult::ok(format!("added {added} items to \"{list}\"")),
                     Err(e) => ToolResult::error(e),
                 }
@@ -662,9 +688,34 @@ impl Agent {
                 }
             }
             "list_edit" => {
-                let (name, item, new) = (text("name").unwrap_or(""), text("item").unwrap_or(""), text("text").unwrap_or(""));
-                match crate::lists::change(|l| l.edit(name, item, new)) {
-                    Ok(it) => ToolResult::ok(format!("item #{} now reads \"{}\"", it.id, it.text)),
+                let (name, item) = (text("name").unwrap_or(""), text("item").unwrap_or(""));
+                let due = match args.get("due").and_then(Value::as_str).map(str::trim) {
+                    None => None,
+                    Some("") => Some(None),
+                    Some(date) => match LocalDate::parse(date) {
+                        Some(date) => Some(Some(date)),
+                        None => return ToolResult::error(format!("due must be a date like 2026-11-06, not {date:?}")),
+                    },
+                };
+                let new_text = text("text");
+                if new_text.is_none() && due.is_none() {
+                    return ToolResult::error("give the new text, or the new due date");
+                }
+                let changed = crate::lists::change(|l| {
+                    let mut it = match new_text {
+                        Some(new) => l.edit(name, item, new)?,
+                        None => l.get(name)?.items[l.get(name)?.find(item)?].clone(),
+                    };
+                    if let Some(due) = due {
+                        it = l.set_due(name, &format!("#{}", it.id), due)?;
+                    }
+                    Ok(it)
+                });
+                match changed {
+                    Ok(it) => {
+                        let due = it.due.map_or_else(|| "no due date".to_owned(), |d| format!("due {d}, with a reminder at 9:00 that day"));
+                        ToolResult::ok(format!("item #{} reads \"{}\", {due}", it.id, it.text))
+                    }
                     Err(e) => ToolResult::error(e),
                 }
             }
@@ -1031,5 +1082,21 @@ fn with_notes(done: &str, notes: &[String]) -> String {
         done.to_owned()
     } else {
         format!("{done}. Note: {}.", notes.join("; "))
+    }
+}
+
+/// A `list_add` item: its text, or `{"text", "due": "YYYY-MM-DD"}`.
+fn new_item(value: &Value) -> Result<NewItem, String> {
+    match value {
+        Value::String(text) => Ok(NewItem { text: text.clone(), due: None }),
+        Value::Object(o) => {
+            let text = o.get("text").and_then(Value::as_str).ok_or("each item needs its text")?.to_owned();
+            let due = match o.get("due").and_then(Value::as_str).map(str::trim) {
+                None | Some("") => None,
+                Some(date) => Some(LocalDate::parse(date).ok_or_else(|| format!("due must be a date like 2026-11-06, not {date:?}"))?),
+            };
+            Ok(NewItem { text, due })
+        }
+        other => Err(format!("an item is its text or {{\"text\", \"due\"}}, not {other}")),
     }
 }

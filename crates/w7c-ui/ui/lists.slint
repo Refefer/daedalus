@@ -18,6 +18,10 @@ export struct ListRow {
     id: int,
     text: string,
     done: bool,
+    // "due Fri Nov 6", "due today"; empty without a due date.
+    due: string,
+    // Due before today and not done.
+    overdue: bool,
 }
 
 export struct ReminderEntry {
@@ -69,7 +73,8 @@ component ItemRow inherits Rectangle {
     // A long press opened the editor; the release isn't a tap.
     property <bool> fired;
 
-    height: max(56px, body.height + 20px);
+    property <length> due-height: root.item.due != "" ? due.height + 2px : 0px;
+    height: max(56px, body.height + due-height + 20px);
     background: touch.pressed ? Theme.surface-high : transparent;
     Image {
         x: 16px;
@@ -83,12 +88,23 @@ component ItemRow inherits Rectangle {
     // Sized by hand: a layout would measure wrapped text at its unwrapped width.
     body := Text {
         x: 56px;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height - root.due-height) / 2;
         width: parent.width - self.x - 56px;
         text: root.item.text;
         font-size: 18px;
         color: root.item.done ? Theme.text-faint : Theme.text;
         wrap: word-wrap;
+    }
+
+    due := Text {
+        x: body.x;
+        y: body.y + body.height + 2px;
+        width: body.width;
+        visible: root.item.due != "";
+        text: root.item.due;
+        font-size: 14px;
+        font-weight: root.item.overdue ? 700 : 400;
+        color: root.item.overdue ? Theme.danger : Theme.text-dim;
     }
 
     touch := TouchArea {

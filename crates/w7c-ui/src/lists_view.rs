@@ -2,7 +2,8 @@
 //! and the items of the list picked, the reminders, or the live programs.
 
 use voice_core::display_text::sanitize;
-use voice_core::lists::Lists;
+use voice_core::lists::{Item, Lists};
+use voice_core::reminders::LocalDate;
 
 use crate::events::{LiveRow, ReminderRow};
 use crate::{ListRow, ListSection, LiveEntry, ReminderEntry};
@@ -47,7 +48,25 @@ pub struct Rendered {
 
 /// `shown` is the section shown; a list that no longer exists falls back to the first.
 /// `available`: a memory card is in.
-pub fn render(lists: &Lists, reminders: &[ReminderRow], live: &[LiveRow], shown: &mut Section, available: bool) -> Rendered {
+/// An item as the screen shows it: with "due Fri Nov 6" (relative to `today`, once the clock is
+/// set), marked overdue when it's past and not done.
+fn item_row(it: &Item, today: Option<LocalDate>) -> ListRow {
+    let (due, overdue) = match (it.due, today) {
+        (Some(due), Some(today)) => (format!("due {}", due.describe(today)), !it.done && due < today),
+        (Some(due), None) => (format!("due {due}"), false),
+        (None, _) => (String::new(), false),
+    };
+    ListRow { id: it.id as i32, text: text(&it.text), done: it.done, due: due.into(), overdue }
+}
+
+pub fn render(
+    lists: &Lists,
+    reminders: &[ReminderRow],
+    live: &[LiveRow],
+    shown: &mut Section,
+    available: bool,
+    today: Option<LocalDate>,
+) -> Rendered {
     let mut sections: Vec<ListSection> = lists
         .iter()
         .map(|l| {
@@ -93,7 +112,7 @@ pub fn render(lists: &Lists, reminders: &[ReminderRow], live: &[LiveRow], shown:
     };
     let items: Vec<ListRow> = index
         .and_then(|i| lists.list_at(i))
-        .map(|l| l.items.iter().map(|it| ListRow { id: it.id as i32, text: text(&it.text), done: it.done }).collect())
+        .map(|l| l.items.iter().map(|it| item_row(it, today)).collect())
         .unwrap_or_default();
     let rows: Vec<ReminderEntry> =
         reminders.iter().map(|r| ReminderEntry { id: r.id as i32, label: text(&r.label), when: text(&r.when) }).collect();
@@ -137,7 +156,7 @@ mod tests {
     fn picks_a_list_the_reminders_or_the_live_programs() {
         let mut lists = Lists::default();
         let mut shown = Section::First;
-        let r = render(&lists, &[], &[], &mut shown, true);
+        let r = render(&lists, &[], &[], &mut shown, true, None);
         assert_eq!((r.kind, &shown), (1, &Section::Reminders), "no lists: the reminders");
         assert_eq!(r.sections.len(), 2);
         assert!(r.message.starts_with("No reminders"));
@@ -146,34 +165,52 @@ mod tests {
         lists.add_items("To-do", &["call Jessie".into()]).unwrap();
         lists.set_done("groceries", "eggs", true).unwrap();
         let mut shown = Section::List("todo".into());
-        let r = render(&lists, &[], &[], &mut shown, true);
+        let r = render(&lists, &[], &[], &mut shown, true, None);
         assert_eq!((r.selected, &shown), (1, &Section::List("To-do".into())));
         assert_eq!(r.items.len(), 1);
         assert_eq!(r.sections[0].detail, "1 to do");
         lists.delete_list("to-do").unwrap();
-        let r = render(&lists, &[], &[], &mut shown, true);
+        let r = render(&lists, &[], &[], &mut shown, true, None);
         assert_eq!((r.selected, &shown), (0, &Section::List("Groceries".into())), "gone: the first list");
         assert!(r.items[1].done);
 
         let row = ReminderRow { id: 7, label: "Call Jessie".into(), when: "Monday".into() };
         let mut shown = section_at(&lists, 1);
-        let r = render(&lists, &[row], &[], &mut shown, true);
+        let r = render(&lists, &[row], &[], &mut shown, true, None);
         assert_eq!((r.kind, r.selected, r.reminders[0].id), (1, 1, 7));
         assert!(r.message.is_empty());
 
         let live = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: true };
         let mut shown = section_at(&lists, 2);
-        let r = render(&lists, &[], &[live], &mut shown, true);
+        let r = render(&lists, &[], &[live], &mut shown, true, None);
         assert_eq!((r.kind, r.selected, r.live.len()), (2, 2, 1));
         assert_eq!(r.sections[2].detail, "1 need attention");
         let paused = LiveRow { id: "clock".into(), name: "Clock".into(), detail: "Every 1 min".into(), enabled: false, failing: false };
         let fine = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: false };
-        let r = render(&lists, &[], &[paused.clone()], &mut Section::Live, true);
+        let r = render(&lists, &[], &[paused.clone()], &mut Section::Live, true, None);
         assert_eq!(r.sections[2].detail, "1 paused");
-        let r = render(&lists, &[], &[paused, fine], &mut Section::Live, true);
+        let r = render(&lists, &[], &[paused, fine], &mut Section::Live, true, None);
         assert_eq!(r.sections[2].detail, "1 running, 1 paused");
-        let r = render(&lists, &[], &[], &mut Section::Live, true);
+        let r = render(&lists, &[], &[], &mut Section::Live, true, None);
         assert!(r.message.starts_with("No live programs"));
-        assert!(render(&lists, &[], &[], &mut Section::First, false).message.contains("memory card"));
+        assert!(render(&lists, &[], &[], &mut Section::First, false, None).message.contains("memory card"));
+    }
+
+    #[test]
+    fn items_show_their_due_dates() {
+        let day = |text: &str| LocalDate::parse(text);
+        let mut lists = Lists::default();
+        let items = [
+            voice_core::lists::NewItem { text: "Send the deck".into(), due: day("2026-11-06") },
+            voice_core::lists::NewItem { text: "File expenses".into(), due: day("2026-10-30") },
+            voice_core::lists::NewItem { text: "Book the room".into(), due: None },
+        ];
+        lists.add_entries("To-do", &items).unwrap();
+        let mut shown = Section::First;
+        let r = render(&lists, &[], &[], &mut shown, true, day("2026-11-02"));
+        let due: Vec<(String, bool)> = r.items.iter().map(|i| (i.due.to_string(), i.overdue)).collect();
+        assert_eq!(due, vec![("due Fri Nov 6".into(), false), ("due Fri Oct 30".into(), true), (String::new(), false)]);
+        let r = render(&lists, &[], &[], &mut shown, true, None);
+        assert_eq!(r.items[0].due, "due 2026-11-06", "before the clock is set");
     }
 }

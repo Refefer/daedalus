@@ -165,7 +165,12 @@ speak the text for its own microphone to hear, which tests recordings and the no
   to-do list?" (`lists_get`, `list_show`, `list_add`, `list_check`, `list_edit`, `list_remove`,
   `list_delete`), or the lists button: tap an item to check it off, ✕ to remove it, hold it to
   edit it on the on-screen keyboard; Add item / New list — tap to say it (one phrase, no model,
-  nothing spoken), hold to type it. Kept in `/sdcard/w7c/lists.json`.
+  nothing spoken), hold to type it. Kept in `/sdcard/w7c/lists.json`. An item can have a due
+  date ("add send the report to my to-do list, due Friday"; `list_edit` changes or clears it):
+  the screen shows it under the item ("due Fri Nov 6", red once overdue), and a reminder
+  ("Due: …") goes off at 9:00 that day. The reminder is kept in step with the item: done,
+  removed or given another date, the old one is cancelled (`src/lists.rs`, every change goes
+  through `change`); none is made once 9:00 that day has passed.
 - **Reminders:** "Computer, remind me Monday at 9 to call Jessie" or "every weekday at 9:30"
   (`reminder_set`, `reminder_list`, `reminder_cancel`). They survive restarts
   (`/sdcard/w7c/reminders.json`), sound the alarm and wake the screen when due, and show under

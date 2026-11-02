@@ -154,6 +154,95 @@ impl From<LocalDateTime> for String {
     }
 }
 
+/// A local date (a list item's due date). Ordered chronologically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LocalDate {
+    year: u16,
+    month: u8,
+    day: u8,
+}
+
+impl LocalDate {
+    /// `None` unless it's a real date (years 2000–2199).
+    pub fn new(year: u16, month: u8, day: u8) -> Option<Self> {
+        LocalDateTime::new(year, month, day, 0, 0).map(LocalDateTime::date)
+    }
+
+    /// `"2026-11-06"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.trim().split('-').map(|p| p.parse::<u16>().ok());
+        let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+        if parts.next().is_some() {
+            return None;
+        }
+        Self::new(year, u8::try_from(month).ok()?, u8::try_from(day).ok()?)
+    }
+
+    fn days(self) -> i64 {
+        days_from_civil(i64::from(self.year), self.month, self.day)
+    }
+
+    /// 0 = Sunday.
+    pub fn weekday(self) -> u8 {
+        (self.days() + 4).rem_euclid(7) as u8
+    }
+
+    /// Days from `today` to this (negative when it has passed).
+    pub fn days_from(self, today: LocalDate) -> i64 {
+        self.days() - today.days()
+    }
+
+    /// The time `hour:minute` on this day.
+    pub fn at(self, hour: u8, minute: u8) -> Option<LocalDateTime> {
+        LocalDateTime::new(self.year, self.month, self.day, hour, minute)
+    }
+
+    /// "today", "tomorrow", "yesterday", or "Fri Nov 6" (", 2027" when it isn't this year).
+    pub fn describe(self, today: LocalDate) -> String {
+        match self.days_from(today) {
+            0 => return "today".into(),
+            1 => return "tomorrow".into(),
+            -1 => return "yesterday".into(),
+            _ => {}
+        }
+        let weekday = &WEEKDAYS[usize::from(self.weekday())][..3];
+        let month = &MONTHS[usize::from(self.month - 1)][..3];
+        let year = if self.year == today.year { String::new() } else { format!(", {}", self.year) };
+        format!("{weekday} {month} {}{year}", self.day)
+    }
+
+    pub fn year(self) -> u16 {
+        self.year
+    }
+}
+
+impl LocalDateTime {
+    /// The day it falls on.
+    pub fn date(self) -> LocalDate {
+        LocalDate { year: self.year, month: self.month, day: self.day }
+    }
+}
+
+impl fmt::Display for LocalDate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+impl TryFrom<String> for LocalDate {
+    type Error = String;
+    fn try_from(text: String) -> Result<Self, String> {
+        Self::parse(&text).ok_or_else(|| format!("{text:?} isn't a date like 2026-11-06"))
+    }
+}
+
+impl From<LocalDate> for String {
+    fn from(d: LocalDate) -> String {
+        d.to_string()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Repeat {
@@ -382,6 +471,28 @@ mod tests {
         assert_eq!(at("2026-11-02 09:00").describe(true, 2026), "Monday, November 2 at 9:00");
         assert_eq!(at("2027-01-04 15:05").describe(false, 2026), "Monday, January 4, 2027 at 3:05 PM");
         assert_eq!(serde_json::to_string(&at("2026-11-02 09:00")).unwrap(), "\"2026-11-02 09:00\"");
+    }
+
+    #[test]
+    fn days_parse_and_read_relative_to_today() {
+        let day = |text: &str| LocalDate::parse(text).unwrap();
+        let today = day("2026-11-02");
+        assert_eq!(day(" 2026-11-06 ").to_string(), "2026-11-06");
+        assert!(LocalDate::parse("2026-02-29").is_none());
+        assert!(LocalDate::parse("2026-11-06 09:00").is_none());
+        assert!(LocalDate::parse("Friday").is_none());
+        assert_eq!(at("2026-11-02 23:59").date(), today);
+        assert_eq!(day("2026-11-06").weekday(), 5);
+        assert_eq!(day("2026-11-06").days_from(today), 4);
+        assert_eq!(day("2026-11-06").at(9, 0), Some(at("2026-11-06 09:00")));
+        assert_eq!(today.describe(today), "today");
+        assert_eq!(day("2026-11-03").describe(today), "tomorrow");
+        assert_eq!(day("2026-11-01").describe(today), "yesterday");
+        assert_eq!(day("2026-11-06").describe(today), "Fri Nov 6");
+        assert_eq!(day("2027-01-04").describe(today), "Mon Jan 4, 2027");
+        assert_eq!(serde_json::to_string(&today).unwrap(), "\"2026-11-02\"");
+        assert_eq!(serde_json::from_str::<LocalDate>("\"2026-11-06\"").unwrap(), day("2026-11-06"));
+        assert!(serde_json::from_str::<LocalDate>("\"next Friday\"").is_err());
     }
 
     #[test]
