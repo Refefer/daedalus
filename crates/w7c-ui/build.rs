@@ -22,8 +22,16 @@ fn main() {
     )
     .expect("writing glyphs.slint");
 
-    // SAFETY: build scripts are single-threaded; slint-build reads this in-process.
-    unsafe { std::env::set_var("SLINT_FONT_SIZES", FONT_SIZES) };
+    // The bundled Noto Sans is the default font. Named here rather than per window, Slint embeds
+    // it once; otherwise each exported window (the probes too) gets its own copy of whatever
+    // sans-serif the build machine has (1.5 MB each).
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let regular = manifest.join("ui/fonts/NotoSans-Regular.ttf").canonicalize().expect("the bundled font");
+    // SAFETY: build scripts are single-threaded; slint-build reads these in-process.
+    unsafe {
+        std::env::set_var("SLINT_FONT_SIZES", FONT_SIZES);
+        std::env::set_var("SLINT_DEFAULT_FONT", regular);
+    }
     let config = slint_build::CompilerConfiguration::new()
         .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer)
         .with_style("fluent".into())

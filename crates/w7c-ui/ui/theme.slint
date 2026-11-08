@@ -2,6 +2,9 @@
 // Font sizes must stay in sync with FONT_SIZES in build.rs: the software renderer only has
 // glyphs pre-rendered at those pixel sizes.
 
+// Bold text needs its own face; the regular one is the default font (build.rs).
+import "fonts/NotoSans-Bold.ttf";
+
 export global Theme {
     in-out property <bool> dark: true;
 

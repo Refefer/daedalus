@@ -784,7 +784,8 @@ export component WidgetProbe inherits Window {
 // voice_core::scene::text_width.
 export component TextProbe inherits Window {
     in property <string> text;
-    in property <length> size: 14px;
+    // 18px rather than 14px.
+    in property <bool> large;
     out property <length> natural: label.preferred-width;
     width: 800px;
     height: 100px;
@@ -792,7 +793,7 @@ export component TextProbe inherits Window {
         x: 0;
         y: 0;
         text: root.text;
-        font-size: root.size;
+        font-size: root.large ? 18px : 14px;
     }
 }
 
