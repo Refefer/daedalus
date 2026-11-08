@@ -20,7 +20,7 @@ pub async fn handler(State(state): State<Arc<AppState>>) -> Json<Value> {
         }
     };
     for id in [&gw.cfg.stt_model, &gw.cfg.tts_model] {
-        data.push(json!({ "id": id.as_str(), "object": "model", "created": 0, "owned_by": "xzl" }));
+        data.push(json!({ "id": id.as_str(), "object": "model", "created": 0, "owned_by": "tincan" }));
     }
     Json(json!({ "object": "list", "data": data }))
 }

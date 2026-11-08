@@ -1,7 +1,7 @@
 # Example config file. Every key is optional: values here are layered over the built-in
 # defaults (config.default.toml), and environment variables override both.
-#   docker:  mount as /config.toml and run `xzl --config /config.toml serve`
-#   local:   xzl --config config.toml serve
+#   docker:  mount as /config.toml and run `tincan --config /config.toml serve`
+#   local:   tincan --config config.toml serve
 # Switching a section's `backend` replaces that section entirely, so list all of its keys.
 
 [server]
@@ -43,7 +43,7 @@
 # api_key = ""
 # timeout = "60s"
 
-# Python (image is built with the `python` feature); see python/xzl_example/backends.py:
+# Python (image is built with the `python` feature); see python/tincan_example/backends.py:
 # backend = "python"
 # module = "my_backends"
 # class = "MyStt"

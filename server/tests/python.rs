@@ -1,11 +1,11 @@
-//! The pyo3 bridge, exercised with the reference backends in `python/xzl_example`.
+//! The pyo3 bridge, exercised with the reference backends in `python/tincan_example`.
 #![cfg(feature = "python")]
 
 use std::path::PathBuf;
 
 use serde_json::json;
-use xiaozhi_local_server::config::{SttConfig, TtsConfig};
-use xiaozhi_local_server::{stt, tts};
+use tincan::config::{SttConfig, TtsConfig};
+use tincan::{stt, tts};
 
 fn python_dir() -> String {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python").to_string_lossy().into_owned()
@@ -13,7 +13,7 @@ fn python_dir() -> String {
 
 fn section<T: serde::de::DeserializeOwned>(key: &str, class: &str, options: serde_json::Value) -> T {
     let backend = json!({
-        "backend": "python", "module": "xzl_example.backends", "class": class,
+        "backend": "python", "module": "tincan_example.backends", "class": class,
         "python_path": [python_dir()], "options": options,
     });
     figment::Figment::from(figment::providers::Serialized::default(key, backend)).extract_inner(key).unwrap()
@@ -35,8 +35,8 @@ async fn python_stt_and_tts_run_through_the_engine_host() {
 
 #[tokio::test]
 async fn python_backends_receive_options_and_expose_voices() {
-    use xiaozhi_local_server::stt::TranscribeOptions;
-    use xiaozhi_local_server::tts::{SynthesisOptions, VoiceCatalog, VoiceChoice};
+    use tincan::stt::TranscribeOptions;
+    use tincan::tts::{SynthesisOptions, VoiceCatalog, VoiceChoice};
 
     let stt_cfg: SttConfig = section("stt", "LengthStt", json!({}));
     let host = stt::spawn(&stt_cfg, "/".as_ref(), 1).unwrap();
@@ -51,7 +51,7 @@ async fn python_backends_receive_options_and_expose_voices() {
     // 12 characters at 0.03 s/char = 0.36 s; speed 2 halves it.
     let fast = SynthesisOptions {
         voice: VoiceChoice::Named("high".into()),
-        speed: xiaozhi_local_server::config::Speed::new(2.0),
+        speed: tincan::config::Speed::new(2.0),
     };
     let speech = host.run(move |e| e.synthesize("Hello there.", &fast)).await.unwrap().unwrap();
     assert_eq!(speech.samples.len(), (24_000.0 * 0.36 / 2.0) as usize);

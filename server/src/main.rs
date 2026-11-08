@@ -8,17 +8,17 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use xiaozhi_local_server::audio::STT_RATE;
-use xiaozhi_local_server::audio::resample::resample;
-use xiaozhi_local_server::config::{self, Config, ServerConfig, Speed, SttConfig, TtsConfig};
-use xiaozhi_local_server::stt::TranscribeOptions;
-use xiaozhi_local_server::tts::{SynthesisOptions, VoiceChoice};
-use xiaozhi_local_server::llm::{ChatMessage, LlmClient, Role};
-use xiaozhi_local_server::state::{AppState, Engines};
-use xiaozhi_local_server::{http, stt, tts, vad};
+use tincan::audio::STT_RATE;
+use tincan::audio::resample::resample;
+use tincan::config::{self, Config, ServerConfig, Speed, SttConfig, TtsConfig};
+use tincan::stt::TranscribeOptions;
+use tincan::tts::{SynthesisOptions, VoiceChoice};
+use tincan::llm::{ChatMessage, LlmClient, Role};
+use tincan::state::{AppState, Engines};
+use tincan::{http, stt, tts, vad};
 
 #[derive(Parser)]
-#[command(name = "xzl", version, about = "Local voice server for xiaozhi devices")]
+#[command(name = "tincan", version, about = "TinCan: a local voice server for xiaozhi devices")]
 struct Cli {
     /// TOML file layered over the built-in defaults.
     #[arg(long, short, global = true)]

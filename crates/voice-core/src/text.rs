@@ -1,6 +1,6 @@
 //! Turning a streamed LLM reply into speakable sentences: drop `<think>` blocks, split into
 //! sentences (the first one early, so speech starts sooner), and clean each for speech.
-//! Ported from xzl's `text.rs` (same rules and test cases), without its emoji-to-emotion mapping.
+//! Ported from TinCan's `text.rs` (`server/src/text.rs`) (same rules and test cases), without its emoji-to-emotion mapping.
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";

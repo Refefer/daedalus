@@ -1,4 +1,4 @@
-# Host-buildable crates. The firmware (xtensa `esp` toolchain) and the xzl server are separate
+# Host-buildable crates. The firmware (xtensa `esp` toolchain) and the TinCan server are separate
 # builds with their own lockfiles.
 [workspace]
 resolver = "3"

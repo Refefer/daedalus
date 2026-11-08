@@ -3,11 +3,11 @@
 
 use std::path::PathBuf;
 
-use xiaozhi_local_server::audio::STT_RATE;
-use xiaozhi_local_server::audio::resample::resample;
-use xiaozhi_local_server::config::{Config, defaults, with_override};
-use xiaozhi_local_server::vad::{self, VadEvent};
-use xiaozhi_local_server::{stt, tts};
+use tincan::audio::STT_RATE;
+use tincan::audio::resample::resample;
+use tincan::config::{Config, defaults, with_override};
+use tincan::vad::{self, VadEvent};
+use tincan::{stt, tts};
 
 fn setup() -> (Config, PathBuf) {
     let dir = PathBuf::from(std::env::var("MODELS_DIR").expect("set MODELS_DIR"));
@@ -45,7 +45,7 @@ fn speech_round_trips_through_vad_and_stt() {
 #[tokio::test]
 #[ignore = "needs MODELS_DIR with the default models"]
 async fn gateway_speech_round_trips_with_real_models() {
-    use xiaozhi_local_server::state::{AppState, Engines};
+    use tincan::state::{AppState, Engines};
 
     let (cfg, dir) = setup();
     let engines = Engines {
@@ -56,7 +56,7 @@ async fn gateway_speech_round_trips_with_real_models() {
     let state = AppState::new(cfg.server, cfg.conversation, cfg.llm, cfg.gateway, engines).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, xiaozhi_local_server::http::router(state)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, tincan::http::router(state)).await.unwrap() });
 
     let client = reqwest::Client::new();
     let ogg = client

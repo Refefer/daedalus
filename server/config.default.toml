@@ -1,5 +1,5 @@
 # Built-in defaults (compiled into the binary). Override any key in a config file passed
-# with --config, or with XZL_<SECTION>__<KEY> environment variables.
+# with --config, or with TINCAN_<SECTION>__<KEY> environment variables.
 # The LLM endpoint has no defaults: set LLM_BASE_URL and LLM_MODEL.
 
 [server]

@@ -11,12 +11,12 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 
-use xiaozhi_local_server::config::{Config, defaults, with_override};
-use xiaozhi_local_server::engine::EngineHost;
-use xiaozhi_local_server::state::{AppState, Engines};
-use xiaozhi_local_server::stt::{SpeechToText, TranscribeOptions};
-use xiaozhi_local_server::tts::{Speech, SynthesisOptions, TextToSpeech, VoiceCatalog};
-use xiaozhi_local_server::vad::{Segmenter, VadEvent};
+use tincan::config::{Config, defaults, with_override};
+use tincan::engine::EngineHost;
+use tincan::state::{AppState, Engines};
+use tincan::stt::{SpeechToText, TranscribeOptions};
+use tincan::tts::{Speech, SynthesisOptions, TextToSpeech, VoiceCatalog};
+use tincan::vad::{Segmenter, VadEvent};
 
 pub struct FixedStt;
 impl SpeechToText for FixedStt {
@@ -134,5 +134,5 @@ pub async fn start_server_with(llm_url: String, overrides: &[(&str, Value)], eng
     }
     let cfg: Config = f.extract().unwrap();
     let state = AppState::new(cfg.server, cfg.conversation, cfg.llm, cfg.gateway, engines).await.unwrap();
-    serve(xiaozhi_local_server::http::router(state)).await
+    serve(tincan::http::router(state)).await
 }

@@ -18,21 +18,21 @@ COPY src src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --features python \
- && cp target/release/xzl /usr/local/bin/xzl
+ && cp target/release/tincan /usr/local/bin/tincan
 
 FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl python3 libpython3.11 \
  && rm -rf /var/lib/apt/lists/* \
- && useradd --system --create-home --uid 10001 xzl
+ && useradd --system --create-home --uid 10001 tincan
 COPY --from=models /models /models
-COPY --from=builder /usr/local/bin/xzl /usr/local/bin/xzl
+COPY --from=builder /usr/local/bin/tincan /usr/local/bin/tincan
 COPY python /app/python
-USER xzl
+USER tincan
 ENV RUST_LOG=info
 EXPOSE 8090
-# Assumes the default bind port; adjust if you change XZL_SERVER__BIND.
+# Assumes the default bind port; adjust if you change TINCAN_SERVER__BIND.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=30s \
     CMD curl -fsS http://127.0.0.1:8090/healthz || exit 1
-ENTRYPOINT ["xzl"]
+ENTRYPOINT ["tincan"]
 CMD ["serve"]

@@ -3,7 +3,7 @@ name = "voice-core"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "Pure logic shared by the 7C firmware, its simulator and the xzl gateway: settings, scenes, display text, captive-portal helpers"
+description = "Pure logic shared by the 7C firmware, its simulator and the TinCan gateway: settings, scenes, display text, captive-portal helpers"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -188,7 +188,7 @@ pub enum Phonemizer {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PythonBackend {
-    /// Importable module name, e.g. `xzl_example.backends`.
+    /// Importable module name, e.g. `tincan_example.backends`.
     pub module: NonEmptyString,
     /// Class within the module; instantiated once per worker with `options` as kwargs.
     pub class: NonEmptyString,
@@ -370,14 +370,14 @@ impl<'de> Deserialize<'de> for Workers {
     }
 }
 
-/// Configuration sources, layered: built-in defaults, optional TOML file, `XZL_*` env vars
-/// (`__` nests, e.g. `XZL_TTS__SPEAKER_ID`), then the generic `LLM_*` variables.
+/// Configuration sources, layered: built-in defaults, optional TOML file, `TINCAN_*` env vars
+/// (`__` nests, e.g. `TINCAN_TTS__SPEAKER_ID`), then the generic `LLM_*` variables.
 pub fn figment(file: Option<&Path>) -> Figment {
     let mut user = Figment::new();
     if let Some(path) = file {
         user = user.merge(Toml::file_exact(path));
     }
-    let user = user.merge(Env::prefixed("XZL_").split("__")).merge(
+    let user = user.merge(Env::prefixed("TINCAN_").split("__")).merge(
         Env::raw()
             .only(&["LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"])
             .map(|k| format!("llm.{}", &k.as_str()[4..]).into()),
@@ -450,7 +450,7 @@ mod tests {
             jail.set_env("LLM_BASE_URL", "http://localhost:9/v1");
             jail.set_env("LLM_MODEL", "m");
             jail.set_env("LLM_API_KEY", "");
-            jail.set_env("XZL_TTS__SPEAKER_ID", "7");
+            jail.set_env("TINCAN_TTS__SPEAKER_ID", "7");
             let cfg: Config = figment(None).extract()?;
             assert_eq!(cfg.llm.model.as_str(), "m");
             assert!(cfg.llm.api_key.is_none());

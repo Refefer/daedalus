@@ -209,7 +209,7 @@ impl OggOpusWriter {
         head.push(0); // channel mapping family
         let mut tags = Vec::new();
         tags.extend_from_slice(b"OpusTags");
-        let vendor = b"xzl";
+        let vendor = b"tincan";
         tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
         tags.extend_from_slice(vendor);
         tags.extend_from_slice(&0u32.to_le_bytes()); // no user comments

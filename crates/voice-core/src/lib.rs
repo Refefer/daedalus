@@ -1,4 +1,4 @@
-//! Pure logic shared by the 7C firmware, its desktop simulator and the xzl gateway. Nothing here
+//! Pure logic shared by the 7C firmware, its desktop simulator and the TinCan gateway. Nothing here
 //! touches hardware, Slint or the network, so all of it is tested on the host.
 
 pub mod audio;

@@ -1,12 +1,14 @@
 services:
-  xzl:
+  tincan:
     build: .
-    image: xiaozhi-local-server:latest
+    image: tincan:latest
     # Host networking: devices on the LAN reach the server directly, and the container
     # resolves LAN hostnames through the host's /etc/hosts.
     network_mode: host
     env_file: .env
     restart: unless-stopped
+    # A tiny init as PID 1 reaps finished health-check processes (tincan itself doesn't).
+    init: true
     volumes:
       # Local time for the device clock and the LLM's date/time context.
       - /etc/localtime:/etc/localtime:ro

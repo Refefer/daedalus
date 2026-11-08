@@ -1,12 +1,12 @@
-# xiaozhi-local-server (`xzl`)
+# TinCan (`tincan`)
 
 A small, fully local server for xiaozhi voice devices (built for the Waveshare
 ESP32-S3-Touch-LCD-7C). It replaces the xiaozhi cloud. Speech recognition and synthesis
 run inside the server, and replies come from any OpenAI-compatible chat endpoint you point it at.
 
 ```
-device ──POST /xiaozhi/ota/──▶ xzl: "your WebSocket is ws://<host>/xiaozhi/v1/"
-device ══WebSocket════════════▶ xzl
+device ──POST /xiaozhi/ota/──▶ tincan: "your WebSocket is ws://<host>/xiaozhi/v1/"
+device ══WebSocket════════════▶ tincan
    mic Opus 16 kHz ─▶ decode ─▶ Silero VAD ─▶ utterance ─▶ STT (Parakeet)
                                                              │
                      OpenAI-compatible /chat/completions ◀───┘ (streamed)
@@ -16,8 +16,8 @@ device ══WebSocket════════════▶ xzl
 
 ## How a conversation works
 
-1. **Startup.** At boot the device asks the OTA endpoint for its config. `xzl` answers with only a `websocket` section: no activation, no MQTT, no firmware upgrades.
-2. **Wake.** The wake word (or a tap) opens the WebSocket. `xzl` answers the wake word with a short greeting ("Yes?").
+1. **Startup.** At boot the device asks the OTA endpoint for its config. TinCan answers with only a `websocket` section: no activation, no MQTT, no firmware upgrades.
+2. **Wake.** The wake word (or a tap) opens the WebSocket. TinCan answers the wake word with a short greeting ("Yes?").
 3. **Listening.** The device streams its mic continuously ("realtime" mode). Silero VAD decides when you've finished speaking, after 600 ms of silence by default.
 4. **Responding.**
    - The utterance is transcribed and the transcript is shown on screen.
@@ -35,7 +35,7 @@ History is kept per device in memory: the last 20 exchanges, forgotten after 10 
 ```sh
 cp .env.example .env      # set LLM_BASE_URL and LLM_MODEL
 docker compose build      # first build downloads ~1 GB of models (checksum-verified)
-docker compose run --rm xzl check   # loads models, TTS→STT loopback, probes the LLM
+docker compose run --rm tincan check   # loads models, TTS→STT loopback, probes the LLM
 docker compose up -d
 docker compose logs -f
 ```
@@ -49,7 +49,7 @@ Notes:
 
 ```sh
 ./scripts/fetch-models.sh ./models
-export XZL_SERVER__MODELS_DIR=$PWD/models LLM_BASE_URL=http://localhost:PORT/v1 LLM_MODEL=your-model
+export TINCAN_SERVER__MODELS_DIR=$PWD/models LLM_BASE_URL=http://localhost:PORT/v1 LLM_MODEL=your-model
 cargo run --release -- check
 cargo run --release -- serve
 cargo run --release -- say "Testing one two three" -o /tmp/t.wav   # try voices/speeds
@@ -64,7 +64,7 @@ Settings come from three layers:
 1. Built-in defaults: [`config.default.toml`](config.default.toml).
 2. An optional `--config file.toml`: see [`config.example.toml`](config.example.toml) for every key.
 3. Environment variables:
-   - `XZL_<SECTION>__<KEY>`, for example `XZL_TTS__SPEAKER_ID=5` or `XZL_CONVERSATION__IDLE_TIMEOUT=45s`.
+   - `TINCAN_<SECTION>__<KEY>`, for example `TINCAN_TTS__SPEAKER_ID=5` or `TINCAN_CONVERSATION__IDLE_TIMEOUT=45s`.
    - The LLM settings use the generic `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`.
 
 `LLM_BASE_URL` and `LLM_MODEL` have no defaults. Startup fails with a message naming any missing or invalid key. Paths, ranges (speed, VAD threshold, thread counts) and backend fields are all validated before the server binds its port.
@@ -103,7 +103,7 @@ class MyStt:
 
 class MyTts:
     sample_rate = 24000
-    voices = ["a", "b"]            # optional: lets xzl validate voice names
+    voices = ["a", "b"]            # optional: lets tincan validate voice names
     def __init__(self, **options): ...
     def synthesize(self, text: str, voice=None, speed=None) -> bytes: ...         # mono int16 LE
 ```
@@ -122,11 +122,11 @@ How it runs:
 - **Errors.** Python exceptions are logged with their traceback, and a failed sentence is skipped.
 - **Threading.** Each worker thread owns its own instance.
 - **Dependencies.** The runtime image has a bare `python3`. To use packages such as numpy or a model library, build a derived image that installs them.
-- **Example.** See [`python/xzl_example/backends.py`](python/xzl_example/backends.py).
+- **Example.** See [`python/tincan_example/backends.py`](python/tincan_example/backends.py).
 
 ## OpenAI-compatible gateway (`/v1`)
 
-The same port serves an OpenAI-compatible API. Speech is handled by `xzl`'s own engines, and everything else is proxied to your LLM endpoint. Any OpenAI-compatible client therefore gets speech in and out, even with a text-only local model. This is also the interface the on-device agent (phase 2) will use.
+The same port serves an OpenAI-compatible API. Speech is handled by TinCan's own engines, and everything else is proxied to your LLM endpoint. Any OpenAI-compatible client therefore gets speech in and out, even with a text-only local model. This is also the interface the on-device agent (phase 2) will use.
 
 ```
 client ──▶ http://<host>:8090/v1
@@ -190,7 +190,7 @@ model = "<tts model id>"
 voice = "<default voice>"
 ```
 
-**Auth.** The gateway is open on the LAN by default. Set `XZL_GATEWAY__API_KEY` to require `Authorization: Bearer <key>` on `/v1`. Set `XZL_GATEWAY__ENABLED=false` to turn the gateway off; the device WebSocket path is unaffected either way.
+**Auth.** The gateway is open on the LAN by default. Set `TINCAN_GATEWAY__API_KEY` to require `Authorization: Bearer <key>` on `/v1`. Set `TINCAN_GATEWAY__ENABLED=false` to turn the gateway off; the device WebSocket path is unaffected either way.
 
 **On-device agent.** The Waveshare 7C firmware now runs the agent itself against this gateway; see `xiaozhi-esp32/docs/on-device-agent.md` for the flow, tools and settings. The contract it relies on:
 1. The device cuts each utterance with its own VAD and POSTs it to `/audio/transcriptions` as 16 kHz mono WAV.

@@ -1,6 +1,6 @@
-"""Reference STT/TTS backends for xzl's Python bridge (cargo feature `python`).
+"""Reference STT/TTS backends for TinCan's Python bridge (cargo feature `python`).
 
-A backend is a class. xzl instantiates it once per worker thread with the `options` table
+A backend is a class. TinCan instantiates it once per worker thread with the `options` table
 from the config as keyword arguments, then calls it for every utterance or sentence.
 
 STT contract:
@@ -10,7 +10,7 @@ STT contract:
 
 TTS contract:
     sample_rate: int                      # attribute: rate of the audio synthesize() returns
-    voices: list[str]                     # optional attribute: lets xzl validate voice names
+    voices: list[str]                     # optional attribute: lets TinCan validate voice names
     def synthesize(self, text: str, voice: str = None, speed: float = None) -> bytes
         returns mono signed 16-bit little-endian audio. `voice` and `speed` are passed only
         when a request sets them.

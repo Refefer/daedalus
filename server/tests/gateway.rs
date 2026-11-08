@@ -16,9 +16,9 @@ use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
 
 use common::{fake_engines, serve, sse, start_server, start_server_with, tone};
-use xiaozhi_local_server::audio::container::{decode_upload, wav_bytes};
-use xiaozhi_local_server::config::{RemoteSpeech, RemoteTts, SttConfig, TtsConfig};
-use xiaozhi_local_server::{stt, tts};
+use tincan::audio::container::{decode_upload, wav_bytes};
+use tincan::config::{RemoteSpeech, RemoteTts, SttConfig, TtsConfig};
+use tincan::{stt, tts};
 
 /// Upstream stub that records the Authorization header it receives.
 #[derive(Clone, Default)]
@@ -273,7 +273,7 @@ async fn gateway_can_be_disabled() {
 async fn remote_backends_round_trip_through_another_gateway() {
     let remote = start_server(format!("http://{}/v1", dead_port().await), &[]).await;
     let base_url: url::Url = format!("http://{remote}/v1").parse().unwrap();
-    let model = xiaozhi_local_server::config::NonEmptyString::new("remote-model").unwrap();
+    let model = tincan::config::NonEmptyString::new("remote-model").unwrap();
 
     let stt_cfg = SttConfig::OpenaiCompatible(RemoteSpeech {
         base_url: base_url.clone(),
@@ -288,7 +288,7 @@ async fn remote_backends_round_trip_through_another_gateway() {
     let tts_cfg = TtsConfig::OpenaiCompatible(RemoteTts {
         base_url,
         model,
-        voice: xiaozhi_local_server::config::NonEmptyString::new("af_heart").unwrap(),
+        voice: tincan::config::NonEmptyString::new("af_heart").unwrap(),
         api_key: None,
         timeout: Duration::from_secs(10),
     });
