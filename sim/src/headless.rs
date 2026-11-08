@@ -69,6 +69,63 @@ pub fn screenshots(dir: &Path, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Slint's natural height for each widget (JSON) laid out in a card `span` columns wide.
+pub fn natural_heights(cases: &[(String, u8)]) -> Result<Vec<f32>> {
+    let mut heights = Vec::new();
+    for (json, span) in cases {
+        let widget: voice_core::scene::Widget = serde_json::from_str(json).with_context(|| json.clone())?;
+        let probe = w7c_ui::WidgetProbe::new().map_err(platform)?;
+        probe.set_probe_width(voice_core::scene::content_width(*span) as f32);
+        probe.set_w(w7c_ui::probe_data(&widget, *span));
+        probe.show().map_err(platform)?;
+        heights.push(probe.get_natural());
+        probe.hide().map_err(platform)?;
+    }
+    Ok(heights)
+}
+
+/// Slint's width for each (text, font size) on one line.
+#[cfg(test)]
+pub fn natural_widths(cases: &[(&str, f32)]) -> Result<Vec<f32>> {
+    let mut widths = Vec::new();
+    for (text, size) in cases {
+        let probe = w7c_ui::TextProbe::new().map_err(platform)?;
+        probe.set_text((*text).into());
+        probe.set_size(*size);
+        probe.show().map_err(platform)?;
+        widths.push(probe.get_natural());
+        probe.hide().map_err(platform)?;
+    }
+    Ok(widths)
+}
+
+/// Prints Slint's natural height for every guide example widget at spans 1, 2 and 4.
+pub fn probe() -> Result<()> {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    window.set_size(PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
+    w7c_ui::slint::platform::set_platform(Box::new(Headless { window, now: Rc::new(Cell::new(Duration::ZERO)) }))
+        .map_err(|e| anyhow!("setting the platform: {e:?}"))?;
+    let mut cases = Vec::new();
+    for doc in voice_core::scene::guide::WIDGETS {
+        for example in doc.examples {
+            for span in [1, 2, 4] {
+                cases.push((example.to_string(), span));
+            }
+        }
+    }
+    let extra = std::env::var("W7C_PROBE").unwrap_or_default();
+    for line in extra.lines().filter(|l| !l.trim().is_empty()) {
+        for span in [1, 2, 4] {
+            cases.push((line.to_string(), span));
+        }
+    }
+    let heights = natural_heights(&cases)?;
+    for ((json, span), h) in cases.iter().zip(heights) {
+        println!("{h:6.1}  span {span}  {json}");
+    }
+    Ok(())
+}
+
 /// Draws a scene (JSON, shown as a live home screen) `frames` times, whole, line by line as the
 /// device does, and prints the time per frame: a quick way to compare what layouts cost to draw
 /// (host times are much shorter than the device's, but follow the same code).
@@ -144,5 +201,72 @@ mod tests {
             assert!(std::fs::metadata(&png).unwrap().len() > 1000, "{name}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+        widgets_are_as_tall_as_the_layout_says();
+        text_is_as_wide_as_the_layout_says();
+    }
+
+    /// The scene layout's text widths (axis columns, x labels, legends, chips) against Slint's.
+    fn text_is_as_wide_as_the_layout_says() {
+        let cases: Vec<(&str, f32)> = [
+            "0", "100", "-40°", "2.5%", " mm", "1200 kWh", "Week 1", "Living room", "WWW mmm", "iiil.,", "Mon", "6p",
+            "Überhöhe", "Ça va – oui…",
+        ]
+        .into_iter()
+        .flat_map(|t| [(t, 14.0), (t, 18.0)])
+        .collect();
+        let natural = super::natural_widths(&cases).unwrap();
+        let mut wrong = Vec::new();
+        for ((text, size), slint) in cases.iter().zip(natural) {
+            let ours = voice_core::scene::text_width(text, *size);
+            if ours != slint {
+                wrong.push(format!("{text:?} at {size} px: layout {ours:.1}, Slint {slint}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Widgets of these kinds wrap text, so the layout's estimate may run a line over.
+    const WRAPPING: &[&str] = &["\"text\"", "\"table\"", "\"qr\""];
+
+    /// Slint lays every guide example out at the height voice-core's scene layout gives it (text
+    /// that wraps: no shorter, and at most a line taller).
+    fn widgets_are_as_tall_as_the_layout_says() {
+        let mut cases: Vec<(String, u8)> = Vec::new();
+        let extra = [
+            r#"{"type":"text","text":"A longer paragraph that wraps over several lines in a narrow card, to check the estimate.","size":"small"}"#,
+            r#"{"type":"text","text":"Large headline that wraps","size":"large"}"#,
+            r#"{"type":"stat","label":"Temperature","value":"21"}"#,
+            r#"{"type":"list","items":[{"text":"One","detail":"first"},{"text":"Two","detail":"second"}],"checkable":true}"#,
+            r#"{"type":"table","columns":[{"label":"Trial"},{"label":"Region — Landmark"},{"label":"Boss inside"}],"rows":[["Trial of Fervor","Skydrowned Pulpit, Pandora — near the north cliffs, past the broken bridge","Hag of Fervor"]]}"#,
+            r#"{"type":"chart","points":[1,3,2]}"#,
+            r#"{"type":"chart","series":[{"name":"A","points":[1,2]},{"name":"B","points":[2,1]}],"height":"large"}"#,
+            r#"{"type":"chart","series":[{"name":"Living room","points":[1,2]},{"name":"Kitchen","points":[2,1]},{"name":"Bedroom","points":[3,2]},{"name":"Office","points":[2,3]},{"name":"Outside","points":[0,1]}]}"#,
+            r#"{"type":"countdown","seconds":60}"#,
+            r#"{"type":"qr","payload":"https://example.com"}"#,
+            r#"{"type":"toggle","label":"A long toggle label that has to wrap onto a second line","on":true}"#,
+            r#"{"type":"tiles","tiles":[{"label":"Kitchen","value":"21°"},{"label":"Office","value":"19°"}]}"#,
+            r#"{"type":"gauge","value":3}"#,
+            r#"{"type":"chips","chips":["one","two","three","four","five","six","seven","eight"]}"#,
+            r#"{"type":"divider"}"#,
+            r#"{"type":"clock"}"#,
+        ];
+        let examples = voice_core::scene::guide::WIDGETS.iter().flat_map(|d| d.examples.iter().copied()).chain(extra);
+        for example in examples {
+            for span in [1, 2, 4] {
+                cases.push((example.to_owned(), span));
+            }
+        }
+        let natural = super::natural_heights(&cases).unwrap();
+        let mut wrong = Vec::new();
+        for ((json, span), slint) in cases.iter().zip(natural) {
+            let widget: voice_core::scene::Widget = serde_json::from_str(json).unwrap();
+            let ours = voice_core::scene::layout::preferred_height(&widget, *span) as f32;
+            let wraps = WRAPPING.iter().any(|k| json.contains(&format!("\"type\":{k}")));
+            let ok = if wraps { ours >= slint && ours - slint <= 24.0 } else { ours == slint };
+            if !ok {
+                wrong.push(format!("span {span}: layout {ours}, Slint {slint}: {json}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

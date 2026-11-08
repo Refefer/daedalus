@@ -3,13 +3,13 @@
 use std::rc::Rc;
 
 use anyhow::{Result, bail};
-use voice_core::notes::{Notes, Update};
+use voice_core::notes::{FinalNotes, Notes, Update};
 use voice_core::scene::Scene;
 use voice_core::settings::{Settings, Theme, WifiNetwork};
-use w7c_ui::slint::{ComponentHandle, ModelRc, VecModel};
+use w7c_ui::slint::{ComponentHandle, Model, ModelRc, VecModel};
 use w7c_ui::{
     App, AssistantState, BatteryLevel, Screen, SettingsModel, SetupStatus, Speaker, Status, TimerChip, UiEvent,
-    CaptureKind, CaptureStatus, KeyboardModel, ListsModel, NoteSessionRow, NotesModel, NotesShown, ReminderRow, WebStatus,
+    CaptureKind, CaptureStatus, KeyboardModel, ListsModel, NoteSessionRow, NotesModel, NotesShown, NotesState, ReminderRow, WebStatus,
     WifiStatus,
 };
 
@@ -20,6 +20,8 @@ pub const ALL: &[(&str, &str)] = &[
     ("home", "idle home screen (dark)"),
     ("home-light", "idle home screen (light theme)"),
     ("home-pinned", "a home scene the agent pinned: clock, weather, timers"),
+    ("timer-ringing", "a timer ran out: the alarm card with Dismiss, over the home screen"),
+    ("timers-ringing", "two timers ran out at once"),
     ("live-card", "a live program's card after the home screen's clock"),
     ("live-narrow", "a live home screen of four narrow cards: values shrink to fit"),
     ("listening", "after the wake word"),
@@ -30,22 +32,38 @@ pub const ALL: &[(&str, &str)] = &[
     ("demo-light", "every widget kind (light theme)"),
     ("widgets-charts", "charts: bars with labels and values, two named series, an area with a set range"),
     ("widgets-charts-light", "the charts in the light theme"),
+    ("widgets-charts-five", "five lines in default colours: the legend wraps in the half-width card"),
     ("widgets-tables", "tables: columns with a header, striped; key/value; centred titles"),
+    ("widgets-table-wrap", "a table whose long cells wrap, each row as tall as its tallest cell"),
+    ("grid-weather", "the grid: small cards across the top, tiles below (the guide's first scene)"),
+    ("grid-side", "the grid: two charts side by side, each half the width and a screen tall"),
+    ("grid-stacked", "the grid: two charts stacked full width on one screen"),
+    ("grid-beside", "the grid: a tall agenda beside two stacked cards"),
+    ("grid-scroll", "the grid: a scene past row 6, so the table below scrolls"),
+    ("grid-strip", "the grid: one-row cards (a line each) above a chart"),
     ("widgets-tiles", "a week of tiles and an agenda"),
     ("widgets-gauges", "gauges, chips, a divider and a stat with a trend line"),
     ("widgets-hex", "custom colours allowed (the same scene off shows tones)"),
     ("offline", "no network, low battery"),
     ("settings-display", "settings: display"),
+    ("settings-night", "settings: display, night mode on: the screen turns off when idle at night"),
     ("settings-time", "settings: time"),
     ("settings-wifi", "settings: Wi-Fi"),
     ("settings-assistant", "settings: assistant"),
     ("settings-web", "settings: web page, access code shown"),
     ("recording", "a recording running, a timer, and the stop dialog"),
-    ("notes", "the note taker's live notes: the overview"),
+    ("notes", "the note taker's live notes: the summary"),
     ("notes-topic", "the notes screen: one topic"),
+    ("notes-finishing", "the notes screen after Stop: writing the final notes"),
+    ("notes-final", "final notes: the summary"),
+    ("notes-todos", "final notes: every to-do, one picked (the Add bar), one already added"),
+    ("notes-decisions", "final notes: every decision"),
+    ("notes-final-topic", "final notes: one topic of the outline, its to-dos pickable there too"),
     ("notes-all", "the notes screen: every saved session"),
     ("notes-menu", "the notes button's choice"),
+    ("notes-delete", "all notes, the first one's bin tapped (Delete to confirm)"),
     ("lists", "the lists screen: a list with items done and to do"),
+    ("lists-due", "the lists screen: to-dos with due dates, one overdue"),
     ("lists-reminders", "the lists screen: the reminders"),
     ("lists-live", "the lists screen: the live programs, one failing"),
     ("keyboard", "the on-screen keyboard, adding an item"),
@@ -101,11 +119,30 @@ const WIDGETS_CHARTS: &str = r#"{"title":"Charts","cards":[
   {"span":2,"title":"Temperature","title_align":"center","widgets":[{"type":"chart","series":[{"name":"High","points":[63,65,71,75,74]},{"name":"Low","points":[46,45,46,56,62],"color":"info"}],"labels":["Sun","Mon","Tue","Wed","Thu"],"unit":"°"}]},
   {"span":4,"widgets":[{"type":"chart","label":"Energy today (kWh)","style":"area","height":"small","points":[0.2,0.1,0.1,0.3,0.9,1.4,1.1,0.8,0.7,1.6,2.1,1.2],"labels":["0","2","4","6","8","10","12","14","16","18","20","22"],"y_min":0,"y_max":2.5,"color":"warn"}]}]}"#;
 
+/// Five series, no colours given: the default colours, and a legend that wraps when narrow.
+const WIDGETS_CHARTS_FIVE: &str = r#"{"title":"Rooms","cards":[
+  {"span":2,"rows":6,"title":"Temperature","widgets":[{"type":"chart","series":[{"name":"Living room","points":[20,21,21,22,21,20]},{"name":"Kitchen","points":[19,22,23,21,20,19]},{"name":"Bedroom","points":[18,18,19,19,18,17]},{"name":"Office","points":[17,20,21,21,19,17]},{"name":"Outside","points":[8,11,14,15,12,9]}],"labels":["8a","10a","12p","2p","4p","6p"],"unit":"°"}]},
+  {"span":2,"rows":6,"title":"Rainfall","widgets":[{"type":"chart","style":"bars","series":[{"name":"Mon","points":[2,4,1]},{"name":"Tue","points":[3,1,0]},{"name":"Wed","points":[0,2,5]},{"name":"Thu","points":[1,1,2]},{"name":"Fri","points":[4,3,1]}],"labels":["Week 1","Week 2","Week 3"],"unit":" mm"}]}]}"#;
+
 const WIDGETS_TABLES: &str = r#"{"title":"Tables","cards":[
   {"span":3,"title":"Forecast","title_align":"center","widgets":[{"type":"table","columns":[{"label":"Day"},{"label":"Sky"},{"label":"High"},{"label":"Low"},{"label":"Rain"}],
     "rows":[["Sunday","Overcast","62°","46°","1%"],["Monday","Overcast","65°","45°","3%"],["Tuesday","Fog","71°","46°","0%"],["Wednesday","Showers","75°","56°","60%"]],"striped":true}]},
   {"span":1,"title":"Sun","title_align":"end","widgets":[{"type":"table","rows":[["Rise","6:58"],["Set","5:12"],["Day","10h 14m"]]}]},
   {"span":4,"widgets":[{"type":"text","text":"Centred text, in the warn tone.","align":"center","color":"warn"}]}]}"#;
+
+/// One-row cards: a line each.
+const GRID_STRIP: &str = r#"{"title":"Status","cards":[
+  {"span":1,"rows":1,"widgets":[{"type":"text","text":"Wi-Fi: good"}]},
+  {"span":1,"rows":1,"widgets":[{"type":"text","text":"Battery: 84%"}]},
+  {"span":2,"rows":1,"widgets":[{"type":"chips","chips":["Online",{"text":"Charging","color":"good"},{"text":"Muted","color":"warn"}]}]},
+  {"span":4,"rows":1,"widgets":[{"type":"divider","label":"Today"}]},
+  {"span":4,"rows":4,"title":"Temperature","widgets":[{"type":"chart","points":[12,13,15,18,20,21,21,19],"labels":["6a","8a","10a","12p","2p","4p","6p","8p"],"unit":"°"}]}]}"#;
+
+/// A table whose cells don't fit on one line (2026-11-04): they wrap.
+const WIDGETS_TABLE_WRAP: &str = r#"{"title":"Trials","cards":[
+  {"span":4,"title":"Where the levers are","widgets":[{"type":"table","columns":[{"label":"Trial"},{"label":"Region — Landmark"},{"label":"Boss inside"}],
+    "rows":[["Trial of Fervor","Skydrowned Pulpit, Pandora — near the north cliffs, past the broken bridge","Hag of Fervor"],["Trial of Supremacy","Gradient of Dawn, Pandora — sealed arena under the old dam","Sera of Supremacy"],["Trial of Survival","Gradient of Dawn, Pandora — second door east of the camp","Skag of Survival"]],"striped":true}]},
+  {"span":4,"widgets":[{"type":"text","size":"small","text":"Pull the lever by the sealed door, clear every wave, then open the chest."}]}]}"#;
 
 const WIDGETS_TILES: &str = r#"{"title":"Week","cards":[
   {"span":4,"title":"This week","title_align":"center","widgets":[{"type":"tiles","tiles":[
@@ -193,6 +230,14 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS)));
         }
         "widgets-tables" => app.handle(UiEvent::Scene(scene(WIDGETS_TABLES))),
+        "widgets-table-wrap" => app.handle(UiEvent::Scene(scene(WIDGETS_TABLE_WRAP))),
+        "grid-weather" => app.handle(UiEvent::Scene(scene(voice_core::scene::guide::SCENES[0].1))),
+        "widgets-charts-five" => app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS_FIVE))),
+        "grid-side" => app.handle(UiEvent::Scene(scene(voice_core::scene::guide::SCENES[1].1))),
+        "grid-stacked" => app.handle(UiEvent::Scene(scene(voice_core::scene::guide::SCENES[2].1))),
+        "grid-beside" => app.handle(UiEvent::Scene(scene(voice_core::scene::guide::SCENES[3].1))),
+        "grid-scroll" => app.handle(UiEvent::Scene(scene(voice_core::scene::guide::SCENES[4].1))),
+        "grid-strip" => app.handle(UiEvent::Scene(scene(GRID_STRIP))),
         "widgets-tiles" => app.handle(UiEvent::Scene(scene(WIDGETS_TILES))),
         "widgets-gauges" => app.handle(UiEvent::Scene(scene(WIDGETS_GAUGES))),
         "widgets-hex" => {
@@ -246,9 +291,20 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.handle(UiEvent::Line { speaker: Speaker::Notice, text: "Can't reach the assistant: no network.".into() });
         }
         "settings-display" => settings_section(app, 0),
+        "settings-night" => {
+            let model = app.window().global::<SettingsModel>();
+            model.set_night_enabled(true);
+            model.set_night_screen(1);
+            settings_section(app, 0);
+        }
         "settings-time" => settings_section(app, 2),
         "settings-wifi" => settings_section(app, 3),
         "settings-assistant" => settings_section(app, 4),
+        "timer-ringing" => {
+            app.handle(UiEvent::Timers(vec![("Eggs".into(), 185)]));
+            app.handle(UiEvent::Ringing(vec!["Pasta".into()]));
+        }
+        "timers-ringing" => app.handle(UiEvent::Ringing(vec!["Pasta".into(), "Garlic bread".into()])),
         "recording" => {
             app.handle(UiEvent::Timers(vec![("Tea".into(), 185)]));
             app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
@@ -260,14 +316,45 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
         }
         "notes-topic" => {
             app.handle(UiEvent::Notes(Box::new(sample_notes())));
-            app.window().global::<NotesModel>().invoke_select(1);
+            select_notes_page(app, "Launch date");
+        }
+        "notes-finishing" => {
+            let mut shown = sample_notes();
+            shown.state = NotesState::Finishing;
+            shown.status = "Stopped · writing the final notes…".into();
+            app.handle(UiEvent::Notes(Box::new(shown)));
+            app.window().global::<Status>().invoke_show_notes();
+        }
+        "notes-final" | "notes-todos" | "notes-decisions" | "notes-final-topic" => {
+            app.handle(UiEvent::Notes(Box::new(final_notes())));
+            app.window().global::<Status>().invoke_show_notes();
+            match name {
+                "notes-todos" => {
+                    select_notes_page(app, "To-dos");
+                    app.window().global::<NotesModel>().invoke_toggle_todo(1);
+                }
+                "notes-decisions" => select_notes_page(app, "Decisions"),
+                "notes-final-topic" => select_notes_page(app, "Launch date"),
+                _ => {}
+            }
         }
         "notes-all" => app.handle(UiEvent::NoteSessions(sample_sessions())),
-        "lists" | "lists-reminders" | "lists-live" | "keyboard" => {
+        "notes-delete" => {
+            app.handle(UiEvent::NoteSessions(sample_sessions()));
+            // The first session's bin.
+            let at = w7c_ui::slint::LogicalPosition::new(760.0, 128.0);
+            let window = app.window().window();
+            window.dispatch_event(w7c_ui::slint::platform::WindowEvent::PointerPressed { position: at, button: w7c_ui::slint::platform::PointerEventButton::Left });
+            window.dispatch_event(w7c_ui::slint::platform::WindowEvent::PointerReleased { position: at, button: w7c_ui::slint::platform::PointerEventButton::Left });
+        }
+        "lists" | "lists-due" | "lists-reminders" | "lists-live" | "keyboard" => {
             app.handle(UiEvent::Lists(Box::new(sample_lists())));
             app.handle(UiEvent::Reminders(sample_reminders()));
             app.handle(UiEvent::LivePrograms(sample_live()));
             app.window().global::<Status>().invoke_show_lists();
+            if name == "lists-due" {
+                app.window().global::<ListsModel>().invoke_select(1);
+            }
             if name == "lists-reminders" {
                 app.window().global::<ListsModel>().invoke_select(sample_lists().iter().count() as i32);
             }
@@ -323,7 +410,39 @@ pub fn sample_notes() -> NotesShown {
         id: "20261030-124225".into(),
         title: "Launch planning".into(),
         status: "Taking notes · 12 min · 4 topics".into(),
-        live: true,
+        state: NotesState::Taking,
+        notes,
+    }
+}
+
+/// Opens the page of the notes screen whose row on the left is titled `title`.
+fn select_notes_page(app: &App, title: &str) {
+    let model = app.window().global::<NotesModel>();
+    let i = model.get_tabs().iter().chain(model.get_sections().iter()).position(|s| s.title == title).expect("a page with that title");
+    model.set_selected(i as i32);
+    model.invoke_select(i as i32);
+}
+
+/// The notes written from the whole transcript once the session ended, with its to-dos.
+pub fn final_notes() -> NotesShown {
+    let answer = r#"{"title": "App launch planning and marketing review", "summary": "The payment bug is fixed, but older phones need another week of testing, so the launch moves from November 12th to the 19th. Marketing needs final screenshots by next Friday; a press release is still undecided.",
+        "topics": [
+          {"topic": "Launch date", "at": "00:00:25", "points": ["The 12th was the plan", "QA needs another week on older phones"], "decisions": ["Launch on November 19th instead of the 12th"],
+           "todos": [{"text": "Write the testing plan for older phones", "owner": "Sam", "due": "2026-10-30", "due_said": "by Thursday"}, {"text": "Tell support the new date"}]},
+          {"topic": "Marketing", "at": "00:00:48", "points": ["Final screenshots needed, dark mode too"], "decisions": ["Dark mode screenshots too"], "questions": ["Do we need a press release?"],
+           "todos": [{"text": "Send final screenshots to Ana", "owner": "Design team", "due": "2026-11-06", "due_said": "next Friday"}, {"text": "Ask the agency about a press release", "owner": "Ana"}]},
+          {"topic": "Payment bug", "at": "00:01:08", "points": ["Fixed in build 412", "Crash only on Android 9"]},
+          {"topic": "Beta feedback from the store reviewers", "at": "00:12:40", "points": ["Reviewers liked the new onboarding"]},
+          {"topic": "Release notes and the support handover", "at": "00:31:05", "points": ["Support gets the notes a day early"]}
+        ]}"#;
+    let transcript = "[00:00:30] Sam, the testing plan by Thursday?\n[00:00:50] Screenshots next Friday.\n";
+    let mut notes = Notes::from_final(vec![FinalNotes::parse(answer, transcript).expect("sample final notes")], None);
+    notes.mark_added(&[2]);
+    NotesShown {
+        id: "20261029-124225".into(),
+        title: notes.title.clone().unwrap_or_default(),
+        status: "Final notes · 2026-10-29 12:42".into(),
+        state: NotesState::Done,
         notes,
     }
 }
@@ -335,7 +454,7 @@ fn sample_sessions() -> Vec<NoteSessionRow> {
         ("20261027-091500", "Weekly sync", "Mon 27 Oct 09:15 · 31 min"),
     ]
     .into_iter()
-    .map(|(id, title, detail)| NoteSessionRow { id: id.into(), title: title.into(), detail: detail.into() })
+    .map(|(id, title, detail)| NoteSessionRow { id: id.into(), title: title.into(), detail: detail.into(), active: false })
     .collect()
 }
 
@@ -345,7 +464,13 @@ pub fn sample_lists() -> voice_core::lists::Lists {
     lists.add_items("Groceries", &items(&["Oat milk", "Eggs", "Sourdough bread", "Coffee beans (the dark roast from the market, not the supermarket one)", "Tomatoes"])).unwrap();
     lists.set_done("groceries", "eggs", true).unwrap();
     lists.set_done("groceries", "tomatoes", true).unwrap();
-    lists.add_items("To-do", &items(&["Call Jessie about the launch", "Send the deck to Sam", "Book the dentist"])).unwrap();
+    let due = |text: &str, due: &str| voice_core::lists::NewItem { text: text.into(), due: voice_core::reminders::LocalDate::parse(due) };
+    lists
+        .add_entries(
+            "To-do",
+            &[due("Call Jessie about the launch", "2026-10-27"), due("Send the deck to Sam", "2026-10-30"), due("Book the dentist", "")],
+        )
+        .unwrap();
     lists.add_items("Packing", &items(&["Passport", "Chargers"])).unwrap();
     lists.set_done("packing", "passport", true).unwrap();
     lists.set_done("packing", "chargers", true).unwrap();

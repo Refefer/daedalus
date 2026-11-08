@@ -47,6 +47,8 @@ struct Entry {
     last: Option<String>,
     needs_permission: Option<String>,
     llm_uses: VecDeque<Instant>,
+    /// What it last put on screen, while it's shown (for the agent's map of the screen).
+    scene: Option<Scene>,
 }
 
 /// A test round's draft, waiting for the owner's tap.
@@ -55,6 +57,8 @@ struct Pending {
     draft: Draft,
     grants: Grants,
     state: Option<String>,
+    /// What's on screen: the test round's cards and the approval card.
+    shown: Option<Scene>,
 }
 
 enum Job {
@@ -100,6 +104,7 @@ pub fn start() -> Result<()> {
                         last: None,
                         needs_permission: None,
                         llm_uses: VecDeque::new(),
+                        scene: None,
                     });
                 }
                 Err(e) => log::warn!("live program {name}: {e}; skipped"),
@@ -202,6 +207,9 @@ fn run_scheduled(id: &ProgramId) {
 fn finish(program: &Program, report: Report) {
     let id = &program.id;
     if let Some(scene) = report.scene.clone() {
+        if let Some(e) = PROGRAMS.lock().expect("live lock").iter_mut().find(|e| e.program.id == *id) {
+            e.scene = Some(scene.clone());
+        }
         UiHandle.send(UiEvent::LiveScene { id: id.as_str().to_owned(), placement: program.placement, scene: Box::new(scene) });
     }
     if let Some(state) = &report.state
@@ -285,8 +293,10 @@ fn preview_now(draft: Draft) -> String {
     // SAFETY: hardware RNG.
     let id = unsafe { sys::esp_random() };
     let shown = show_preview(id, &program, &report);
+    let map = shown.as_ref().map(Scene::layout_map);
+    let rendered = shown.as_ref().is_some_and(|s| s.cards().len() > 1) || report.scene.is_none();
     *PENDING.lock().expect("pending lock") =
-        Some(Pending { id, draft, grants: report.grants.clone(), state: report.state.clone() });
+        Some(Pending { id, draft, grants: report.grants.clone(), state: report.state.clone(), shown });
     let mut out = match &report.error {
         None => format!("The test round ran in {} ms.", report.elapsed.as_millis()),
         Some(e) => format!("The test round failed: {e}"),
@@ -301,11 +311,14 @@ fn preview_now(draft: Draft) -> String {
             for note in scene.notes(crate::settings::current().display.custom_colors) {
                 out.push_str(&format!("\nNote: {note}."));
             }
+            if let Some(map) = map.as_deref().filter(|_| rendered) {
+                out.push_str(&format!("\nOn screen now, its cards with the approval card below them:\n{map}"));
+            }
         }
         None if report.error.is_none() => out.push_str("\nrender() returned null: nothing would show."),
         None => {}
     }
-    if !shown {
+    if !rendered {
         out.push_str("\n(Its scene couldn't be shown with the approval buttons.)");
     }
     let granted: Vec<String> = report.grants.iter().map(|g| format!("{} ({:?})", g.tool, g.access)).collect();
@@ -324,8 +337,8 @@ fn preview_now(draft: Draft) -> String {
     out
 }
 
-/// The test round's scene with an approval card (or just the error); whether it could be shown.
-fn show_preview(id: u32, program: &Program, report: &Report) -> bool {
+/// Shows the test round's scene with an approval card (or just the error); what is shown.
+fn show_preview(id: u32, program: &Program, report: &Report) -> Option<Scene> {
     let button = |label: &str, placement: &str| {
         json!({ "type": "button", "label": label, "action": { "tool": APPROVE_ACTION, "args": { "id": id, "placement": placement } } })
     };
@@ -345,20 +358,14 @@ fn show_preview(id: u32, program: &Program, report: &Report) -> bool {
     };
     cards.push(approval);
     let scene = json!({ "title": format!("Test round: {}", program.name.as_str()), "keep": "session", "cards": cards });
-    match Scene::parse(&scene.to_string()) {
-        Ok(scene) => {
-            UiHandle.send(UiEvent::Scene(Box::new(scene)));
-            true
-        }
-        Err(e) => {
-            log::warn!("live preview scene: {e}");
-            let fallback = json!({ "title": "Test round", "keep": "session", "cards": [approval_only(id, program)] });
-            if let Ok(scene) = Scene::parse(&fallback.to_string()) {
-                UiHandle.send(UiEvent::Scene(Box::new(scene)));
-            }
-            false
-        }
-    }
+    let scene = Scene::parse(&scene.to_string()).or_else(|e| {
+        log::warn!("live preview scene: {e}");
+        let fallback = json!({ "title": "Test round", "keep": "session", "cards": [approval_only(id, program)] });
+        Scene::parse(&fallback.to_string())
+    });
+    let scene = scene.ok()?;
+    UiHandle.send(UiEvent::Scene(Box::new(scene.clone())));
+    Some(scene)
 }
 
 fn approval_only(id: u32, program: &Program) -> serde_json::Value {
@@ -368,6 +375,11 @@ fn approval_only(id: u32, program: &Program) -> serde_json::Value {
     json!({ "span": 4, "title": format!("Keep \"{}\" running?", program.name.as_str()), "widgets": [
         button("Make it the home screen", "home"), button("Add it to home as a card", "card"), button("Not now", "none"),
     ] })
+}
+
+/// The test round on screen, waiting for the owner's tap (its cards and the approval card).
+pub fn preview_shown() -> Option<Scene> {
+    PENDING.lock().expect("pending lock").as_ref().and_then(|p| p.shown.clone())
 }
 
 /// The test round's buttons were dismissed (Home): as "Not now".
@@ -458,6 +470,7 @@ fn save_new(pending: Pending, placement: Placement) -> Result<Program> {
         last: None,
         needs_permission: None,
         llm_uses: VecDeque::new(),
+        scene: None,
     };
     match existing {
         Some(i) => {
@@ -538,6 +551,7 @@ pub fn set_enabled(query: &str, enabled: bool) -> Result<String> {
     let path = file(&entry.program.id, ".json")?;
     sdcard::write_replacing(&path, serde_json::to_string_pretty(&entry.program)?.as_bytes())?;
     if !enabled {
+        entry.scene = None;
         UiHandle.send(UiEvent::ClearLive { id: entry.program.id.as_str().to_owned() });
     }
     let name = entry.program.name.as_str().to_owned();
@@ -545,6 +559,17 @@ pub fn set_enabled(query: &str, enabled: bool) -> Result<String> {
     send(Job::Changed).ok();
     refresh();
     Ok(name)
+}
+
+/// The scenes running programs have on screen, with where they go.
+pub fn scenes() -> Vec<(Placement, Scene)> {
+    PROGRAMS
+        .lock()
+        .expect("live lock")
+        .iter()
+        .filter(|e| e.program.enabled)
+        .filter_map(|e| e.scene.clone().map(|s| (e.program.placement, s)))
+        .collect()
 }
 
 /// Removes a program and its files; its name.

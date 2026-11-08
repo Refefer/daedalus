@@ -15,27 +15,34 @@ export struct ItemData {
     checked: bool,
 }
 
-// Charts: the plot is one image; its text sits at positions computed in Rust
+// Charts: the plot is images (strips strip-height tall, top first, so no one image needs a big
+// block of memory); its text sits at positions computed in Rust
 // (voice_core::scene::Chart::geometry), so labels line up with their points.
 export struct TickData { y: length, text: string }
 export struct XLabelData { x: length, width: length, text: string }
 export struct ValueLabelData { x: length, y: length, text: string }
 // Colours: `tone` as Tones.pick takes it (-2 unset, -1 custom, 0..5 a theme tone).
 export struct LegendData { text: string, tone: int, custom: color }
+// The legend wraps: its rows from Rust (voice_core::scene::layout::legend_rows).
+export struct LegendRowData { entries: [LegendData] }
 export struct ChartData {
     height: length,
     axis-width: length,
     ticks: [TickData],
     labels: [XLabelData],
     values: [ValueLabelData],
-    legend: [LegendData],
+    legend: [LegendRowData],
+    strips: [image],
+    strip-height: length,
 }
 
-// Tables: column widths from Rust, so every row lines up. align: 0 start, 1 center, 2 end.
+// Tables: column widths from Rust, so every row lines up; cells wrap, and a row is as tall as
+// its tallest cell. align: 0 start, 1 center, 2 end.
 export struct ColumnData { width: length, align: int, label: string }
-export struct TableRowData { cells: [string] }
+export struct TableRowData { cells: [string], height: length }
 export struct TableData {
     columns: [ColumnData],
+    header-height: length,
     rows: [TableRowData],
     header: bool,
     striped: bool,
@@ -82,13 +89,15 @@ export struct WidgetData {
     // countdown: deadline and length on Clock.now-s.
     end-s: int,
     total-s: int,
-    // icon: index into Icons.content; qr: the code; chart: the plot; gauge: the ring.
+    // icon: index into Icons.content; qr: the code; gauge: the ring.
     icon: int,
     image: image,
     // clock: show the date.
     date: bool,
-    // The card spans two or more columns (the clock picks its size from this).
+    // clock: the big digits (a wide card with room for them).
     wide: bool,
+    // The height the scene layout gave it (voice-core scene/layout.rs), which it's drawn at.
+    height: length,
     // text, stat, icon: 0 start, 1 center, 2 end.
     align: int,
     // The widget's colour (see Tones.pick).
@@ -107,18 +116,18 @@ export struct WidgetData {
     chip-rows: [ChipRowData],
 }
 
+// A card at its slots on the grid (voice-core scene/layout.rs), with its padding above and
+// below its widgets.
 export struct CardData {
     title: string,
     // 0 start, 1 center, 2 end.
     title-align: int,
-    span: int,
-    // The card has a widget that fills it (the clock) rather than stacking from the top.
-    fill: bool,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    pad-y: length,
     widgets: [WidgetData],
-}
-
-export struct RowData {
-    cards: [CardData],
 }
 
 export global Clock {
@@ -143,12 +152,14 @@ component Label inherits Text {
 
 component WidgetView inherits Rectangle {
     in property <WidgetData> w;
+    // The height its parts take by themselves (the layout tests compare it with w.height).
+    out property <length> natural: parts.preferred-height;
 
     property <int> remaining: max(0, w.end-s - Clock.now-s);
     property <int> minutes: floor(remaining / 60);
     property <int> seconds: mod(remaining, 60);
 
-    vertical-stretch: w.kind == WidgetKind.clock ? 1 : 0;
+    height: w.height;
 
     // Big text takes the largest pre-rendered size (build.rs) at which it fits the card, so a
     // narrow card shrinks "63° / 46°" instead of clipping it. Noto Sans runs about 0.55 em a
@@ -171,7 +182,7 @@ component WidgetView inherits Rectangle {
         return a == 1 ? LayoutAlignment.center : a == 2 ? LayoutAlignment.end : LayoutAlignment.start;
     }
 
-    VerticalLayout {
+    parts := VerticalLayout {
         spacing: 8px;
         alignment: w.kind == WidgetKind.clock ? center : start;
 
@@ -199,6 +210,7 @@ component WidgetView inherits Rectangle {
             color: Tones.pick(w.tone, w.custom, w.size == 0 ? Theme.text-dim : Theme.text);
             horizontal-alignment: root.text-align(w.align);
             wrap: word-wrap;
+            overflow: elide;
         }
 
         if w.kind == WidgetKind.stat: VerticalLayout {
@@ -285,6 +297,7 @@ component WidgetView inherits Rectangle {
         if w.kind == WidgetKind.table: VerticalLayout {
             spacing: 0;
             if w.table.header: HorizontalLayout {
+                height: w.table.header-height;
                 spacing: 10px;
                 padding-left: 6px;
                 padding-right: 6px;
@@ -296,10 +309,12 @@ component WidgetView inherits Rectangle {
                     font-weight: 700;
                     color: Theme.text-dim;
                     horizontal-alignment: root.text-align(column.align);
+                    wrap: word-wrap;
                     overflow: elide;
                 }
             }
             for row[r] in w.table.rows: Rectangle {
+                height: row.height;
                 border-radius: 6px;
                 background: w.table.striped && mod(r, 2) == 0 ? Theme.surface-high : transparent;
                 HorizontalLayout {
@@ -311,6 +326,7 @@ component WidgetView inherits Rectangle {
                         font-size: 18px;
                         color: w.table.key-value && c == 0 ? Theme.text-dim : Theme.text;
                         horizontal-alignment: root.text-align(w.table.columns[c].align);
+                        wrap: word-wrap;
                         overflow: elide;
                     }
                 }
@@ -366,10 +382,11 @@ component WidgetView inherits Rectangle {
                     }
                 }
                 Rectangle {
-                    Image {
-                        source: w.image;
+                    for strip[i] in w.chart.strips: Image {
+                        y: i * w.chart.strip-height;
+                        source: strip;
                         width: parent.width;
-                        height: parent.height;
+                        height: min(w.chart.strip-height, parent.height - self.y);
                     }
                     for value in w.chart.values: Text {
                         x: value.x - 30px;
@@ -397,23 +414,26 @@ component WidgetView inherits Rectangle {
                     overflow: elide;
                 }
             }
-            if w.chart.legend.length > 0: HorizontalLayout {
-                spacing: 14px;
-                alignment: start;
-                for item in w.chart.legend: HorizontalLayout {
-                    spacing: 6px;
-                    Rectangle {
-                        width: 10px;
+            if w.chart.legend.length > 0: VerticalLayout {
+                spacing: 4px;
+                for legend-row in w.chart.legend: HorizontalLayout {
+                    spacing: 14px;
+                    alignment: start;
+                    for item in legend-row.entries: HorizontalLayout {
+                        spacing: 6px;
                         Rectangle {
-                            y: (parent.height - self.height) / 2;
                             width: 10px;
-                            height: 10px;
-                            border-radius: 5px;
-                            background: Tones.pick(item.tone, item.custom, Theme.accent);
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                background: Tones.pick(item.tone, item.custom, Theme.accent);
+                            }
                         }
-                    }
-                    Label {
-                        text: item.text;
+                        Label {
+                            text: item.text;
+                        }
                     }
                 }
             }
@@ -467,13 +487,14 @@ component WidgetView inherits Rectangle {
             alignment: start;
             HorizontalLayout {
                 alignment: center;
+                // A fixed box (the code inside is at most 160 px), so its height is known.
                 Rectangle {
                     // A light quiet zone, whatever the theme: scanners expect dark on light.
                     background: #ffffff;
                     border-radius: 8px;
-                    width: qr.width + 16px;
-                    height: qr.height + 16px;
-                    qr := Image {
+                    width: 176px;
+                    height: 176px;
+                    Image {
                         source: w.image;
                         image-rendering: pixelated;
                     }
@@ -502,7 +523,7 @@ component WidgetView inherits Rectangle {
                 font-size: 18px;
                 color: Theme.text;
                 vertical-alignment: center;
-                wrap: word-wrap;
+                overflow: elide;
                 horizontal-stretch: 1;
             }
 
@@ -721,12 +742,14 @@ component Card inherits Rectangle {
     background: Theme.surface;
     clip: true;
 
+    // Every widget has the height the scene layout gave it; they stack from the top.
     VerticalLayout {
-        padding: Theme.pad;
+        padding-left: Theme.pad;
+        padding-right: Theme.pad;
+        padding-top: card.pad-y;
+        padding-bottom: card.pad-y;
         spacing: 12px;
-        // Widgets keep their natural height when the row is taller than the card needs; a
-        // clock instead takes the whole card.
-        alignment: card.fill ? LayoutAlignment.stretch : LayoutAlignment.start;
+        alignment: start;
         if card.title != "": Text {
             text: card.title;
             font-size: 14px;
@@ -741,31 +764,57 @@ component Card inherits Rectangle {
     }
 }
 
-// Scrolls vertically when the scene is taller than the canvas; otherwise rows stretch to fill
-// it, so a one-card scene (the home clock) takes the whole canvas.
+// One widget laid out at a card's content width, for tests that check the heights the scene
+// layout works out (voice-core scene/layout.rs) against Slint's own.
+export component WidgetProbe inherits Window {
+    in property <WidgetData> w;
+    in property <length> probe-width: 744px;
+    out property <length> natural: view.natural;
+    width: 800px;
+    height: 1600px;
+    view := WidgetView {
+        x: 0;
+        y: 0;
+        width: root.probe-width;
+        w: root.w;
+    }
+}
+
+// One line of text by itself: the simulator's test compares its width with
+// voice_core::scene::text_width.
+export component TextProbe inherits Window {
+    in property <string> text;
+    in property <length> size: 14px;
+    out property <length> natural: label.preferred-width;
+    width: 800px;
+    height: 100px;
+    label := Text {
+        x: 0;
+        y: 0;
+        text: root.text;
+        font-size: root.size;
+    }
+}
+
+// The grid of cards, each at the slots the scene layout gave it; scrolls when the grid runs
+// past one screen.
 export component Canvas inherits Rectangle {
-    in property <[RowData]> rows;
+    in property <[CardData]> cards;
+    // The grid's height (at least one screen).
+    in property <length> content-height;
     // How far the content is scrolled (for the device, which scrolls by copying the last frame).
     out property <length> scroll: -flick.content-y;
 
-    property <length> column: (self.width - 2 * Theme.gap - 3 * Theme.gap) / 4;
-
     flick := Flickable {
-        content-height: max(self.height, content.preferred-height);
+        content-height: max(self.height, root.content-height);
         mouse-drag-pan-enabled: true;
 
-        content := VerticalLayout {
-            padding: Theme.gap;
-            spacing: Theme.gap;
-            height: flick.content-height;
-            for row in root.rows: HorizontalLayout {
-                spacing: Theme.gap;
-                alignment: start;
-                for card in row.cards: Card {
-                    card: card;
-                    width: root.column * card.span + Theme.gap * (card.span - 1);
-                }
-            }
+        for card in root.cards: Card {
+            x: card.x;
+            y: card.y;
+            width: card.width;
+            height: card.height;
+            card: card;
         }
     }
 }

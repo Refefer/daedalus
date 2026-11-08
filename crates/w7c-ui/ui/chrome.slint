@@ -30,6 +30,8 @@ export global Status {
     in property <int> battery: -1;
     in property <bool> charging;
     in property <[TimerChip]> timers;
+    // Timers that ran out and are sounding until dismissed (their labels).
+    in property <[string]> ringing;
     // A recording (1) or note taking (2) running since `capture-start-s` on Clock.now-s; 0: none.
     in property <int> capture-kind;
     in property <int> capture-start-s;
@@ -47,6 +49,7 @@ export global Status {
     in property <float> mic-level;
 
     callback stop-capture();
+    callback dismiss-timers();
     // 1: record audio only; 2: take notes (and record).
     callback start-capture(int);
     callback show-notes();

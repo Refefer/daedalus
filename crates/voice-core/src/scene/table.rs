@@ -93,7 +93,42 @@ impl From<Table> for RawTable {
     }
 }
 
+/// A table row's padding each side, and the gap between its cells (`canvas.slint`).
+pub const TABLE_PADDING: f32 = 6.0;
+pub const TABLE_GAP: f32 = 10.0;
+/// No column gets narrower than this.
+const MIN_COLUMN: f32 = 36.0;
+
 impl Table {
+    /// Column labels and alignments (blank for key/value rows), and the rows as cells.
+    pub fn grid(&self) -> (Vec<(&str, Option<Align>)>, Vec<Vec<&str>>) {
+        match &self.layout {
+            TableLayout::KeyValue(rows) => (
+                vec![("", Some(Align::Start)), ("", Some(Align::End))],
+                rows.iter().map(|r| r.iter().map(String::as_str).collect()).collect(),
+            ),
+            TableLayout::Grid { columns, rows } => (
+                columns.iter().map(|c| (c.label.as_str(), c.align)).collect(),
+                rows.iter().map(|r| r.iter().map(String::as_str).collect()).collect(),
+            ),
+        }
+    }
+
+    /// Column widths that fill a card `content_width` wide, each column as wide as its longest
+    /// cell needs (shrunk evenly when they don't all fit, and the cells wrap).
+    pub fn column_widths(&self, content_width: u32) -> Vec<f32> {
+        let (columns, rows) = self.grid();
+        let n = columns.len();
+        let available = (content_width as f32 - 2.0 * TABLE_PADDING - TABLE_GAP * (n as f32 - 1.0)).max(n as f32 * MIN_COLUMN);
+        let cells = |c: usize| rows.iter().map(move |r| r[c]).chain([columns[c].0]);
+        let ems = |chars: usize| (chars as f32 * 18.0 * 0.55).max(MIN_COLUMN);
+        let needs: Vec<f32> = (0..n).map(|c| ems(cells(c).map(|t| t.chars().count()).max().unwrap_or(0))).collect();
+        let words: Vec<f32> = (0..n)
+            .map(|c| ems(cells(c).flat_map(str::split_whitespace).map(|w| w.chars().count()).max().unwrap_or(0)))
+            .collect();
+        fit_columns(&needs, &words, available)
+    }
+
     /// The grid has a header row (some column has a label).
     pub fn has_header(&self) -> bool {
         matches!(&self.layout, TableLayout::Grid { columns, .. } if columns.iter().any(|c| !c.label.is_empty()))
@@ -109,6 +144,50 @@ impl Table {
     }
 }
 
+/// Widths for columns needing `needs` that fill `available` exactly: extra space is shared in
+/// proportion to need; a shortfall comes out of the widest columns first, but no column goes
+/// below its longest word (`words`) while another can give way, so cells wrap between words.
+fn fit_columns(needs: &[f32], words: &[f32], available: f32) -> Vec<f32> {
+    let total: f32 = needs.iter().sum();
+    let mut widths: Vec<f32> = if total <= available {
+        needs.iter().map(|n| n + (available - total) * n / total).collect()
+    } else {
+        // Cap every column at the same width, the largest cap that fits.
+        let mut sorted = needs.to_vec();
+        sorted.sort_by(f32::total_cmp);
+        let mut cap = available / needs.len() as f32;
+        let mut rest = available;
+        for (i, need) in sorted.iter().enumerate() {
+            let left = (needs.len() - i) as f32;
+            if need * left <= rest {
+                rest -= need;
+            } else {
+                cap = rest / left;
+                break;
+            }
+        }
+        let mut widths: Vec<f32> = needs.iter().map(|n| n.min(cap)).collect();
+        // Raise columns cut below a word, taken from the others' room above their own words.
+        let short: f32 = widths.iter().zip(words).map(|(w, m)| (m - w).max(0.0)).sum();
+        let spare: f32 = widths.iter().zip(words).map(|(w, m)| (w - m).max(0.0)).sum();
+        if short > 0.0 && spare > 0.0 {
+            let take = short.min(spare);
+            for (w, m) in widths.iter_mut().zip(words) {
+                *w = if *w < *m { *w + (m - *w) * take / short } else { *w - (*w - m) * take / spare };
+            }
+        }
+        widths
+    };
+    for w in &mut widths {
+        *w = w.floor();
+    }
+    let used: f32 = widths.iter().sum();
+    if let Some(last) = widths.last_mut() {
+        *last += (available - used).max(0.0).floor();
+    }
+    widths
+}
+
 /// Looks like a figure ("12", "-3.5", "$4.20", "75%", "63°"), so it aligns to the end.
 pub fn is_numeric(cell: &str) -> bool {
     let core = cell.trim().trim_start_matches(['$', '€', '£', '+', '-', '−']).trim_end_matches(['%', '°', 'F', 'C', 'k', 'K', 'M']);
@@ -121,6 +200,29 @@ mod tests {
 
     fn parse(json: &str) -> Result<Table, String> {
         serde_json::from_str::<Table>(json).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn columns_fill_the_card() {
+        for (needs, available) in [(vec![40.0, 100.0, 60.0], 400.0), (vec![300.0, 300.0, 50.0], 400.0), (vec![50.0], 120.0)] {
+            let widths = fit_columns(&needs, &vec![MIN_COLUMN; needs.len()], available);
+            let sum: f32 = widths.iter().sum();
+            assert!((sum - available.floor()).abs() <= 1.0, "{widths:?} for {available}");
+        }
+        let widths = fit_columns(&[300.0, 300.0, 50.0], &[MIN_COLUMN; 3], 400.0);
+        assert_eq!(widths[2], 50.0, "the narrow column keeps its width");
+        assert_eq!(widths[0], widths[1]);
+    }
+
+    #[test]
+    fn a_squeezed_column_keeps_its_longest_word() {
+        // Three long columns; the first's longest word needs 200.
+        let widths = fit_columns(&[400.0, 400.0, 400.0], &[200.0, 60.0, 60.0], 450.0);
+        assert!(widths[0] >= 199.0, "{widths:?}");
+        assert!((widths.iter().sum::<f32>() - 450.0).abs() <= 1.0, "{widths:?}");
+        // Not enough room for every word: shrink to the shared cap, as before.
+        let widths = fit_columns(&[400.0, 400.0], &[300.0, 300.0], 400.0);
+        assert_eq!(widths, [200.0, 200.0]);
     }
 
     #[test]

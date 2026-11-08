@@ -5,11 +5,17 @@
 //! answered), and [`Notes::merge`] adds that to what's there. So nothing noted earlier can be lost
 //! to a model that only remembers the latest part of the meeting. Only the overall summary is
 //! rewritten each time.
+//!
+//! When the conversation ends, the notes are written again from the whole transcript (in parts
+//! when it's long: [`split_transcript`], [`final_messages`], [`Notes::from_final`]), with sensible
+//! topics, a title and the conversation's to-dos (owners and due dates when they were said).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::{Message, Role};
+use crate::prompt::WEEKDAYS;
+use crate::reminders::LocalDate;
 use crate::settings::Corrections;
 
 const MAX_SUMMARY: usize = 2000;
@@ -17,6 +23,7 @@ const MAX_TOPICS: usize = 60;
 const MAX_PER_LIST: usize = 100;
 const MAX_ITEM: usize = 300;
 const MAX_TOPIC_NAME: usize = 80;
+const MAX_TITLE: usize = 60;
 /// Topics whose latest points are shown to the model each update (the rest by name only).
 const CONTEXT_TOPICS: usize = 10;
 const CONTEXT_POINTS: usize = 4;
@@ -28,6 +35,15 @@ pub struct ActionItem {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// When it's due, if a date was said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<LocalDate>,
+    /// The topic it came up under (the final notes' to-dos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Added to the user's To-do list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,10 +75,20 @@ pub struct Topic {
 /// Notes on a conversation (`notes.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notes {
+    /// The model's name for the conversation (a title the user gave comes first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
     pub topics: Vec<Topic>,
+    /// The conversation's to-dos, once the notes were written from the whole transcript.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<ActionItem>,
+    /// Written from the whole transcript after the conversation: the to-dos are `todos` (while
+    /// notes are taken, and in older notes, they are each topic's actions).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
     /// Updates merged so far.
     #[serde(default)]
     pub updates: u32,
@@ -74,6 +100,25 @@ const SYSTEM: &str = r#"You keep notes on a conversation (often a meeting) that 
 - topics: only what the newest lines add. To add to a topic that exists, use its exact name; a new name starts a new topic, with "at" set to the time of the line where it starts. Leave out topics the newest lines don't touch, and empty lists.
 - points are short facts, proposals or arguments; decisions; actions (with an owner if someone took it on); questions raised and still open; answered lists open questions (their exact text) that the newest lines answer.
 - Don't repeat what the notes already say. Don't invent names, numbers or decisions. Speech-to-text makes mistakes; read through them. Speakers aren't labelled."#;
+
+/// Added to [`SYSTEM`] while the conversation has no title.
+const ASK_TITLE: &str = "\n- title: also give \"title\", a short name (2–6 words) for what the conversation is about, e.g. \"Q3 launch planning\", once that's clear; leave it out until then.";
+
+const FINAL_SYSTEM: &str = r#"You write the notes on a conversation (often a meeting) from its transcript, which a microphone and speech-to-text made. Each line starts with its time from the start, [hh:mm:ss]. Reply with only a JSON object:
+{"title": "...", "summary": "...", "topics": [{"topic": "...", "at": "hh:mm:ss", "points": ["..."], "decisions": ["..."], "questions": ["..."], "todos": [{"text": "...", "owner": "...", "due": "YYYY-MM-DD", "due_said": "..."}]}]}
+- title: a short name (2–6 words) for what the conversation was about, e.g. "Q3 launch planning".
+- summary: 2–4 sentences: what the conversation was for and what came out of it.
+- topics: an outline of the conversation from its first line to its last, one topic for each stretch about one subject, in the order they happened. A new subject starts a new topic; a subject that comes back later is a new topic too ("Pricing, again"). Every stretch belongs to exactly one topic, and none is left out, the last minutes included. Small talk and logistics get a short topic of their own.
+- topic: a specific name (2–6 words) for what that stretch was about, not a generic one like "Discussion" or "Next steps".
+- at: the time of the topic's first line, copied exactly from the transcript.
+- points: what was said in that stretch (facts, proposals, arguments, conclusions), as short sentences someone who missed it could follow.
+- decisions: each thing the people agreed on or settled in that stretch ("we'll split the deck in two", "push it all today"); most conversations settle a few things, so look for them, but don't make them up. questions: questions raised there and left open.
+- todos: the concrete tasks someone took on or was asked to do in that stretch ("I'll send it", "can you look at…"), each once. owner: the person's name, only if the transcript says who; speakers aren't labelled, so "I'll do it" alone has no owner. due: only if a day or date was said for that task, worked out from the conversation's date ("by Friday" is the Friday after it), with due_said, the words that said it, copied from the transcript ("today", "by Friday"); else leave both out.
+- Leave out empty lists. Don't invent names, numbers, dates or decisions. Speech-to-text makes mistakes; read through them."#;
+
+const COMBINE_SYSTEM: &str = r#"A long conversation's notes were written in parts. From the parts' summaries and the topics, write the whole conversation's title and summary. Reply with only a JSON object: {"title": "...", "summary": "..."}
+- title: a short name (2–6 words) for what the conversation was about.
+- summary: a few sentences on the whole conversation, not part by part."#;
 
 fn clip(text: &str, max: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -112,20 +157,41 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-fn actions(value: Option<&Value>) -> Vec<ActionItem> {
+/// What a due date must be said in, if anything: the transcript (as [`key`]), padded with spaces so
+/// a phrase matches whole words.
+struct Said(Option<String>);
+
+impl Said {
+    fn of(transcript: &str) -> Said {
+        Said(Some(format!(" {} ", key(transcript))))
+    }
+
+    /// Whether a due date `said` this way may stand: always for the live notes (they don't ask),
+    /// and for the final notes only when the words are in the transcript.
+    fn allows(&self, said: Option<&str>) -> bool {
+        match (&self.0, said.map(key)) {
+            (None, _) => true,
+            (Some(text), Some(said)) => !said.is_empty() && text.contains(&format!(" {said} ")),
+            (Some(_), None) => false,
+        }
+    }
+}
+
+fn actions(value: Option<&Value>, said: &Said) -> Vec<ActionItem> {
     let Some(Value::Array(items)) = value else { return Vec::new() };
     items
         .iter()
         .filter_map(|v| match v {
-            Value::String(s) => Some(ActionItem { text: clip(s, MAX_ITEM), owner: None }),
+            Value::String(s) => Some(ActionItem { text: clip(s, MAX_ITEM), ..ActionItem::default() }),
             Value::Object(o) => {
                 let text = ["text", "task", "action"].iter().find_map(|k| o.get(*k).and_then(Value::as_str))?;
-                let owner = ["owner", "who", "assignee"]
-                    .iter()
-                    .find_map(|k| o.get(*k).and_then(Value::as_str))
-                    .map(|s| clip(s, 60))
-                    .filter(|s| !s.is_empty());
-                Some(ActionItem { text: clip(text, MAX_ITEM), owner })
+                let field = |keys: &[&str]| keys.iter().find_map(|k| o.get(*k).and_then(Value::as_str));
+                let owner = field(&["owner", "who", "assignee"]).map(|s| clip(s, 60)).filter(|s| !s.is_empty());
+                let due = field(&["due", "due_date", "by"])
+                    .and_then(LocalDate::parse)
+                    .filter(|_| said.allows(field(&["due_said", "said"])));
+                let topic = field(&["topic"]).map(|s| clip(s, MAX_TOPIC_NAME)).filter(|s| !s.is_empty());
+                Some(ActionItem { text: clip(text, MAX_ITEM), owner, due, topic, added: false })
             }
             _ => None,
         })
@@ -147,6 +213,7 @@ fn parse_at(at: &str) -> Option<u64> {
 /// What one update adds, as read from the model's answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Update {
+    pub title: Option<String>,
     pub summary: Option<String>,
     pub topics: Vec<Topic>,
     /// Open questions the new lines answer (as the model quoted them).
@@ -157,17 +224,12 @@ impl Update {
     /// Reads the model's answer leniently: the first `{` to the last `}` (code fences and chatter
     /// around it don't matter), missing keys empty, items as strings or objects.
     pub fn parse(answer: &str) -> Result<Update, String> {
-        let (Some(start), Some(end)) = (answer.find('{'), answer.rfind('}')) else {
-            return Err("the answer has no JSON object".into());
-        };
-        if end < start {
-            return Err("the answer has no JSON object".into());
-        }
-        let value: Value = serde_json::from_str(&answer[start..=end]).map_err(|e| format!("not JSON: {e}"))?;
-        let mut update = Update {
-            summary: value.get("summary").and_then(Value::as_str).map(|s| clip(s, MAX_SUMMARY)).filter(|s| !s.is_empty()),
-            ..Update::default()
-        };
+        Ok(Self::from_value(&object(answer)?, &Said(None)))
+    }
+
+    fn from_value(value: &Value, said: &Said) -> Update {
+        let text = |key: &str, max: usize| value.get(key).and_then(Value::as_str).map(|s| clip(s, max)).filter(|s| !s.is_empty());
+        let mut update = Update { title: text("title", MAX_TITLE), summary: text("summary", MAX_SUMMARY), ..Update::default() };
         if let Some(Value::Array(topics)) = value.get("topics") {
             for t in topics {
                 let title = ["topic", "title", "name"].iter().find_map(|k| t.get(*k).and_then(Value::as_str)).unwrap_or("");
@@ -181,15 +243,199 @@ impl Update {
                     at_ms: t.get("at").and_then(Value::as_str).and_then(parse_at),
                     points: strings(t.get("points")),
                     decisions: strings(t.get("decisions")),
-                    actions: actions(t.get("actions").or_else(|| t.get("action_items"))),
+                    actions: actions(t.get("todos").or_else(|| t.get("actions")).or_else(|| t.get("action_items")), said),
                     questions: strings(t.get("questions")).into_iter().map(|text| Question { text, answered: false }).collect(),
                     touched: 0,
                 });
             }
         }
         update.answered.extend(strings(value.get("answered")));
-        Ok(update)
+        update
     }
+}
+
+/// The JSON object in a model's answer: the first `{` to the last `}` (code fences and chatter
+/// around it don't matter). An answer that stops before the object ends (a long one can) is read
+/// with what's missing closed, so what it does have isn't lost.
+fn object(answer: &str) -> Result<Value, String> {
+    let Some(start) = answer.find('{') else { return Err("the answer has no JSON object".into()) };
+    let repaired = || {
+        let value: Value = serde_json::from_str(&closed(answer[start..].trim_end())?).ok()?;
+        value.as_object().is_some_and(|o| !o.is_empty()).then_some(value)
+    };
+    match answer.rfind('}').filter(|&end| end > start) {
+        Some(end) => serde_json::from_str(&answer[start..=end]).or_else(|e| repaired().ok_or(e)).map_err(|e| format!("not JSON: {e}")),
+        None => repaired().ok_or_else(|| "the answer has no JSON object".into()),
+    }
+}
+
+/// `text` (JSON cut off part-way) with its open string, arrays and objects closed, after
+/// dropping a trailing `,` or `:` that has nothing after it; `None` when it isn't cut off.
+fn closed(text: &str) -> Option<String> {
+    let (mut open, mut in_string, mut escaped) = (Vec::new(), false, false);
+    for c in text.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '{' | '[' if !in_string => open.push(if c == '{' { '}' } else { ']' }),
+            '}' | ']' if !in_string => {
+                if open.pop() != Some(c) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if open.is_empty() && !in_string {
+        return None;
+    }
+    let mut out = text.to_owned();
+    if in_string {
+        out.push('"');
+    }
+    let trimmed = out.trim_end().trim_end_matches([',', ':']).len();
+    out.truncate(trimmed);
+    out.extend(open.iter().rev());
+    Some(out)
+}
+
+/// The notes on (part of) a whole transcript, as read from the model's answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinalNotes {
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub topics: Vec<Topic>,
+    pub todos: Vec<ActionItem>,
+}
+
+impl FinalNotes {
+    /// As leniently as [`Update::parse`]; a topic's own to-dos become to-dos under it. A due date
+    /// is kept only when it's a date and the words that said it (`due_said`) are in `transcript`,
+    /// the part the notes are on, so a date the model made up is left out.
+    pub fn parse(answer: &str, transcript: &str) -> Result<FinalNotes, String> {
+        let value = object(answer)?;
+        let said = Said::of(transcript);
+        let update = Update::from_value(&value, &said);
+        let mut todos = actions(value.get("todos").or_else(|| value.get("action_items")).or_else(|| value.get("actions")), &said);
+        let mut topics = update.topics;
+        for topic in &mut topics {
+            for mut action in topic.actions.drain(..) {
+                action.topic.get_or_insert_with(|| topic.title.clone());
+                todos.push(action);
+            }
+        }
+        Ok(FinalNotes { title: update.title, summary: update.summary, topics, todos })
+    }
+}
+
+/// The overall title and summary of a conversation noted in parts (see [`combine_messages`]).
+pub fn parse_combined(answer: &str) -> Result<(Option<String>, Option<String>), String> {
+    let update = Update::from_value(&object(answer)?, &Said(None));
+    Ok((update.title, update.summary))
+}
+
+/// A transcript in parts of at most `max` bytes, cut between lines (a longer line on its own is
+/// cut where it must); blank parts are left out.
+pub fn split_transcript(text: &str, max: usize) -> Vec<&str> {
+    // At least one character of any width fits, so every cut moves on.
+    let max = max.max(4);
+    let mut parts = Vec::new();
+    let (mut start, mut pos) = (0, 0);
+    for line in text.split_inclusive('\n') {
+        let next = pos + line.len();
+        if next - start > max && pos > start {
+            parts.push(&text[start..pos]);
+            start = pos;
+        }
+        while next - start > max {
+            let mut cut = start + max;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            parts.push(&text[start..cut]);
+            start = cut;
+        }
+        pos = next;
+    }
+    if pos > start {
+        parts.push(&text[start..pos]);
+    }
+    parts.retain(|p| !p.trim().is_empty());
+    parts
+}
+
+/// "Monday, 2026-11-02": a date the model can count days from.
+fn day_words(date: LocalDate) -> String {
+    format!("{}, {date}", WEEKDAYS[usize::from(date.weekday())])
+}
+
+/// The spelling rule for names and terms the corrections know.
+fn vocabulary_rule(vocabulary: &[&str]) -> String {
+    if vocabulary.is_empty() {
+        return String::new();
+    }
+    format!("\n- Spell these names and terms this way (speech-to-text often gets them wrong): {}.", vocabulary.join(", "))
+}
+
+/// How long a transcript runs and how many topics that's worth (one every 3–6 minutes), so a long
+/// conversation isn't squeezed into a few topics: "It runs from 00:00:00 to 00:40:18 (40 minutes),
+/// so expect about 7–13 topics.", or nothing without times.
+fn span_words(text: &str) -> String {
+    let times: Vec<(&str, u64)> = text
+        .lines()
+        .filter_map(|line| {
+            let at = line.strip_prefix('[')?.split(']').next()?;
+            Some((at, parse_at(at)?))
+        })
+        .collect();
+    let (Some(&(first, start)), Some(&(last, end))) = (times.first(), times.last()) else { return String::new() };
+    let minutes = end.saturating_sub(start) / 60_000;
+    let (fewest, most) = ((minutes / 6).max(1), (minutes / 3).max(2));
+    format!("It runs from {first} to {last} ({minutes} minutes), so expect about {fewest}–{most} topics.\n")
+}
+
+/// The request for the notes on part `part` (from 1) of `parts` of a whole transcript, `text`,
+/// of a conversation on `date`. `earlier_topics` are the topics the earlier parts found.
+pub fn final_messages(
+    text: &str,
+    (part, parts): (usize, usize),
+    earlier_topics: &[&str],
+    date: Option<LocalDate>,
+    vocabulary: &[&str],
+) -> Vec<Message> {
+    let system = format!("{FINAL_SYSTEM}{}", vocabulary_rule(vocabulary));
+    let mut user = String::new();
+    if let Some(date) = date {
+        user.push_str(&format!("The conversation was on {}.\n", day_words(date)));
+    }
+    if parts > 1 {
+        user.push_str(&format!(
+            "The transcript is long, so it comes in parts; this is part {part} of {parts}. Write the notes on this part only.\n"
+        ));
+        if !earlier_topics.is_empty() {
+            user.push_str(&format!(
+                "Topics in the earlier parts: {}. If this part starts in the middle of the last one, give that topic the same name.\n",
+                earlier_topics.join("; ")
+            ));
+        }
+    }
+    user.push_str(&span_words(text));
+    user.push_str(&format!("\nTranscript:\n{text}"));
+    vec![Message::new(Role::System, system), Message::new(Role::User, user)]
+}
+
+/// The request for the whole conversation's title and summary from its parts' summaries.
+pub fn combine_messages(summaries: &[String], topics: &[&str], date: Option<LocalDate>) -> Vec<Message> {
+    let mut user = String::new();
+    if let Some(date) = date {
+        user.push_str(&format!("The conversation was on {}.\n", day_words(date)));
+    }
+    for (i, summary) in summaries.iter().enumerate() {
+        user.push_str(&format!("Part {}: {summary}\n", i + 1));
+    }
+    user.push_str(&format!("Topics: {}.", topics.join("; ")));
+    vec![Message::new(Role::System, COMBINE_SYSTEM.to_owned()), Message::new(Role::User, user)]
 }
 
 fn add<T>(list: &mut Vec<T>, items: Vec<T>, text: impl Fn(&T) -> &str) {
@@ -213,6 +459,9 @@ impl Notes {
     /// repeated, nothing removed (answered questions are marked, not dropped).
     pub fn merge(&mut self, update: Update) {
         self.updates += 1;
+        if let Some(title) = update.title {
+            self.title = Some(title);
+        }
         if let Some(summary) = update.summary {
             self.summary = summary;
         }
@@ -275,6 +524,13 @@ impl Notes {
             }
         };
         fix(&mut self.summary);
+        if let Some(title) = self.title.as_mut() {
+            fix(title);
+        }
+        for a in &mut self.todos {
+            fix(&mut a.text);
+            a.owner.iter_mut().chain(a.topic.iter_mut()).for_each(&mut fix);
+        }
         for t in &mut self.topics {
             fix(&mut t.title);
             t.points.iter_mut().for_each(&mut fix);
@@ -319,6 +575,62 @@ impl Notes {
         self.topics.iter().flat_map(|t| t.actions.iter().map(move |a| (t, a)))
     }
 
+    /// The to-dos, with the topic each came up under: the conversation's (written from the whole
+    /// transcript) or, before that, each topic's actions. Their order is how they're picked.
+    pub fn todo_items(&self) -> Vec<(Option<&str>, &ActionItem)> {
+        if self.whole {
+            self.todos.iter().map(|a| (a.topic.as_deref(), a)).collect()
+        } else {
+            self.actions().map(|(t, a)| (Some(t.title.as_str()), a)).collect()
+        }
+    }
+
+    /// Marks the to-dos at these positions (in [`todo_items`](Self::todo_items)) as added to the
+    /// user's list.
+    pub fn mark_added(&mut self, picked: &[usize]) {
+        let todos: Vec<&mut ActionItem> = if self.whole {
+            self.todos.iter_mut().collect()
+        } else {
+            self.topics.iter_mut().flat_map(|t| t.actions.iter_mut()).collect()
+        };
+        for (i, a) in todos.into_iter().enumerate() {
+            if picked.contains(&i) {
+                a.added = true;
+            }
+        }
+    }
+
+    /// The notes written from a whole transcript, in `parts`: their topics merged by name (as
+    /// updates are), their to-dos once each, and the title and summary from `combined` when the
+    /// parts were combined (else the first part's).
+    pub fn from_final(parts: Vec<FinalNotes>, combined: Option<(Option<String>, Option<String>)>) -> Notes {
+        let mut notes = Notes { whole: true, ..Notes::default() };
+        let (mut title, mut summary) = (None, None);
+        for part in parts {
+            title = title.or(part.title);
+            summary = summary.or(part.summary);
+            notes.merge(Update { topics: part.topics, ..Update::default() });
+            add(&mut notes.todos, part.todos, |a| a.text.as_str());
+        }
+        if let Some((combined_title, combined_summary)) = combined {
+            title = combined_title.or(title);
+            summary = combined_summary.or(summary);
+        }
+        notes.title = title;
+        notes.summary = summary.unwrap_or_default();
+        // An outline: topics in the order they came up (ones without a time last), and the to-dos
+        // in the order of their topics.
+        notes.topics.sort_by_key(|t| t.at_ms.unwrap_or(u64::MAX));
+        let place = |todo: &ActionItem| {
+            let k = todo.topic.as_deref().map(key);
+            notes.topics.iter().position(|t| Some(key(&t.title)) == k).unwrap_or(usize::MAX)
+        };
+        let mut todos = std::mem::take(&mut notes.todos);
+        todos.sort_by_key(|todo| place(todo));
+        notes.todos = todos;
+        notes
+    }
+
     pub fn open_questions(&self) -> impl Iterator<Item = (&Topic, &Question)> {
         self.topics.iter().flat_map(|t| t.questions.iter().filter(|q| !q.answered).map(move |q| (t, q)))
     }
@@ -343,14 +655,13 @@ impl Notes {
 
     /// The request for an update: the notes so far (bounded) and the new lines. `vocabulary`
     /// holds names and terms as they should be spelled (from the corrections).
-    pub fn update_messages(&self, new_lines: &[String], finished: bool, vocabulary: &[&str]) -> Vec<Message> {
+    /// `ask_title`: the conversation has no title yet (neither the user's nor the model's).
+    pub fn update_messages(&self, new_lines: &[String], finished: bool, vocabulary: &[&str], ask_title: bool) -> Vec<Message> {
         let mut system = SYSTEM.to_owned();
-        if !vocabulary.is_empty() {
-            system.push_str(&format!(
-                "\n- Spell these names and terms this way (speech-to-text often gets them wrong): {}.",
-                vocabulary.join(", ")
-            ));
+        if ask_title {
+            system.push_str(ASK_TITLE);
         }
+        system.push_str(&vocabulary_rule(vocabulary));
         let mut user = format!("Notes so far:\n{}\n\nNewest transcript lines:\n{}", self.context(), new_lines.join("\n"));
         if finished {
             user.push_str("\n\nThe conversation has ended: also write the final summary of the whole conversation.");
@@ -378,7 +689,17 @@ impl Notes {
             }
         };
         section(&mut out, "Decisions", self.decisions().map(|(t, d)| format!("{d} _({})_", t.title)).collect());
-        section(&mut out, "Action items", self.actions().map(|(_, a)| format!("[ ] {}", action_text(a))).collect());
+        section(
+            &mut out,
+            "Action items",
+            self.todo_items()
+                .into_iter()
+                .map(|(_, a)| match a.added {
+                    true => format!("[x] {} _(on the To-do list)_", action_text(a)),
+                    false => format!("[ ] {}", action_text(a)),
+                })
+                .collect(),
+        );
         section(&mut out, "Open questions", self.open_questions().map(|(_, q)| q.text.clone()).collect());
         if !self.topics.is_empty() {
             out.push_str("## Topics\n\n");
@@ -407,10 +728,21 @@ impl Notes {
 }
 
 /// An action item with its owner: `Send the deck (Sam)`.
-pub fn action_text(a: &ActionItem) -> String {
+pub fn action_label(a: &ActionItem) -> String {
     match &a.owner {
         Some(owner) => format!("{} ({owner})", a.text),
         None => a.text.clone(),
+    }
+}
+
+/// An action item with its owner and due date: `Send the deck (Sam, due Fri 2026-11-06)`.
+pub fn action_text(a: &ActionItem) -> String {
+    let due = a.due.map(|d| format!("due {} {d}", &WEEKDAYS[usize::from(d.weekday())][..3]));
+    match (&a.owner, due) {
+        (Some(owner), Some(due)) => format!("{} ({owner}, {due})", a.text),
+        (Some(owner), None) => format!("{} ({owner})", a.text),
+        (None, Some(due)) => format!("{} ({due})", a.text),
+        (None, None) => a.text.clone(),
     }
 }
 
@@ -495,6 +827,13 @@ impl Notes {
                 }
             }
         }
+        for a in self.todos.iter().filter(|_| self.whole) {
+            let topic = a.topic.clone();
+            let text = action_text(a);
+            if let Some(score) = query.matches(&format!("{} {text}", topic.as_deref().unwrap_or(""))) {
+                hits.push(NoteHit { topic, kind: "action", text, score });
+            }
+        }
         // Stable: equal scores keep the notes' order.
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits
@@ -531,7 +870,7 @@ mod tests {
         let t = &u.topics[0];
         assert_eq!((t.title.as_str(), t.at_ms), ("Dates", Some(65_000)));
         assert_eq!(t.points, vec!["12th proposed", "QA needs a week"]);
-        assert_eq!(t.actions[1], ActionItem { text: "send deck".into(), owner: Some("Sam".into()) });
+        assert_eq!(t.actions[1], ActionItem { text: "send deck".into(), owner: Some("Sam".into()), ..ActionItem::default() });
         assert_eq!(t.actions.len(), 2);
         assert!(Update::parse("no notes").is_err());
         assert!(Update::parse("} {").is_err());
@@ -604,7 +943,7 @@ mod tests {
         assert!(md.contains("### Launch date (00:00:10)\n\n- QA needs a week\n- **Decision:** Ship on the 19th\n"));
         let back: Notes = serde_json::from_str(&serde_json::to_string(&notes).unwrap()).unwrap();
         assert_eq!(back, notes);
-        let messages = notes.update_messages(&["[00:00:05] hello".into()], true, &["Jessie", "Qwen"]);
+        let messages = notes.update_messages(&["[00:00:05] hello".into()], true, &["Jessie", "Qwen"], false);
         let request = crate::chat::build_request("m", &messages, &[], &Default::default());
         assert!(request.contains("hello") && request.contains("final summary") && request.contains("Launch date"));
         assert!(request.contains("this way (speech-to-text often gets them wrong): Jessie, Qwen."));
@@ -656,8 +995,149 @@ mod tests {
         let t = &notes.topics[0];
         assert_eq!((t.title.as_str(), t.at_ms), ("Jessie's model", Some(30_000)));
         assert_eq!(t.points, vec!["Qwen moved to low thinking", "Converges faster"]);
-        assert_eq!(t.actions[0], ActionItem { text: "Post the ID for Jessie".into(), owner: Some("Jessie".into()) });
+        assert_eq!(t.actions[0], ActionItem { text: "Post the ID for Jessie".into(), owner: Some("Jessie".into()), ..ActionItem::default() });
         assert_eq!(t.questions[0].text, "Will Jessie rerun it?");
         assert_eq!(notes.correct(&fixes), 0, "nothing left to fix");
+    }
+
+    #[test]
+    fn final_notes_read_titles_and_todos() {
+        let answer = r#"Sure: {"title": "Q3 launch planning", "summary": "Launch moved to the 19th.",
+            "topics": [{"topic": "Launch date", "at": "00:00:10", "points": ["QA needs a week"],
+                        "todos": [{"text": "Tell sales", "owner": "Ana"}]}],
+            "todos": [{"text": "Send the deck", "owner": "Sam", "due": "2026-11-06", "due_said": "by Friday", "topic": "Launch date"},
+                      {"text": "Book the room", "due": "Friday"}, "Order pizza"]}"#;
+        let f = FinalNotes::parse(answer, "[00:00:10] Sam, the deck by friday.").unwrap();
+        assert_eq!((f.title.as_deref(), f.summary.as_deref()), (Some("Q3 launch planning"), Some("Launch moved to the 19th.")));
+        assert!(f.topics[0].actions.is_empty(), "a topic's to-dos become the notes' to-dos");
+        let todos: Vec<String> = f.todos.iter().map(action_text).collect();
+        assert_eq!(todos, vec!["Send the deck (Sam, due Fri 2026-11-06)", "Book the room", "Order pizza", "Tell sales (Ana)"]);
+        assert_eq!(f.todos[3].topic.as_deref(), Some("Launch date"));
+        assert_eq!(parse_combined(r#"{"title": "All hands", "summary": "Two parts."}"#).unwrap(), (Some("All hands".into()), Some("Two parts.".into())));
+    }
+
+    #[test]
+    fn due_dates_stand_only_when_the_transcript_says_them() {
+        let answer = json!({ "topics": [{ "topic": "Deck", "todos": [
+            { "text": "Said", "due": "2026-11-06", "due_said": "By Friday," },
+            { "text": "Not said", "due": "2026-11-06", "due_said": "next week" },
+            { "text": "No words", "due": "2026-11-06" },
+            { "text": "Part of a word", "due": "2026-11-02", "due_said": "day" },
+        ]}]});
+        let f = FinalNotes::parse(&answer.to_string(), "[00:01:00] Sam sends the deck by friday. Today's agenda.").unwrap();
+        let dues: Vec<(&str, Option<LocalDate>)> = f.todos.iter().map(|a| (a.text.as_str(), a.due)).collect();
+        assert_eq!(dues, vec![("Said", LocalDate::parse("2026-11-06")), ("Not said", None), ("No words", None), ("Part of a word", None)]);
+        // The live notes don't ask for the words.
+        let update = Update::parse(r#"{"topics": [{"topic": "Deck", "actions": [{"text": "Send", "due": "2026-11-06"}]}]}"#).unwrap();
+        assert_eq!(update.topics[0].actions[0].due, LocalDate::parse("2026-11-06"));
+    }
+
+    #[test]
+    fn final_notes_are_an_outline_in_time_order() {
+        let answer = json!({ "topics": [
+            { "topic": "Code", "at": "00:13:57", "todos": ["Push the code"] },
+            { "topic": "Gold set", "at": "00:09:29", "todos": ["Fix the grader"] },
+            { "topic": "Untimed" },
+            { "topic": "Opening", "at": "00:00:00" },
+        ]});
+        let notes = Notes::from_final(vec![FinalNotes::parse(&answer.to_string(), "").unwrap()], None);
+        let topics: Vec<&str> = notes.topics.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(topics, vec!["Opening", "Gold set", "Code", "Untimed"]);
+        let todos: Vec<&str> = notes.todos.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(todos, vec!["Fix the grader", "Push the code"], "to-dos follow their topics");
+    }
+
+    #[test]
+    fn an_answer_cut_off_keeps_what_it_has() {
+        let cut = r#"{"title": "Launch", "topics": [{"topic": "Dates", "points": ["12th", "19"#;
+        let f = FinalNotes::parse(cut, "").unwrap();
+        assert_eq!((f.title.as_deref(), f.topics[0].points.clone()), (Some("Launch"), vec!["12th".to_owned(), "19".to_owned()]));
+        let cut = r#"{"title": "Launch", "topics": [{"topic": "Dates", "points": ["12th"]}]"#;
+        assert_eq!(FinalNotes::parse(cut, "").unwrap().topics.len(), 1);
+        assert_eq!(closed(r#"{"a": [1,"#).as_deref(), Some(r#"{"a": [1]}"#));
+        assert_eq!(closed(r#"{"a": "x\\"}"#), None, "not cut off");
+        assert!(FinalNotes::parse(r#"{"a": ]"#, "").is_err());
+    }
+
+    #[test]
+    fn the_final_prompt_says_how_long_the_conversation_ran() {
+        let text = "[00:00:00] hi\n[00:20:30] middle\n[00:40:18] bye\n";
+        assert_eq!(span_words(text), "It runs from 00:00:00 to 00:40:18 (40 minutes), so expect about 6–13 topics.\n");
+        assert_eq!(span_words("[00:00:00] hi\n"), "It runs from 00:00:00 to 00:00:00 (0 minutes), so expect about 1–2 topics.\n");
+        assert_eq!(span_words("no times"), "");
+        let messages = final_messages(text, (1, 1), &[], None, &[]);
+        let request = crate::chat::build_request("m", &messages, &[], &Default::default());
+        assert!(request.contains("expect about 6–13 topics"));
+    }
+
+    #[test]
+    fn transcripts_split_between_lines() {
+        let text = "[00:00:01] one\n[00:00:02] two\n[00:00:03] three\n";
+        assert_eq!(split_transcript(text, 1000), vec![text]);
+        assert_eq!(split_transcript(text, 32), vec!["[00:00:01] one\n[00:00:02] two\n", "[00:00:03] three\n"]);
+        let long = format!("{}\nshort\n", "é".repeat(10));
+        let parts = split_transcript(&long, 7);
+        assert!(parts.iter().all(|p| p.len() <= 7), "{parts:?}");
+        assert_eq!(parts.concat(), long, "nothing lost, cut on character boundaries");
+        assert!(split_transcript(" \n\n", 10).is_empty());
+    }
+
+    #[test]
+    fn notes_from_parts_merge_topics_and_todos() {
+        let part = |answer: Value| FinalNotes::parse(&answer.to_string(), "").unwrap();
+        let one = part(json!({ "title": "Launch", "summary": "Part one.", "topics": [{ "topic": "Dates", "points": ["12th"] }],
+            "todos": [{ "text": "Send the deck", "owner": "Sam" }] }));
+        let two = part(json!({ "summary": "Part two.", "topics": [{ "topic": "dates", "points": ["19th"] }, { "topic": "Budget" }],
+            "todos": [{ "text": "send the deck" }, { "text": "Ask finance" }] }));
+        let notes = Notes::from_final(vec![one.clone()], None);
+        assert_eq!((notes.title.as_deref(), notes.summary.as_str(), notes.whole), (Some("Launch"), "Part one.", true));
+        let notes = Notes::from_final(vec![one, two], Some((Some("Launch review".into()), Some("Both parts.".into()))));
+        assert_eq!((notes.title.as_deref(), notes.summary.as_str()), (Some("Launch review"), "Both parts."));
+        assert_eq!(notes.topics.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["Dates", "Budget"]);
+        assert_eq!(notes.topics[0].points, vec!["12th", "19th"]);
+        assert_eq!(notes.todos.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), vec!["Send the deck", "Ask finance"]);
+    }
+
+    #[test]
+    fn todos_are_the_whole_notes_or_else_the_topics_actions() {
+        let mut live = Notes::default();
+        live.merge(update(json!({ "topics": [{ "topic": "Launch", "actions": [{ "text": "Tell sales", "owner": "Ana" }, "Book room"] }] })));
+        let items: Vec<(Option<&str>, String)> = live.todo_items().into_iter().map(|(t, a)| (t, action_text(a))).collect();
+        assert_eq!(items, vec![(Some("Launch"), "Tell sales (Ana)".into()), (Some("Launch"), "Book room".into())]);
+        live.mark_added(&[1]);
+        assert!(!live.topics[0].actions[0].added && live.topics[0].actions[1].added);
+
+        let mut whole = Notes::from_final(vec![FinalNotes::parse(r#"{"todos": [{"text": "Send the deck", "due": "2026-11-06", "due_said": "Friday"}, "Ask finance"]}"#, "by Friday").unwrap()], None);
+        whole.mark_added(&[0]);
+        let md = whole.to_markdown("Launch", None);
+        assert!(md.contains("## Action items\n\n- [x] Send the deck (due Fri 2026-11-06) _(on the To-do list)_\n- [ ] Ask finance\n"), "{md}");
+        let back: Notes = serde_json::from_str(&serde_json::to_string(&whole).unwrap()).unwrap();
+        assert_eq!(back, whole);
+        let old: Notes = serde_json::from_str(r#"{"summary": "s", "topics": [{"title": "t", "actions": [{"text": "a"}]}], "updates": 3}"#).unwrap();
+        assert_eq!((old.whole, old.todo_items().len(), old.title), (false, 1, None));
+        assert_eq!(whole.search(&Query::parse("finance").unwrap())[0].kind, "action");
+    }
+
+    #[test]
+    fn prompts_ask_for_a_title_and_give_the_date() {
+        let notes = Notes::default();
+        let system = |m: &[Message]| {
+            let request: Value = serde_json::from_str(&crate::chat::build_request("m", m, &[], &Default::default())).unwrap();
+            request["messages"][0]["content"].as_str().unwrap().to_owned()
+        };
+        assert!(system(&notes.update_messages(&[], false, &[], true)).contains("\"title\""));
+        assert!(!system(&notes.update_messages(&[], false, &[], false)).contains("\"title\""));
+        let mut titled = Notes::default();
+        titled.merge(update(json!({ "title": "Budget review" })));
+        assert_eq!(titled.title.as_deref(), Some("Budget review"));
+
+        let date = LocalDate::parse("2026-11-02");
+        let messages = final_messages("[00:00:01] hi", (2, 3), &["Dates", "Budget"], date, &["Jessie"]);
+        let request = crate::chat::build_request("m", &messages, &[], &Default::default());
+        assert!(request.contains("Monday, 2026-11-02") && request.contains("part 2 of 3") && request.contains("Dates; Budget"));
+        assert!(request.contains("[00:00:01] hi") && request.contains("this way (speech-to-text often gets them wrong): Jessie."));
+        let combine = combine_messages(&["One.".into(), "Two.".into()], &["Dates"], date);
+        let request = crate::chat::build_request("m", &combine, &[], &Default::default());
+        assert!(request.contains("Part 1: One.") && request.contains("Part 2: Two."));
     }
 }

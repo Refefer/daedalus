@@ -5,7 +5,10 @@
 
 use serde_json::Value;
 
-use super::{COLUMNS, IconName, MAX_CARDS, MAX_WIDGETS, Tone};
+use super::layout::{
+    self, COLUMN_WIDTH, GAP, MAX_ROWS, MIN_PLOT, Placing, ROW_HEIGHT, SCREEN_ROWS, SPACING, TITLE, card_height, content_height, preferred_height,
+};
+use super::{COLUMNS, IconName, MAX_CARDS, MAX_WIDGETS, Tone, content_width};
 
 /// One widget kind: what it's for, examples, and what's easy to get wrong.
 pub struct WidgetDoc {
@@ -65,7 +68,7 @@ pub const WIDGETS: &[WidgetDoc] = &[
             r#"{"type":"chart","label":"Rain chance","unit":"%","style":"area","points":[10,20,60,80,40],"labels":["2p","3p","4p","5p","6p"],"y_min":0,"y_max":100,"color":"info","height":"small"}"#,
             r#"{"type":"chart","label":"Highs and lows","unit":"°","series":[{"name":"High","points":[63,65,71,68],"color":"warn"},{"name":"Low","points":[46,48,52,50],"color":"info"}],"labels":["Thu","Fri","Sat","Sun"]}"#,
         ],
-        tips: "The numbers to plot go in points (2–64 numbers), or in series for up to 3 lines or bar groups of the \
+        tips: "The numbers to plot go in points (2–64 numbers), or in series for up to 5 lines or bar groups of the \
                same length, each {name?, points, color?}; named series get a legend. labels gives one x label per point, \
                drawn under it. y_min and y_max fix the axis (by default it is rounded from the data; bars start at 0); \
                unit is added to the axis numbers. values: true writes each number at its point or bar; it is a switch, \
@@ -165,32 +168,143 @@ pub const WIDGETS: &[WidgetDoc] = &[
     },
 ];
 
-/// Whole `ui_show` calls: what to show for a request, and a rearrangement of it.
+/// Whole `ui_show` calls: what to show for a request, and a rearrangement of it. Each fills
+/// its slots (the tests lay every one out), and gives positions, which [`example_scene`] drops
+/// when the device places cards itself.
 pub const SCENES: &[(&str, &str)] = &[
     (
-        "Weather now with the week (two half-width cards, then full-width ones)",
-        r#"{"title":"Weather","cards":[{"span":2,"widgets":[{"type":"stat","label":"Now","value":61,"unit":"°F","color":"warn"},{"type":"text","text":"Sunny until 4, showers tonight."}]},{"span":2,"widgets":[{"type":"gauge","label":"Rain chance tonight","value":70,"unit":"%","color":"info"}]},{"span":4,"title":"This week","widgets":[{"type":"tiles","tiles":[{"label":"Mon","icon":"sun","value":"63°","detail":"46°"},{"label":"Tue","icon":"rain","value":"58°","detail":"44°"},{"label":"Wed","icon":"cloud","value":"60°","detail":"45°"},{"label":"Thu","icon":"sun","value":"66°","detail":"48°"}]}]}]}"#,
+        "Weather now and the week: small cards across the top, tiles below",
+        r#"{"title":"Weather","cards":[{"span":1,"rows":2,"col":1,"row":1,"widgets":[{"type":"stat","label":"Now","value":61,"unit":"°F","color":"warn"}]},{"span":1,"rows":2,"col":2,"row":1,"widgets":[{"type":"stat","label":"Rain tonight","value":70,"unit":"%","color":"info"}]},{"span":2,"rows":2,"col":3,"row":1,"widgets":[{"type":"icon","name":"sun","label":"Sunny until 4"}]},{"span":4,"rows":4,"col":1,"row":3,"title":"This week","widgets":[{"type":"tiles","tiles":[{"label":"Mon","icon":"sun","value":"63°","detail":"46°"},{"label":"Tue","icon":"rain","value":"58°","detail":"44°"},{"label":"Wed","icon":"cloud","value":"60°","detail":"45°"},{"label":"Thu","icon":"sun","value":"66°","detail":"48°"}]}]}]}"#,
     ),
     (
-        "Two charts side by side",
-        r#"{"title":"Energy","cards":[{"span":2,"title":"Solar (kWh)","widgets":[{"type":"chart","style":"bars","points":[12,15,9,14],"labels":["Mon","Tue","Wed","Thu"],"values":true,"color":"good"}]},{"span":2,"title":"Grid (kWh)","widgets":[{"type":"chart","style":"line","points":[8,6,11,7],"labels":["Mon","Tue","Wed","Thu"],"color":"warn"}]}]}"#,
+        "Two charts side by side, each a half-width card a screen tall",
+        r#"{"title":"Energy","cards":[{"span":2,"rows":6,"col":1,"row":1,"title":"Solar (kWh)","widgets":[{"type":"chart","style":"bars","points":[12,15,9,14],"labels":["Mon","Tue","Wed","Thu"],"values":true,"color":"good"}]},{"span":2,"rows":6,"col":3,"row":1,"title":"Grid (kWh)","widgets":[{"type":"chart","style":"line","points":[8,6,11,7],"labels":["Mon","Tue","Wed","Thu"],"color":"warn"}]}]}"#,
     ),
     (
-        "The same charts rearranged: stacked full width, grid first, and taller (\"put the grid one on top\", \"make them bigger\")",
-        r#"{"title":"Energy","cards":[{"span":4,"title":"Grid (kWh)","widgets":[{"type":"chart","style":"line","points":[8,6,11,7],"labels":["Mon","Tue","Wed","Thu"],"color":"warn","height":"large"}]},{"span":4,"title":"Solar (kWh)","widgets":[{"type":"chart","style":"bars","points":[12,15,9,14],"labels":["Mon","Tue","Wed","Thu"],"values":true,"color":"good","height":"large"}]}]}"#,
+        "The same charts stacked full width, grid on top (\"put the grid one on top\"): two rows-3 cards fill the screen",
+        r#"{"title":"Energy","cards":[{"span":4,"rows":3,"col":1,"row":1,"title":"Grid (kWh)","widgets":[{"type":"chart","style":"line","points":[8,6,11,7],"labels":["Mon","Tue","Wed","Thu"],"color":"warn"}]},{"span":4,"rows":3,"col":1,"row":4,"title":"Solar (kWh)","widgets":[{"type":"chart","style":"bars","points":[12,15,9,14],"labels":["Mon","Tue","Wed","Thu"],"values":true,"color":"good"}]}]}"#,
     ),
     (
-        "A schedule with what's next",
-        r#"{"title":"Team schedule","cards":[{"span":4,"title":"Next game","title_align":"center","widgets":[{"type":"text","text":"Sat Mar 7 vs Riverside, 3:30 PM","size":"large","align":"center"},{"type":"chips","chips":["Home",{"text":"League","color":"info"}]}]},{"span":4,"title":"Rest of the season","widgets":[{"type":"table","columns":[{"label":"Date"},{"label":"Opponent"},{"label":"Time"}],"rows":[["Mar 14","at Hilltop","12:00 PM"],["Mar 21","Lakeside","TBA"]],"striped":true}]}]}"#,
+        "A tall card beside two stacked ones",
+        r#"{"title":"Today","cards":[{"span":2,"rows":6,"col":1,"row":1,"title":"Agenda","widgets":[{"type":"agenda","events":[{"time":"8:00","title":"Gym","state":"past"},{"time":"9:30","title":"Standup","detail":"Room 2","state":"now"},{"time":"11:00","title":"Design review","detail":"Room 4","state":"next"},{"time":"1:00 PM","title":"Lunch with Sam"},{"time":"3:00 PM","title":"Dentist","detail":"Dr. Lee"},{"time":"6:30 PM","title":"Swim practice"}]}]},{"span":2,"rows":3,"col":3,"row":1,"title":"Outside","widgets":[{"type":"stat","label":"Now","value":61,"unit":"°F","trend":"up"}]},{"span":2,"rows":3,"col":3,"row":4,"title":"Rain (%)","widgets":[{"type":"chart","style":"bars","points":[10,30,70,40],"labels":["2p","4p","6p","8p"],"y_min":0,"y_max":100,"color":"info"}]}]}"#,
     ),
     (
-        "A shopping list to tick off, with a button",
-        r#"{"title":"Groceries","cards":[{"span":3,"widgets":[{"type":"list","id":"groceries","items":["Milk","Eggs","Spinach"],"checkable":true}]},{"span":1,"widgets":[{"type":"stat","label":"Items","value":3},{"type":"button","label":"Clear done","action":{"say":"Remove the done items from my grocery list"}}]}]}"#,
+        "More than a screen: the table below the first screen scrolls (rows left out: as tall as it needs)",
+        r#"{"title":"Sales","cards":[{"span":2,"rows":2,"col":1,"row":1,"widgets":[{"type":"stat","label":"Today","value":"1,240","unit":"$"}]},{"span":2,"rows":2,"col":3,"row":1,"widgets":[{"type":"stat","label":"This month","value":"31,902","unit":"$","trend":"up","color":"good"}]},{"span":4,"rows":4,"col":1,"row":3,"title":"By day","widgets":[{"type":"chart","unit":"$","style":"area","points":[980,1410,1120,1650,1240],"labels":["Mon","Tue","Wed","Thu","Fri"]}]},{"span":4,"col":1,"row":7,"title":"Largest orders","widgets":[{"type":"table","columns":[{"label":"Customer"},{"label":"Total"}],"rows":[["Rivera Bakery","$412"],["Hilltop Cafe","$298"],["Lakeside Deli","$276"]]}]}]}"#,
     ),
 ];
 
+/// A scene example as the model should write it: without `col` and `row` when the device
+/// places cards itself.
+pub fn example_scene(json: &str, placing: Placing) -> String {
+    match placing {
+        Placing::Positions => json.to_owned(),
+        Placing::Automatic => {
+            let mut value: Value = serde_json::from_str(json).expect("examples parse");
+            for card in value["cards"].as_array_mut().into_iter().flatten() {
+                if let Some(card) = card.as_object_mut() {
+                    card.remove("col");
+                    card.remove("row");
+                }
+            }
+            value.to_string()
+        }
+    }
+}
+
+/// Heights of every widget kind, worked out by the scene layout itself.
+fn widget_heights() -> String {
+    let h = |json: &str, span: u8| -> u32 {
+        let widget: super::Widget = serde_json::from_str(json).expect("sizing examples parse");
+        preferred_height(&widget, span)
+    };
+    let per_line = |span: u8| (content_width(span) as f32 / (18.0 * 0.55)).floor() as u32;
+    let line = |size: f32| layout::line_height(size);
+    format!(
+        "text {} a line ({} small, {} large, {} huge), about {} characters a line at span 1, {} at span 2, {} at span 4; \
+         stat {} ({} with points); list {} an item ({} with a detail); table {} a row and {} for a header (a long cell wraps: {} \
+         a line more); chart: its plot, plus {} for a label, {} for x labels and {} a legend row (names wrap onto more rows); progress {}; countdown {}; \
+         icon {}; qr {} ({} with a label); button {}; toggle {}; slider {}; tiles {} with icons and details; agenda {} an \
+         event ({} with a detail) and {} between; gauge {} ({} at span 1); chips {} a row; divider {}; clock {} (with the \
+         date; big digits at span 2 or more: {})",
+        line(18.0),
+        line(14.0),
+        line(24.0),
+        line(32.0),
+        per_line(1),
+        per_line(2),
+        per_line(4),
+        h(r#"{"type":"stat","label":"A","value":1}"#, 2),
+        h(r#"{"type":"stat","label":"A","value":1,"points":[1,2]}"#, 2),
+        h(r#"{"type":"list","items":["a"]}"#, 2),
+        h(r#"{"type":"list","items":[{"text":"a","detail":"b"}]}"#, 2),
+        h(r#"{"type":"table","rows":[["a","b"]]}"#, 2),
+        h(r#"{"type":"table","columns":[{"label":"A"}],"rows":[["a"]]}"#, 2) - h(r#"{"type":"table","rows":[["a","b"]]}"#, 2),
+        line(18.0),
+        h(r#"{"type":"chart","label":"A","points":[1,2],"height":"small"}"#, 2) - 72,
+        h(r#"{"type":"chart","points":[1,2],"labels":["a","b"],"height":"small"}"#, 2) - 72,
+        h(r#"{"type":"chart","series":[{"name":"A","points":[1,2]}],"height":"small"}"#, 2) - 72,
+        h(r#"{"type":"progress","value":0.5}"#, 2),
+        h(r#"{"type":"countdown","label":"A","seconds":60}"#, 2),
+        h(r#"{"type":"icon","name":"sun"}"#, 2),
+        h(r#"{"type":"qr","payload":"a"}"#, 2),
+        h(r#"{"type":"qr","payload":"a","label":"A"}"#, 2),
+        h(r#"{"type":"button","label":"A","action":{"say":"a"}}"#, 2),
+        h(r#"{"type":"toggle","label":"A","on":false}"#, 2),
+        h(r#"{"type":"slider","label":"A","value":1}"#, 2),
+        h(r#"{"type":"tiles","tiles":[{"label":"A","icon":"sun","value":"1","detail":"b"},{"label":"B","icon":"sun","value":"2","detail":"c"}]}"#, 4),
+        h(r#"{"type":"agenda","events":[{"time":"9:00","title":"A"}]}"#, 2),
+        h(r#"{"type":"agenda","events":[{"time":"9:00","title":"A","detail":"b"}]}"#, 2),
+        10,
+        h(r#"{"type":"gauge","label":"A","value":1}"#, 2),
+        h(r#"{"type":"gauge","label":"A","value":1}"#, 1),
+        h(r#"{"type":"chips","chips":["a"]}"#, 2),
+        h(r#"{"type":"divider"}"#, 2),
+        h(r#"{"type":"clock"}"#, 1),
+        h(r#"{"type":"clock"}"#, 2),
+    )
+}
+
+/// How the grid works, with every size the model needs to plan a scene that fits.
+pub fn layout_guide(placing: Placing) -> String {
+    let heights: Vec<String> = (1..=SCREEN_ROWS).map(|r| card_height(r).to_string()).collect();
+    let inside: Vec<String> = (1..=SCREEN_ROWS).map(|r| content_height(r, false).to_string()).collect();
+    let placing_text = match placing {
+        Placing::Positions => format!(
+            "Put a card at col (1–{COLUMNS}) and row (1–{MAX_ROWS}), counted from 1 at the top left; cards can't overlap or run past \
+             column {COLUMNS}. A card without col and row goes in the first free spot that fits, in order (give only col, or only \
+             row, to keep it in that column or row)."
+        ),
+        Placing::Automatic => "Cards go in the order given, each in the first free spot that fits, row by row from the top left \
+             (a tall card on the left leaves room beside it for shorter ones)."
+            .to_owned(),
+    };
+    format!(
+        "Layout: the screen is a grid of {COLUMNS} columns × {SCREEN_ROWS} rows of slots, each about {COLUMN_WIDTH} × {ROW_HEIGHT} \
+         pixels with {GAP} between; rows past {SCREEN_ROWS} scroll. A card covers span columns (1–{COLUMNS}, default {COLUMNS}) and \
+         rows rows (1–{MAX_ROWS}). {placing_text} Leave rows out to make a card as tall as its widgets need. A card whose \
+         widgets don't fit its rows is refused, saying what it needs. The ui_show result maps where every card went and \
+         which slots are free; ui_layout shows the same for what's on screen now. At most {MAX_CARDS} cards and {MAX_WIDGETS} widgets.\n\
+         \n\
+         Sizes, in pixels: a card of rows 1–{SCREEN_ROWS} is {} tall, and its widgets get {} of that ({} less with a \
+         title), with {SPACING} between widgets. Widgets: {}. Charts and the clock grow to fill a card whose rows are \
+         given (a chart's plot at least {MIN_PLOT}); with rows left out, a chart's height is small 72, medium 120 \
+         (default) or large 180.\n\
+         \n\
+         Where widgets go: charts, tables, tiles and agendas need span 2 or more (span 4 for more than 8 chart labels or \
+         5 or more tiles). A one-row card holds one line: body or small text, chips or a divider. A stat needs rows 2 \
+         (3 with a title); a chart rows 3; a gauge rows 3 at span 1 and 4 wider; the clock rows 3 (4 for its big digits).",
+        heights.join(", "),
+        inside.join(", "),
+        TITLE + SPACING,
+        widget_heights(),
+    )
+}
+
 /// The `ui_show` tool's description. `custom_colors`: whether `#rrggbb` colours are drawn.
-pub fn ui_show_description(custom_colors: bool) -> String {
+/// The `ui_show` tool's description. `custom_colors`: whether `#rrggbb` colours are drawn;
+/// `placing`: whether the model gives cards positions.
+pub fn ui_show_description(custom_colors: bool, placing: Placing) -> String {
     let tones: Vec<String> = Tone::ALL
         .iter()
         .map(|&t| {
@@ -213,18 +327,11 @@ pub fn ui_show_description(custom_colors: bool) -> String {
          replace or clear it), so later questions can refer to it. Keep the spoken reply short when the screen holds \
          the details.\n\
          \n\
-         Layout: the screen is 800 pixels wide. Cards fill rows of {COLUMNS} columns from left to right in the order \
-         given; span (1–{COLUMNS}, default {COLUMNS}) is how many columns a card takes, so spans 2+2 or 1+3 make one \
-         row and a span-4 card a row of its own. A row is as tall as its tallest card. About 370 pixels of height show at once and \
-         more rows scroll, so put small cards side by side (a stat or gauge in span 1 or 2 beside another card) \
-         rather than stacking everything full width. A \
-         card has an optional title (title_align start (default), center or end) and its widgets stacked top to \
-         bottom. At most {MAX_CARDS} cards and {MAX_WIDGETS} widgets. Charts, tables and tiles need room: give them \
-         span 2 or more (4 for a week of tiles or more than 8 chart labels).\n\
+         {}\n\
          \n\
          To change what's shown — rearrange, resize, restyle, reorder, add or remove cards — call ui_show again with \
          the whole new scene: start from the scene on screen (in your instructions, or your last ui_show), copy its \
-         data, and change spans, order, styles or heights. ui_update only changes fields of one widget that has an \
+         data, and change spans, rows, positions, order or styles. ui_update only changes fields of one widget that has an \
          id. If a live program keeps the cards on screen, change it with live_edit instead.\n\
          \n\
          Colours: color takes a theme tone: {}{}. Tones read well in the dark and light themes. Leave color out \
@@ -233,15 +340,16 @@ pub fn ui_show_description(custom_colors: bool) -> String {
          keep: shown (default) stays until Home; home makes the scene the idle home screen (it survives restarts; \
          only when the user asks for that).\n\
          \n\
-         The result is \"shown\", sometimes with notes on how it was drawn (labels thinned out, points cut off by \
-         y_min/y_max, tiles cramped); fix those with another ui_show if they matter. No need to check the result \
-         with screen_look.\n\
+         The result is \"shown\" and the map of the grid, sometimes with notes on how it was drawn (labels thinned out, \
+         points cut off by y_min/y_max, tiles cramped, empty rows); fix those with another ui_show if they matter. No \
+         need to check the result with screen_look.\n\
          \n\
          Write each object's fields in the order the examples use (type first, then the fields in the order \
          listed in the schema): a field written out of that order can be dropped.\n\
          \n\
          Widgets (each is an object with type and that kind's fields; id is optional, a-z 0-9 _ -, for \
          ui_update):\n",
+        layout_guide(placing),
         tones.join(", "),
         if custom_colors { " or #rrggbb" } else { " (custom #rrggbb colours are off in the settings and show as the nearest tone)" },
     );
@@ -260,12 +368,13 @@ pub fn ui_show_description(custom_colors: bool) -> String {
     }
     out.push_str("\nWhole scenes:\n");
     for (what, scene) in SCENES {
-        out.push_str(&format!("- {what}: {scene}\n"));
+        out.push_str(&format!("- {what}: {}\n", example_scene(scene, placing)));
     }
     out.push_str(
-        "\nCommon mistakes: putting a chart's numbers anywhere but points or series; numbers as table cells \
-         (write \"63°\"); more than 12 table rows or 20 list items (show the most relevant); a span-1 card for a chart \
-         or table; a card title that repeats its only widget's label; showing a scene and then calling \
+        "\nCommon mistakes: too few rows for a card's widgets (add up their heights first); stacking cards that \
+         each fill a screen when two fit on one; putting a chart's numbers anywhere but points or series; numbers as \
+         table cells (write \"63°\"); more than 12 table rows or 20 list items (show the most relevant); a span-1 card \
+         for a chart or table; a card title that repeats its only widget's label; showing a scene and then calling \
          screen_look to check it.",
     );
     out
@@ -283,6 +392,9 @@ scene instead. Examples: {\"id\": \"groceries\", \"fields\": {\"items\": [\"Milk
 /// Added to a `ui_show` error: how the widget at the error's path is written (or a scene, when
 /// the error isn't about one widget), so the next try has a pattern to follow.
 pub fn error_help(scene: &Value, error: &str) -> String {
+    if is_layout_error(error) {
+        return layout_guide(Placing::Positions).split("\n\n").skip(1).collect::<Vec<_>>().join(" ");
+    }
     let kind = widget_at(error).and_then(|(c, w)| scene.pointer(&format!("/cards/{c}/widgets/{w}/type"))?.as_str());
     match kind.and_then(|k| WIDGETS.iter().find(|d| d.kind == k)) {
         Some(doc) => format!("A {} is written like {}. {}", doc.kind, doc.examples.join(" or "), doc.tips),
@@ -292,6 +404,11 @@ pub fn error_help(scene: &Value, error: &str) -> String {
         }
         None => format!("A whole scene looks like {}", SCENES[1].1),
     }
+}
+
+/// The error is about where cards go or how tall they are (not one widget's fields).
+fn is_layout_error(error: &str) -> bool {
+    ["its widgets need", "overlaps", "runs past", "no free spot", "charts: "].iter().any(|m| error.contains(m))
 }
 
 /// The card and widget indexes an error starts with: `cards[1].widgets[0]: ...`.
@@ -310,7 +427,7 @@ mod tests {
 
     #[test]
     fn every_widget_kind_is_documented_with_examples_that_parse() {
-        let schema = super::super::schema(false);
+        let schema = super::super::schema(false, Placing::Positions);
         let kinds = schema.pointer("/properties/cards/items/properties/widgets/items/properties/type/enum").unwrap();
         let kinds: Vec<&str> = kinds.as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
         for kind in &kinds {
@@ -364,7 +481,7 @@ mod tests {
 
     #[test]
     fn the_examples_follow_the_schemas_order() {
-        let schema = super::super::schema(true);
+        let schema = super::super::schema(true, Placing::Positions);
         let widget = schema.pointer("/properties/cards/items/properties/widgets/items").unwrap();
         assert_eq!(widget["properties"].as_object().unwrap().keys().next().map(String::as_str), Some("type"));
         for doc in WIDGETS {
@@ -382,21 +499,27 @@ mod tests {
         for (what, json) in SCENES {
             let scene = Scene::parse(json).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert!(scene.notes(false).is_empty(), "{what}: {:?}", scene.notes(false));
+            // Without positions they still fit, and the first screen is used the same way.
+            let automatic = Scene::parse(&example_scene(json, Placing::Automatic)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(automatic.layout(), scene.layout(), "{what}: placed differently without positions");
         }
         assert!(SCENES[1].1.contains("chart"), "the error help's scene shows charts");
     }
 
     #[test]
     fn the_description_covers_every_kind() {
-        let text = ui_show_description(false);
+        let text = ui_show_description(false, Placing::Positions);
         for doc in WIDGETS {
             assert!(text.contains(&format!("- {}:", doc.kind)));
         }
         assert!(text.contains("\"sun\"") || text.contains("sun,"), "icon names are listed");
         assert!(!text.contains("or #rrggbb."));
-        assert!(ui_show_description(true).contains("or #rrggbb"));
-        // It goes with every request: thorough, within reason.
-        assert!((6_000..14_000).contains(&text.len()), "{} bytes", text.len());
+        assert!(ui_show_description(true, Placing::Positions).contains("or #rrggbb"));
+        let automatic = ui_show_description(false, Placing::Automatic);
+        assert!(!automatic.contains("\"col\":") && text.contains("\"col\":"), "positions only when the model places cards");
+        // It goes with every request: thorough (the grid's sizes are what let a scene fit the first
+        // time), within reason.
+        assert!((6_000..15_000).contains(&text.len()), "{} bytes", text.len());
     }
 
     #[test]

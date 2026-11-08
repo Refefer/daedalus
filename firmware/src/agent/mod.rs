@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use esp_idf_svc::hal::cpu::Core;
 use serde_json::json;
+use voice_core::audio::Piece;
 use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, add_narration, build_request, take_narration};
 use voice_core::checks::{Check, asks_question};
 use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, NARRATION_GUIDE, time_line};
@@ -38,7 +39,7 @@ use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise
 use voice_core::tool_markup::{MarkupFilter, RETRY_NUDGE, recover};
 use w7c_ui::{AssistantState, Dictation, Speaker, UiEvent, UiHandle};
 
-use crate::audio::{Audio, Capture, Player, clips, set_capture};
+use crate::audio::{Audio, Capture, Player, clips, set_capture, spool};
 use crate::checker::Checker;
 use crate::task::{Stack, spawn, stack_left};
 use api::Api;
@@ -52,7 +53,12 @@ pub enum Request {
     /// The stop button: end the turn and the session.
     Stop,
     SpeechStarted,
-    Utterance(Vec<i16>),
+    /// A piece of the utterance being spoken is on the card (`crate::audio::spool`): transcribe
+    /// it now, while the speaker goes on.
+    SpeechPiece { generation: u32, piece: Piece },
+    /// What sounded like speech was too short to be: listening goes on.
+    SpeechDiscarded,
+    Utterance(Heard),
     /// Typed or tapped text, handled like a transcript.
     Text(String),
     /// A widget's tool action, with the widget's value for `value_arg`.
@@ -72,6 +78,8 @@ pub enum Request {
 
 /// How long dictation waits for speech to start.
 const DICTATE_WAIT: Duration = Duration::from_secs(8);
+/// Characters of a long utterance shown while it is being spoken (its end).
+const TRANSCRIPT_TAIL: usize = 160;
 
 /// The chat model refused a request with a picture in it (this boot): `screen_look` isn't offered.
 static IMAGES_REFUSED: AtomicBool = AtomicBool::new(false);
@@ -89,6 +97,9 @@ const QUESTION_GRACE: u8 = 2;
 fn listen_for() -> Duration {
     Duration::from_secs(u64::from(crate::settings::current().assistant.listen_for.get()))
 }
+/// Someone speaking longer than the longest utterance: its end was missed, so listening may time
+/// out again.
+const SPEAKING_LIMIT: Duration = Duration::from_millis(spool::MAX_MS as u64 + 30_000);
 /// After speaking, the microphone stays deaf this long (the room's echo).
 const GUARD: Duration = Duration::from_millis(300);
 const HISTORY_EXCHANGES: usize = 20;
@@ -167,8 +178,41 @@ pub fn start(audio: Audio) -> Result<()> {
     Ok(())
 }
 
+/// A finished utterance.
+pub enum Heard {
+    /// Collected in memory (no card).
+    Samples(Vec<i16>),
+    /// On the card (`crate::audio::spool`): its pieces came as `Request::SpeechPiece`, and this
+    /// is the rest. `ms` is how long it was, `lost_ms` how much never reached the card, and `ok`
+    /// false if writing it failed.
+    Spooled { generation: u32, last: Option<Piece>, ms: u32, lost_ms: u32, ok: bool },
+}
+
+/// The pieces of a spooled utterance transcribed so far (`None`: failed, tried again at the end).
+#[derive(Default)]
+struct Monologue {
+    generation: u32,
+    pieces: Vec<(Piece, Option<String>)>,
+}
+
+impl Monologue {
+    /// The text so far, a failed piece as "[…]".
+    fn text(&self) -> String {
+        let parts = self.pieces.iter().map(|(_, text)| text.as_deref().map_or("[…]", str::trim)).filter(|t| !t.is_empty());
+        parts.collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// What came of transcribing an utterance.
+enum Hearing {
+    Text { text: String, pieces: usize, audio_ms: u32, lost_ms: u32 },
+    Cancelled,
+    /// `detail` for the log; `message` for the screen.
+    Failed { detail: String, message: String },
+}
+
 enum Input {
-    Speech(Vec<i16>),
+    Speech(Heard),
     Text(String),
 }
 
@@ -207,6 +251,9 @@ struct Agent {
     /// test round is approved or dismissed, or the conversation closes.
     authoring: bool,
     last_activity: Instant,
+    /// Someone is speaking, since when: listening doesn't time out until the utterance ends.
+    speaking: Option<Instant>,
+    monologue: Monologue,
     /// Waiting for a phrase to dictate, since when.
     dictation: Option<(Dictation, Instant)>,
     notes: Vec<String>,
@@ -236,6 +283,8 @@ impl Agent {
             narrated: Vec::new(),
             authoring: false,
             last_activity: Instant::now(),
+            speaking: None,
+            monologue: Monologue::default(),
             dictation: None,
             notes: Vec::new(),
             scene: None,
@@ -254,10 +303,11 @@ impl Agent {
     fn run(mut self, requests: Receiver<Request>) {
         loop {
             let listening = self.session && crate::audio::capture_mode() == Capture::Listening;
-            let timeout = match &self.dictation {
-                Some((_, since)) => DICTATE_WAIT.saturating_sub(since.elapsed()),
-                None if listening => listen_for().saturating_sub(self.last_activity.elapsed()),
-                None => Duration::from_secs(3600),
+            let timeout = match (&self.speaking, &self.dictation) {
+                (Some(since), _) => SPEAKING_LIMIT.saturating_sub(since.elapsed()),
+                (None, Some((_, since))) => DICTATE_WAIT.saturating_sub(since.elapsed()),
+                (None, None) if listening => listen_for().saturating_sub(self.last_activity.elapsed()),
+                (None, None) => Duration::from_secs(3600),
             };
             match requests.recv_timeout(timeout) {
                 Ok(Request::Wake | Request::Talk) => {
@@ -270,14 +320,26 @@ impl Agent {
                 }
                 Ok(Request::SpeechStarted) => {
                     self.last_activity = Instant::now();
+                    self.speaking = Some(Instant::now());
+                }
+                Ok(Request::SpeechPiece { generation, piece }) => self.hear_piece(generation, piece),
+                Ok(Request::SpeechDiscarded) => {
+                    // The quiet wait starts again from here.
+                    self.speaking = None;
+                    self.last_activity = Instant::now();
                     if let Some((_, since)) = self.dictation.as_mut() {
-                        // Speech started: wait for it to end instead.
-                        *since = Instant::now() + Duration::from_secs(30);
+                        *since = Instant::now();
                     }
                 }
                 Ok(Request::Dictate(dictation)) => self.start_dictation(dictation),
-                Ok(Request::Utterance(samples)) if self.dictation.is_some() => self.dictate(samples),
-                Ok(Request::Utterance(samples)) => self.turn(Input::Speech(samples)),
+                Ok(Request::Utterance(heard)) if self.dictation.is_some() => {
+                    self.speaking = None;
+                    self.dictate(heard);
+                }
+                Ok(Request::Utterance(heard)) => {
+                    self.speaking = None;
+                    self.turn(Input::Speech(heard));
+                }
                 Ok(Request::Text(text)) => {
                     if !self.session {
                         self.session = true;
@@ -301,6 +363,8 @@ impl Agent {
                         self.player().wait_idle(Duration::from_secs(120));
                     }
                 }
+                // Talking at length isn't quiet: wait for the utterance to end.
+                Err(RecvTimeoutError::Timeout) if self.still_speaking() => {}
                 Err(RecvTimeoutError::Timeout)
                     if self.dictation.as_ref().is_some_and(|(_, since)| since.elapsed() >= DICTATE_WAIT) =>
                 {
@@ -349,6 +413,7 @@ impl Agent {
 
     /// Stops waiting for dictation, saying `notice` if there's one.
     fn end_dictation(&mut self, notice: Option<String>) {
+        self.speaking = None;
         if self.dictation.take().is_none() {
             return;
         }
@@ -360,18 +425,21 @@ impl Agent {
     }
 
     /// Transcribes the dictated phrase and adds it.
-    fn dictate(&mut self, samples: Vec<i16>) {
+    fn dictate(&mut self, heard: Heard) {
         let Some((dictation, _)) = self.dictation.clone() else { return };
         set_capture(Capture::Busy);
         self.ui.send(UiEvent::Assistant(AssistantState::Thinking));
         let settings = crate::settings::current();
-        let heard = match Api::new(&settings).map(|api| api.transcribe(&samples)) {
-            Some(Ok(text)) => text,
-            Some(Err(e)) => {
-                log::warn!("dictation: {e:#}");
-                return self.end_dictation(Some("Couldn't reach speech-to-text.".into()));
+        let Some(api) = Api::new(&settings) else {
+            return self.end_dictation(Some("No assistant endpoint is set.".into()));
+        };
+        let heard = match self.hear(&api, heard) {
+            Hearing::Text { text, .. } => text,
+            Hearing::Cancelled => return self.end_dictation(None),
+            Hearing::Failed { detail, message } => {
+                log::warn!("dictation: {detail}");
+                return self.end_dictation(Some(message));
             }
-            None => return self.end_dictation(Some("No assistant endpoint is set.".into())),
         };
         let text = settings.recording.corrections.apply(heard.trim()).trim_end_matches(['.', '!', '?']).trim().to_owned();
         log::info!("dictated {text:?}");
@@ -405,7 +473,108 @@ impl Agent {
         self.ui.send(UiEvent::Assistant(AssistantState::Listening));
     }
 
+    /// Whether someone is still speaking (an utterance is being heard). Past [`SPEAKING_LIMIT`]
+    /// its end was missed: then no longer.
+    fn still_speaking(&mut self) -> bool {
+        match self.speaking {
+            Some(since) if since.elapsed() < SPEAKING_LIMIT => true,
+            Some(_) => {
+                log::warn!("an utterance never ended; listening may time out again");
+                self.speaking = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Transcribes a piece of the utterance being spoken, and shows what's been heard so far.
+    fn hear_piece(&mut self, generation: u32, piece: Piece) {
+        if self.speaking.is_none() {
+            return; // the utterance was dropped
+        }
+        if self.monologue.generation != generation {
+            self.monologue = Monologue { generation, pieces: Vec::new() };
+        }
+        self.last_activity = Instant::now();
+        let settings = crate::settings::current();
+        let started = Instant::now();
+        let text = match Api::new(&settings).map(|api| api.transcribe_file(std::path::Path::new(spool::PATH), piece.start, piece.len)) {
+            Some(Ok(text)) => Some(text),
+            Some(Err(e)) => {
+                log::warn!("a piece of speech: {e:#} (tried again at the end)");
+                None
+            }
+            None => None,
+        };
+        log::info!("heard a piece: {} ms of speech in {} ms", piece.len as u64 * 1000 / 16_000, started.elapsed().as_millis());
+        self.monologue.pieces.push((piece, text));
+        let so_far = settings.recording.corrections.apply(&self.monologue.text()).into_owned();
+        if !so_far.is_empty() {
+            // The end of it: the line shows a sentence or two.
+            let start = so_far.char_indices().rev().nth(TRANSCRIPT_TAIL).map_or(0, |(i, _)| i);
+            let tail = if start > 0 { format!("…{}", &so_far[start..]) } else { so_far };
+            self.ui.send(UiEvent::Line { speaker: Speaker::User, text: tail });
+        }
+    }
+
+    /// What was said, as text: transcribes the utterance, or the rest of it.
+    fn hear(&mut self, api: &Api, heard: Heard) -> Hearing {
+        let cant_reach = |e: &anyhow::Error| Hearing::Failed {
+            detail: format!("{e:#}"),
+            message: format!("Can't reach speech to text ({}).", api.speech_to_text_label()),
+        };
+        match heard {
+            Heard::Samples(samples) => {
+                let audio_ms = (samples.len() as u64 * 1000 / 16_000) as u32;
+                match api.transcribe(&samples) {
+                    Ok(text) => Hearing::Text { text, pieces: 1, audio_ms, lost_ms: 0 },
+                    Err(_) if cancelled() => Hearing::Cancelled,
+                    Err(e) => cant_reach(&e),
+                }
+            }
+            Heard::Spooled { generation, last, ms, lost_ms, ok } => {
+                let mut pieces =
+                    if self.monologue.generation == generation { std::mem::take(&mut self.monologue.pieces) } else { Vec::new() };
+                pieces.extend(last.map(|piece| (piece, None)));
+                // The last piece, and any that failed while the speaker went on (once more; if
+                // speech to text is down, the rest aren't tried).
+                let mut failure = None;
+                for (piece, text) in pieces.iter_mut().filter(|(_, text)| text.is_none()) {
+                    if failure.is_some() {
+                        break;
+                    }
+                    match api.transcribe_file(std::path::Path::new(spool::PATH), piece.start, piece.len) {
+                        Ok(heard) => *text = Some(heard),
+                        Err(_) if cancelled() => {
+                            spool::clear(generation);
+                            return Hearing::Cancelled;
+                        }
+                        Err(e) => failure = Some(e),
+                    }
+                }
+                spool::clear(generation);
+                let count = pieces.len();
+                let monologue = Monologue { generation, pieces };
+                if monologue.pieces.iter().all(|(_, text)| text.is_none()) {
+                    return match failure {
+                        Some(e) => cant_reach(&e),
+                        None => Hearing::Failed {
+                            detail: format!("nothing of the {ms} ms utterance reached the card"),
+                            message: "Couldn't hear that: the memory card didn't take it.".into(),
+                        },
+                    };
+                }
+                let gaps = monologue.pieces.iter().any(|(_, text)| text.is_none());
+                if gaps || !ok || lost_ms > 1000 {
+                    self.ui.send(UiEvent::Said { speaker: Speaker::Notice, text: "Part of what you said couldn't be heard.".into() });
+                }
+                Hearing::Text { text: monologue.text(), pieces: count, audio_ms: ms, lost_ms }
+            }
+        }
+    }
+
     fn close_session(&mut self) {
+        self.speaking = None;
         crate::chatlog::end();
         self.session = false;
         self.authoring = false;
@@ -425,6 +594,8 @@ impl Agent {
     }
 
     fn turn(&mut self, input: Input) {
+        // Whatever was being said is either this input or dropped with it.
+        self.speaking = None;
         BUSY.store(true, Ordering::Release);
         CANCEL.store(false, Ordering::Release);
         set_capture(Capture::Busy);
@@ -507,30 +678,28 @@ impl Agent {
                 api.log("typed", || json!({ "text": text }));
                 text
             }
-            Input::Speech(samples) => {
+            Input::Speech(heard) => {
                 let started = Instant::now();
-                let result = api.transcribe(&samples);
-                drop(samples);
-                match result {
-                    Ok(text) => {
+                match self.hear(&api, heard) {
+                    Hearing::Text { text, pieces, audio_ms, lost_ms } => {
                         log::info!(">> {text:?} (speech to text {} ms)", started.elapsed().as_millis());
                         let corrected = settings.recording.corrections.apply(&text).into_owned();
                         api.log("heard", || {
-                            json!({ "text": text, "corrected": corrected, "ms": started.elapsed().as_millis() as u64 })
+                            json!({
+                                "text": text, "corrected": corrected, "ms": started.elapsed().as_millis() as u64,
+                                "pieces": pieces, "audio_ms": audio_ms, "lost_ms": lost_ms,
+                            })
                         });
                         corrected
                     }
-                    Err(e) if cancelled() => {
-                        log::info!("transcription cancelled: {e:#}");
+                    Hearing::Cancelled => {
+                        log::info!("transcription cancelled");
                         return Outcome::default();
                     }
-                    Err(e) => {
-                        log::error!("transcription failed: {e:#}");
-                        api.log("error", || json!({ "speech_to_text": format!("{e:#}") }));
-                        return Outcome {
-                            error: Some(format!("Can't reach speech to text ({}).", api.speech_to_text_label())),
-                            ..Outcome::default()
-                        };
+                    Hearing::Failed { detail, message } => {
+                        log::error!("transcription failed: {detail}");
+                        api.log("error", || json!({ "speech_to_text": detail }));
+                        return Outcome { error: Some(message), ..Outcome::default() };
                     }
                 }
             }
@@ -648,14 +817,14 @@ impl Agent {
             exchange.push(Message::assistant_calls(round_text, calls.clone()));
             // Pictures can't go in tool results; they follow them as a user message.
             let mut pictures = Vec::new();
-            // What the model said it's doing is spoken while the tool runs: once a round, and not
-            // when this round's text already said something.
+            // What the model said it's doing is spoken while the tool runs: once a round, not for
+            // quick actions (`tools::QUIET`), and not when this round's text already said something.
             let mut narration = None;
             let mut narrate_next = round_spoke.is_empty() && !cancelled();
             for call in calls {
                 let (arguments, said) =
                     if self.narrated.contains(&call.name) { take_narration(&call.arguments) } else { (call.arguments.clone(), None) };
-                if let Some(words) = said.as_deref().filter(|_| narrate_next) {
+                if let Some(words) = said.as_deref().filter(|_| narrate_next && !tools::QUIET.contains(&call.name.as_str())) {
                     narrate_next = false;
                     log::info!("saying: {words:?}");
                     narration = narrate(&api, self.player(), words);
@@ -1037,17 +1206,29 @@ fn system_prompt(settings: &Settings, scene: Option<&Scene>, home: &Scene) -> St
             running.join("; ")
         ));
     }
-    match scene {
-        Some(scene) => prompt.push_str(&format!(
+    let preview = if scene.is_none() { crate::live::preview_shown() } else { None };
+    match (scene, preview) {
+        (None, Some(preview)) => prompt.push_str(&format!(
+            "\n\nOn screen now is the test round of the live program being written (live_preview), with the \
+             approval card below its cards:\n{}",
+            preview.layout_map()
+        )),
+        (Some(scene), _) => prompt.push_str(&format!(
             "\n\nOn screen now is the scene you showed (to change, rearrange or add to it, call ui_show with the whole \
-             scene, edited): {}",
-            scene.to_compact_json()
+             scene, edited): {}\n{}",
+            scene.to_compact_json(),
+            scene.layout_map()
         )),
-        None => prompt.push_str(&format!(
-            "\n\nOn screen now is the home screen{}: {}",
-            if running.is_empty() { "" } else { ", with the live programs' cards after its own" },
-            home.to_compact_json()
-        )),
+        (None, None) => {
+            let live = crate::live::scenes();
+            let live: Vec<_> = live.iter().map(|(placement, scene)| (*placement, scene)).collect();
+            prompt.push_str(&format!(
+                "\n\nOn screen now is the home screen{}: {}\n{}",
+                if running.is_empty() { "" } else { ", with the live programs' cards in the free slots around its own" },
+                home.to_compact_json(),
+                voice_core::live::on_screen(None, home, &live).layout_map()
+            ))
+        }
     }
     prompt
 }

@@ -9,10 +9,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use esp_idf_svc::sys;
-use voice_core::audio::{FormPart, multipart, multipart_around_wav, wav};
+use voice_core::audio::{FormPart, multipart_around_wav};
 use voice_core::capture::WAV_HEADER_BYTES;
+use voice_core::chat::ChatStream;
 use voice_core::http::Url;
 use voice_core::settings::{LanguageModel, Provider, RequestOptions, Resolved, Settings, SpeechToTextModel, TextToSpeechModel};
+use voice_core::sse::SseParser;
+use voice_core::text::ThinkFilter;
 
 use super::http::{self, BodySource, Response};
 use crate::chatlog::ChatLog;
@@ -209,16 +212,14 @@ impl Api {
         Ok(response)
     }
 
-    /// Speech to text: 16 kHz mono samples to a transcript (an utterance, a few seconds).
+    /// Speech to text: 16 kHz mono samples to a transcript (an utterance, up to 30 s). The samples
+    /// are sent as they are, a piece at a time: a long utterance is close to 1 MB, and a copy of
+    /// it may find no block of PSRAM that big.
     pub fn transcribe(&self, samples: &[i16]) -> Result<String> {
-        let audio = wav(samples, STT_RATE);
-        let mut parts = vec![FormPart { name: "file", value: &audio, file: Some(("utterance.wav", "audio/wav")) }];
-        let model = self.speech_to_text_model()?;
-        parts.extend(transcription_fields(model));
+        let fields: Vec<FormPart<'_>> = transcription_fields(self.speech_to_text_model()?).collect();
         let boundary = boundary();
-        let body = multipart(&parts, &boundary);
-        drop(audio);
-        self.transcription(&boundary, &mut body.as_slice())
+        let (head, tail) = multipart_around_wav("file", "utterance.wav", samples.len(), STT_RATE, &fields, &boundary);
+        self.transcription(&boundary, &mut SamplesBody { head, samples, tail })
     }
 
     /// Speech to text for `samples` samples from `start` of a 16 kHz mono WAV file on the card (a
@@ -280,6 +281,48 @@ impl Api {
         answer
     }
 
+    /// A streamed chat completion's whole text (`voice_core::chat::build_request`), without any
+    /// `<think>` block: for long answers, which would wait out the timeout if not streamed (the
+    /// timeout is then per piece of the stream). Up to `max` bytes.
+    pub fn chat_text(&self, request: &str, max: usize) -> Result<String> {
+        let started = std::time::Instant::now();
+        let mut response = self.chat(request)?;
+        let (mut sse, mut chat, mut think) = (SseParser::default(), ChatStream::default(), ThinkFilter::default());
+        let (mut text, mut reasoning, mut failed) = (String::new(), String::new(), None);
+        let mut buf = vec![0u8; 1024];
+        while !chat.done() && failed.is_none() {
+            let n = response.read(&mut buf, &self.cancel)?;
+            if n == 0 {
+                break;
+            }
+            sse.feed(&buf[..n], &mut |data| match chat.feed(data) {
+                Ok(delta) => {
+                    text.push_str(&think.push(&delta.content));
+                    reasoning.push_str(&delta.reasoning);
+                }
+                Err(e) => failed = Some(e),
+            });
+            if text.len() > max {
+                anyhow::bail!("the answer is longer than {max} bytes");
+            }
+        }
+        text.push_str(&think.finish());
+        self.log("reply", || {
+            serde_json::json!({
+                "ms": started.elapsed().as_millis() as u64,
+                "content": text,
+                "reasoning": (!reasoning.is_empty()).then_some(&reasoning),
+                "finish_reason": chat.finish_reason(),
+                "usage": chat.usage(),
+                "error": failed,
+            })
+        });
+        match failed {
+            Some(e) => Err(anyhow!("the answer stream failed: {e}")),
+            None => Ok(text),
+        }
+    }
+
     /// Starts a streamed chat completion; the body is an event stream. (Saved chats get the
     /// request here and an error if it fails; the caller adds the reply it reads.)
     pub fn chat(&self, request: &str) -> Result<Body> {
@@ -322,8 +365,32 @@ fn transcription_fields(role: &Role<SpeechToTextModel>) -> impl Iterator<Item = 
     std::iter::once(FormPart { name: "response_format", value: b"json", file: None }).chain(model)
 }
 
-/// Bytes of audio read from the card per piece sent.
+/// Bytes of audio sent per piece (read from the card, or made from samples in memory).
 const FILE_CHUNK: usize = 4 * 1024;
+
+/// A multipart body around samples in memory, made little-endian a piece at a time as it is sent.
+struct SamplesBody<'a> {
+    head: Vec<u8>,
+    samples: &'a [i16],
+    tail: Vec<u8>,
+}
+
+impl BodySource for SamplesBody<'_> {
+    fn bytes(&self) -> usize {
+        self.head.len() + self.samples.len() * 2 + self.tail.len()
+    }
+
+    fn send(&mut self, send: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        send(&self.head)?;
+        let mut chunk = Vec::with_capacity(FILE_CHUNK);
+        for piece in self.samples.chunks(FILE_CHUNK / 2) {
+            chunk.clear();
+            chunk.extend(piece.iter().flat_map(|s| s.to_le_bytes()));
+            send(&chunk)?;
+        }
+        send(&self.tail)
+    }
+}
 
 /// A multipart body around audio read from a file as it is sent.
 struct FileBody {

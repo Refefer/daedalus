@@ -19,6 +19,8 @@ export global SettingsModel {
     in property <[string]> sleep-options;
     in-out property <int> sleep-choice;
     in-out property <bool> night-enabled;
+    // What an idle screen does at night: 0 dims, 1 turns off.
+    in-out property <int> night-screen;
     // "22:00 to 07:00".
     in property <string> night-hours;
     in property <[string]> zones;
@@ -48,6 +50,7 @@ export global SettingsModel {
     callback theme-chosen(int);
     callback sleep-chosen(int);
     callback night-changed(bool);
+    callback night-screen-chosen(int);
     callback zone-chosen(int);
     callback hour-format-chosen(int);
     callback forget-network(string);
@@ -218,32 +221,20 @@ export component SettingsScreen inherits Rectangle {
                         }
                     }
 
+                    // The screen stays bright all day; only night mode dims it or turns it off.
                     Group {
-                        SectionTitle {
-                            text: "Dim the screen after";
-                        }
-
-                        Segmented {
-                            options: SettingsModel.sleep-options;
-                            selected: SettingsModel.sleep-choice;
-                            chosen(i) => {
-                                SettingsModel.sleep-choice = i;
-                                SettingsModel.sleep-chosen(i);
-                            }
-                        }
-
                         HorizontalLayout {
                             spacing: 12px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 Text {
-                                    text: "Screen off at night";
+                                    text: "Night mode";
                                     font-size: 18px;
                                     color: Theme.text;
                                 }
 
                                 Text {
-                                    text: SettingsModel.night-hours + " (hours on the web page)";
+                                    text: SettingsModel.night-hours + " (hours on the web page); bright all day";
                                     font-size: 14px;
                                     color: Theme.text-dim;
                                 }
@@ -255,6 +246,43 @@ export component SettingsScreen inherits Rectangle {
                                 toggled(on) => {
                                     SettingsModel.night-enabled = on;
                                     SettingsModel.night-changed(on);
+                                }
+                            }
+                        }
+
+                        if SettingsModel.night-enabled: HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                spacing: 12px;
+                                horizontal-stretch: 2;
+                                SectionTitle {
+                                    text: "At night an idle screen";
+                                }
+
+                                Segmented {
+                                    options: ["Dims", "Turns off"];
+                                    selected: SettingsModel.night-screen;
+                                    chosen(i) => {
+                                        SettingsModel.night-screen = i;
+                                        SettingsModel.night-screen-chosen(i);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 12px;
+                                horizontal-stretch: 3;
+                                SectionTitle {
+                                    text: "After";
+                                }
+
+                                Segmented {
+                                    options: SettingsModel.sleep-options;
+                                    selected: SettingsModel.sleep-choice;
+                                    chosen(i) => {
+                                        SettingsModel.sleep-choice = i;
+                                        SettingsModel.sleep-chosen(i);
+                                    }
                                 }
                             }
                         }

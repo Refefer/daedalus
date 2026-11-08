@@ -13,7 +13,7 @@ firmware in `../xiaozhi-esp32` stays as a fallback.
 | Path | What |
 |---|---|
 | `src/board/` | I2C bus, CH32V003 IO expander (backlight PWM, resets, SD chip select), RGB panel with triple buffering, GT911 touch, ES7210/ES8389 codecs, microSD, bq27220 battery gauge |
-| `src/audio/` | Capture (×3 mic gain, 24→16 kHz) → esp-sr AFE (WakeNet "Computer", VAD, AEC) → endpointing (`speech.rs`); the `Player` (bounded queue, sentence markers, flush) |
+| `src/audio/` | Capture (×3 mic gain, 24→16 kHz) → esp-sr AFE (WakeNet "Computer", VAD, AEC) → endpointing (`speech.rs`), requests buffered on the card (`spool.rs`); the `Player` (bounded queue, sentence markers, flush) |
 | `src/agent/` | The conversation agent: session, turns (transcribe → streamed chat with tools → sentence-by-sentence speech), native tools (`tools.rs`), the OpenAI-compatible API (`api.rs`) over a small HTTP/1.1 client (`http.rs`) |
 | `src/timers.rs` | Countdown timers set by the agent |
 | `src/capture/` | Recording to the memory card (the audio tap, the recorder thread, the recordings folder) and the note taker (`notes.rs`) |
@@ -104,10 +104,11 @@ speak the text for its own microphone to hear, which tests recordings and the no
 
 - **Top bar:** time and date, assistant state, timers, a running recording, battery, Wi-Fi; the
   lists button, the notes button (take notes or record, without speaking) and the gear
-  (Settings). When idle, the screen dims after the time in Settings (still readable, so a
-  pinned home scene stays visible); never while notes are being taken. Night mode (Settings →
-  Display, hours on the web page, default 22:00–07:00) turns an idle screen fully off instead.
-  Touch wakes it, and so do alarms and reminders.
+  (Settings). The screen stays at full brightness all day. Night mode (Settings → Display, off
+  by default; hours on the web page, default 22:00–07:00) is the only time an idle screen dims
+  (still readable, so a pinned home scene stays visible) or turns off, as chosen there, after
+  the idle time set there; never while notes are being taken. Touch wakes it, and so do alarms
+  and reminders; it comes back by itself when the night hours end.
 - **Canvas:** the home scene (a clock until the agent pins something else) or whatever the agent
   shows.
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the
@@ -154,7 +155,8 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Live programs:** "Computer, keep today's calendar on the screen" — the assistant writes a
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
   uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
-  on its schedule. See `docs/live-programs.md` (`src/live/`, `components/w7c_js`).
+  on its schedule. The test round's result gives the assistant the map of the screen it shows,
+  and `ui_layout` and the prompt describe the test round while it's up. See `docs/live-programs.md` (`src/live/`, `components/w7c_js`).
 - **Quick checks** (Settings → Assistant → Quick checks: a language model, else the chat model):
   quick yes/no checks and structured answers (the follow-up check, page screening). List the
   chat's server model a second time with its own request fields (its thinking off, say) to make
@@ -176,21 +178,35 @@ speak the text for its own microphone to hear, which tests recordings and the no
   (`/sdcard/w7c/reminders.json`), sound the alarm and wake the screen when due, and show under
   Reminders on the lists screen (✕ cancels). One missed while the device was off goes off once
   when it's back. Timers stay for up to 24 hours (and don't survive a restart).
+- **Timers ringing:** a timer that runs out rings: the alarm (about 1.6 s) sounds with 4 s of
+  quiet between, and a card with **Dismiss** covers every screen but setup. It rings until
+  Dismiss, `timer_cancel` ("stop the alarm": no label silences everything ringing), setting the
+  same label again, or `audio.alarm_minutes` (1–60, default 5) runs out, which leaves a notice.
+  The alarm holds off while a conversation runs or other audio plays, so it doesn't talk over
+  the assistant or get into what the microphone hears (`src/timers.rs`).
 - **Agent tools:** volume, brightness, theme, screen off, device status, timers, and the screen
   itself (`ui_show`/`ui_update`/`ui_clear`: cards of lists, numbers, tables, charts with axes
   and labels, tiles, agendas, gauges, chips, countdowns, QR codes, buttons; see
-  `../crates/w7c-ui/README.md`). The tool's reply notes what the device changed (custom colours
-  shown as tones, chart labels thinned). What the assistant shows stays, across questions and
+  `../crates/w7c-ui/README.md`). Cards sit on a grid of 4 columns × 6 rows a screen (more rows
+  scroll): each has a `span` and `rows`, and a `col`/`row`, or the first free spot that fits.
+  A card whose widgets don't fit its rows, an overlap or a card past the grid is refused, saying
+  what it needs (`voice_core::scene::layout`); with `assistant.auto_place_cards` on, the
+  assistant gives only sizes and the device places cards in order. The tool's reply has the map
+  of the grid (a letter per card, sizes, free slots) and notes what the device changed (custom
+  colours shown as tones, chart labels thinned, empty rows); `ui_layout` gives the same map for
+  what's on screen now, live programs' cards included, and the prompt carries it too. What the assistant shows stays, across questions and
   after the conversation, until the user taps Home in the top bar (which also declines a
   confirmation or test round on screen) or the assistant replaces or clears it. A scene pinned
   with `keep: home` becomes the idle screen and survives reboots. The prompt names the live programs on screen, so "make the highs red"
   goes to `live_edit`. While a tool runs, the top bar says what it's doing ("Searching for …",
   "Reading example.com", "Testing the program") where it otherwise says "Thinking". Every tool
-  also takes an optional `description` (`voice_core::chat::NARRATION`): a few words the model
-  writes for the user, spoken while the tool runs (fetched on a thread of its own, so the tool
-  doesn't wait) and shown in the top bar, then taken out of the arguments before the tool runs.
-  Once a round, not when the round's text already said something; a tool whose own schema has
-  a `description` field keeps it. The system prompt (default or the owner's) says when to use it.
+  also takes a required `description` (`voice_core::chat::NARRATION`; left optional, the model
+  filled it about one call in fifteen): a few words the model writes for the user, spoken while
+  the tool runs (fetched on a thread of its own, so the tool doesn't wait) and shown in the top
+  bar, then taken out of the arguments before the tool runs. Once a round, not for quick
+  actions (`agent::tools::QUIET`: volume, timers, list edits…), and not when the round's text
+  already said something; a tool whose own schema has a `description` field keeps it. The
+  system prompt (default or the owner's) asks for it on every call.
 - **Providers and models** (web page, Settings): a provider is an OpenAI-compatible server
   (name, base URL, key, extra headers, timeout); a model is a provider, the model id to ask for
   (empty: its default) and that model's own settings: sampling, template arguments and extra
@@ -214,12 +230,24 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Conversations:** after an answer the device listens for a follow-up without the wake word
   until `assistant.listen_for` seconds pass without speech (default 20; it then says so on screen,
   and out loud with `say_idle`), the user says goodbye, or a check finds the speech wasn't meant
-  for it. `follow_ups` can also cap the questions in a row (unset: no cap).
+  for it. `follow_ups` can also cap the questions in a row (unset: no cap). What you say ends
+  after a pause of `assistant.end_pause_ms` (300–5000, default 1500; it was a fixed 600, which
+  cut people off while they thought mid-sentence), read each time listening starts. The quiet
+  wait doesn't run while someone is speaking (it used to count from the start of speech, so talking
+  for 20 s ended the conversation and lost what was said).
+- **Long requests:** what you say goes to the memory card as you say it
+  (`/sdcard/w7c/utterance.wav`, `src/audio/spool.rs`), so one request can be a monologue of up to
+  10 minutes. It is cut at pauses into pieces of 20–30 s, each transcribed while you go on (the
+  conversation line shows the end of what's been heard), so only the last piece is left when you
+  stop. A piece that fails is tried again at the end; if some never transcribe, the rest is
+  answered and the screen says part couldn't be heard. The file is emptied once the transcript is
+  made. Without a card (or after writing to it failed) a request is held in memory, up to 30 s.
 - **Settings page** (web, Settings tab): Assistant (the models it uses, then the conversation
   settings), Providers, Language models, Speech-to-text models, Text-to-speech models, then the
   rest. The page draws it from the schema (`settings_web.rs`: `Kind::Group` is a heading over
   fields of one object, `Kind::Ref` a picker over the names in another list).
-- **Settings:** brightness, theme, screen sleep, whether the assistant may use custom colours
+- **Settings:** brightness, theme, night mode (whether an idle screen dims or turns off at
+  night, and after how long), whether the assistant may use custom colours
   (web page: Display; off, it uses the theme's tones), volume, time zone and 12/24-hour clock, Wi-Fi
   networks (forget, or add one through the setup hotspot), the assistant's models (read-only), the
   web page, about.
@@ -235,10 +263,28 @@ speak the text for its own microphone to hear, which tests recordings and the no
   8–30 s) into `transcript.txt`, reading each stretch back from `audio.wav` and streaming it to
   speech to text (a stretch is a position in the file, never a copy in memory; with audio turned
   off, `audio.wav` is still written as a working file and deleted once everything is
-  transcribed), and, every 90 s of new conversation (a setting), asks the model
-  to update the notes: summary, topics, decisions, action items with owners, open questions.
+  transcribed). On a second thread, as soon as a few lines are new (at most every 20 s; a lone
+  line waits at most 90 s, a setting), the model updates the notes: summary, topics,
+  decisions, action items with owners, open questions, and a title for the session once it's
+  clear (a title the user gave is kept). A slow model never holds up the transcript.
   The live notes replace the home screen while it runs (the assistant's own cards still go over
-  them), and are saved as `notes.md`; when it stops, a final pass finishes them. Ask "what did we
+  them), and are saved as `notes.md`. **Stop taking notes** on the notes screen (or the chip in
+  the top bar) ends it: the last pieces are transcribed, then the notes are written again from
+  the whole transcript as an outline: one topic per stretch of the conversation, in the order
+  they happened, each starting at a transcript line's time (the prompt says how long the
+  conversation ran and about how many topics that's worth), with its points, decisions, open
+  questions and to-dos (owners when named; a due date only when the words that said it, quoted by
+  the model, are in the transcript). A long transcript goes in parts of 48 KB, each told the
+  topics found before it, then one call combines their summaries; the answer is streamed, so it
+  never waits out the timeout, and one cut off is read as far as it goes. If that fails, the live
+  notes are finished as before. The model's title names the session in "All notes" (the notes button's **View notes**:
+  every session, the one being taken among them; a session's bin, then **Delete** within five
+  seconds, deletes its audio, transcript and notes, except the one running). On the notes
+  screen's left, under the title and ✕ (✕ goes back to All notes when the notes were opened from
+  there), three tabs (Summary with the open questions, To-dos and Decisions, every one with its
+  topic, each tab with its count) sit over the outline: each topic with when it starts. On the final notes, tap to-dos (on To-dos or their topic's page)
+  and **Add to To-do** in the bar that appears: they go on the To-do list (made if missing) with
+  their due dates, so their reminders follow, and show as "On your To-do list". Ask "what did we
   decide?" during the meeting and the assistant reads the notes (`notes_get`); afterwards it
   searches every saved session's notes and transcript (`notes_search`, `notes_list`,
   `notes_get` with an id). "Desi is actually Jessie" fixes a misheard name in a session's
@@ -340,7 +386,16 @@ Carried over from the xiaozhi board code and confirmed here:
   about 2 MB of PSRAM as well as flash.
 - Recording: the speech thread copies each AFE frame into one of ten preallocated one-second
   blocks and never waits; if the card stalls longer than that, audio is dropped and counted
-  (`dropped_ms`). The WAV header and `meta.json` are rewritten and synced every 10 s.
+  (`dropped_ms`). The WAV header and `meta.json` are rewritten and synced every 10 s. Requests to
+  the assistant go to the card the same way, through four blocks of their own (`spool.rs`).
+- Memory for one-off work: PSRAM fragments over a day (with charts and a live program's test round
+  showing, the largest free block has been 200–600 KB). Work that used to need one big block now
+  goes in pieces: a request's audio is streamed to speech to text rather than copied (it needed
+  three copies, about 1.3 MB for 14 s, and crashed the board), and a screenshot is copied off the
+  screen 48 rows at a time rather than as one 750 KB frame (it failed, so `screen_look` saw
+  nothing). A screenshot still needs one 256 KB block for the deflater, and refuses if there isn't
+  one. A chart is drawn in strips of 64 KB rather than as one image of up to 500 KB (going back to
+  the home screen redrew the weather chart, found no block that big, and crashed the board).
 - Downloads run at about 540 KB/s (an hour of audio in under 4 minutes). Two things limited them:
   lwIP's 5.7 KB TCP send buffer (now 16 KB, in PSRAM) and reading the card into a PSRAM buffer,
   which makes the SD driver fetch one 512-byte sector per transfer (downloads read through an

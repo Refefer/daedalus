@@ -36,13 +36,15 @@ export component IconButton inherits Rectangle {
 export component Button inherits Rectangle {
     in property <string> text;
     in property <bool> primary: true;
+    // Stops something (red, like primary otherwise).
+    in property <bool> danger: false;
     in property <bool> enabled: true;
     callback clicked;
 
     height: 48px;
     min-width: 120px;
     border-radius: 24px;
-    background: !root.enabled ? Theme.surface-high : root.primary ? (touch.pressed ? Theme.accent.darker(20%) : Theme.accent) : (touch.pressed ? Theme.line : Theme.surface-high);
+    background: !root.enabled ? Theme.surface-high : root.danger ? (touch.pressed ? Theme.danger.darker(20%) : Theme.danger) : root.primary ? (touch.pressed ? Theme.accent.darker(20%) : Theme.accent) : (touch.pressed ? Theme.line : Theme.surface-high);
     HorizontalLayout {
         padding-left: 24px;
         padding-right: 24px;
@@ -50,7 +52,7 @@ export component Button inherits Rectangle {
             text: root.text;
             font-size: 18px;
             font-weight: 700;
-            color: !root.enabled ? Theme.text-faint : root.primary ? Theme.on-accent : Theme.text;
+            color: !root.enabled ? Theme.text-faint : root.primary || root.danger ? Theme.on-accent : Theme.text;
             horizontal-alignment: center;
             vertical-alignment: center;
         }

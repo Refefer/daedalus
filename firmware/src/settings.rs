@@ -404,8 +404,8 @@ fn fill_from_build_env(settings: &mut Settings) -> bool {
         let tts = serde_json::from_value(speech("text-to-speech")).map_err(|e| e.to_string())?;
         let mut roles: voice_core::settings::Assistant = serde_json::from_value(assistant).map_err(|e| format!("assistant: {e}"))?;
         let kept = &settings.assistant;
-        (roles.system_prompt, roles.follow_ups, roles.listen_for, roles.say_idle) =
-            (kept.system_prompt.clone(), kept.follow_ups, kept.listen_for, kept.say_idle);
+        (roles.system_prompt, roles.follow_ups, roles.listen_for, roles.end_pause_ms, roles.say_idle, roles.auto_place_cards) =
+            (kept.system_prompt.clone(), kept.follow_ups, kept.listen_for, kept.end_pause_ms, kept.say_idle, kept.auto_place_cards);
         (settings.providers, settings.language_models, settings.speech_to_text_models, settings.text_to_speech_models) =
             (providers, language, stt, tts);
         settings.assistant = roles;

@@ -85,21 +85,54 @@ impl Default for EndpointConfig {
     }
 }
 
+/// Where an utterance's samples go, as the endpointer finds them: memory ([`MemorySink`]) or,
+/// on the device, the memory card.
+pub trait Sink {
+    /// Takes the utterance's next samples (`speech`: the VAD's flag for them). False when it can
+    /// take no more: the utterance ends here.
+    fn take(&mut self, samples: &[i16], speech: bool) -> bool;
+}
+
+/// An utterance collected in memory.
+#[derive(Debug, Default)]
+pub struct MemorySink(Vec<i16>);
+
+impl MemorySink {
+    pub fn into_samples(self) -> Vec<i16> {
+        self.0
+    }
+}
+
+impl Sink for MemorySink {
+    fn take(&mut self, samples: &[i16], _speech: bool) -> bool {
+        // A long utterance is close to 1 MB: when memory has no block that big, it ends here
+        // rather than crashing the board.
+        let room = self.0.try_reserve(samples.len()).or_else(|_| self.0.try_reserve_exact(samples.len()));
+        if room.is_err() {
+            return false;
+        }
+        self.0.extend_from_slice(samples);
+        true
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Endpoint {
-    /// Voice started (useful to keep a session alive).
+    /// Voice started: the pre-roll and this frame went to the sink (keeps a session alive).
     SpeechStarted,
-    /// A complete utterance, pre-roll included.
-    Utterance(Vec<i16>),
+    /// The utterance is over, its last frame in the sink. `keep` is false for a blip (too little
+    /// speech), which is discarded.
+    Ended { keep: bool },
 }
 
 #[derive(Debug)]
 enum Phase {
     Waiting { preroll: VecDeque<i16> },
-    InSpeech { samples: Vec<i16>, speech_ms: u32, silence_ms: u32 },
+    InSpeech { samples: usize, speech_ms: u32, silence_ms: u32 },
 }
 
-/// Finds utterances in a stream of frames with voice-activity flags.
+/// Finds utterances in a stream of frames with voice-activity flags, handing their samples
+/// (pre-roll included) to a [`Sink`].
 #[derive(Debug)]
 pub struct Endpointer {
     config: EndpointConfig,
@@ -121,41 +154,129 @@ impl Endpointer {
         (samples as u64 * 1000 / u64::from(self.sample_rate)) as u32
     }
 
-    /// Feeds one frame; `speech` is the voice-activity decision for it.
-    pub fn push(&mut self, frame: &[i16], speech: bool) -> Option<Endpoint> {
+    /// Feeds one frame; `speech` is the voice-activity decision for it. Frames of an utterance
+    /// go to `sink`.
+    pub fn push(&mut self, frame: &[i16], speech: bool, sink: &mut dyn Sink) -> Option<Endpoint> {
         let frame_ms = self.ms(frame.len());
         let preroll_samples = (u64::from(self.config.preroll_ms) * u64::from(self.sample_rate) / 1000) as usize;
         match &mut self.phase {
             Phase::Waiting { preroll } => {
-                // Keep the pre-roll window before this frame, plus the frame itself.
-                preroll.extend(frame.iter().copied());
-                let excess = preroll.len().saturating_sub(preroll_samples + frame.len());
-                preroll.drain(..excess);
-                if speech {
-                    let samples: Vec<i16> = preroll.drain(..).collect();
-                    self.phase = Phase::InSpeech { samples, speech_ms: frame_ms, silence_ms: 0 };
-                    return Some(Endpoint::SpeechStarted);
+                if !speech {
+                    // Keep the pre-roll window.
+                    preroll.extend(frame.iter().copied());
+                    let excess = preroll.len().saturating_sub(preroll_samples);
+                    preroll.drain(..excess);
+                    return None;
                 }
-                None
+                let (a, b) = preroll.as_slices();
+                let samples = a.len() + b.len() + frame.len();
+                let room = sink.take(a, false) && sink.take(b, false) && sink.take(frame, true);
+                self.phase = Phase::InSpeech { samples, speech_ms: frame_ms, silence_ms: 0 };
+                if !room {
+                    return Some(self.end());
+                }
+                Some(Endpoint::SpeechStarted)
             }
             Phase::InSpeech { samples, speech_ms, silence_ms } => {
-                samples.extend_from_slice(frame);
+                let room = sink.take(frame, speech);
+                *samples += frame.len();
                 if speech {
                     *speech_ms += frame_ms;
                     *silence_ms = 0;
                 } else {
                     *silence_ms += frame_ms;
                 }
-                let total_ms = (samples.len() as u64 * 1000 / u64::from(self.sample_rate)) as u32;
-                if *silence_ms < self.config.end_silence_ms && total_ms < self.config.max_ms {
+                let total_ms = (*samples as u64 * 1000 / u64::from(self.sample_rate)) as u32;
+                if room && *silence_ms < self.config.end_silence_ms && total_ms < self.config.max_ms {
                     return None;
                 }
-                let enough = *speech_ms >= self.config.min_speech_ms;
-                let samples = std::mem::take(samples);
-                self.reset();
-                enough.then_some(Endpoint::Utterance(samples))
+                Some(self.end())
             }
         }
+    }
+
+    /// Ends the utterance in progress.
+    fn end(&mut self) -> Endpoint {
+        let keep = match self.phase {
+            Phase::InSpeech { speech_ms, .. } => speech_ms >= self.config.min_speech_ms,
+            Phase::Waiting { .. } => false,
+        };
+        self.reset();
+        Endpoint::Ended { keep }
+    }
+}
+
+/// A stretch of a spooled utterance for speech to text: `len` samples from sample `start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub start: u64,
+    pub len: usize,
+}
+
+/// Cuts an utterance into consecutive pieces for speech to text while it is still being spoken,
+/// so a long one is mostly transcribed by the time it ends. A piece ends in the middle of the
+/// first pause of [`PIECE_PAUSE_MS`] once it is [`PIECE_MIN_MS`] long, or at [`PIECE_MAX_MS`]
+/// regardless. Unlike the note taker's `Segmenter`, every sample belongs to a piece: nothing
+/// said is left out (a stretch without speech is passed over rather than transcribed).
+#[derive(Debug)]
+pub struct PieceCutter {
+    rate: u32,
+    /// Where the current piece starts.
+    start: u64,
+    /// Samples seen so far.
+    position: u64,
+    /// Samples of pause just before `position`.
+    quiet: usize,
+    /// Whether the current piece has any speech.
+    speech: bool,
+}
+
+pub const PIECE_MIN_MS: u32 = 20_000;
+pub const PIECE_MAX_MS: u32 = 30_000;
+pub const PIECE_PAUSE_MS: u32 = 300;
+
+impl PieceCutter {
+    pub fn new(rate: u32) -> Self {
+        Self { rate, start: 0, position: 0, quiet: 0, speech: false }
+    }
+
+    fn samples(&self, ms: u32) -> u64 {
+        u64::from(ms) * u64::from(self.rate) / 1000
+    }
+
+    /// Feeds the next `len` samples (`speech`: the VAD's flag for them); a piece when one ends.
+    pub fn push(&mut self, len: usize, speech: bool) -> Option<Piece> {
+        self.position += len as u64;
+        if speech {
+            self.quiet = 0;
+            self.speech = true;
+        } else {
+            self.quiet += len;
+        }
+        let long = self.position - self.start;
+        if long >= self.samples(PIECE_MAX_MS) {
+            return self.cut(self.position);
+        }
+        if long >= self.samples(PIECE_MIN_MS) && self.quiet as u64 >= self.samples(PIECE_PAUSE_MS) && self.speech {
+            // In the middle of the pause: a word is never split at a breath.
+            return self.cut(self.position - self.quiet as u64 / 2);
+        }
+        None
+    }
+
+    /// The rest, at the end of the utterance.
+    pub fn finish(&mut self) -> Option<Piece> {
+        self.cut(self.position)
+    }
+
+    fn cut(&mut self, at: u64) -> Option<Piece> {
+        let piece = Piece { start: self.start, len: (at - self.start) as usize };
+        let speech = self.speech;
+        self.start = at;
+        // What follows the cut is the rest of the pause.
+        self.quiet = (self.position - at) as usize;
+        self.speech = false;
+        (speech && piece.len > 0).then_some(piece)
     }
 }
 
@@ -206,15 +327,17 @@ mod tests {
         assert_eq!(streamed, whole);
     }
 
-    /// 20 ms frames at 1 kHz (20 samples), each filled with its index.
-    fn run(e: &mut Endpointer, pattern: &str) -> Vec<Endpoint> {
+    /// 20 ms frames at 1 kHz (20 samples), each filled with its index: the events, and what
+    /// went to the sink.
+    fn run(e: &mut Endpointer, pattern: &str) -> (Vec<Endpoint>, Vec<i16>) {
+        let mut sink = MemorySink::default();
         let mut out = Vec::new();
         for (i, c) in pattern.chars().enumerate() {
-            if let Some(ev) = e.push(&[i as i16; 20], c == 'S') {
+            if let Some(ev) = e.push(&[i as i16; 20], c == 'S', &mut sink) {
                 out.push(ev);
             }
         }
-        out
+        (out, sink.into_samples())
     }
 
     fn endpointer() -> Endpointer {
@@ -224,22 +347,92 @@ mod tests {
     #[test]
     fn finds_an_utterance_with_preroll() {
         let mut e = endpointer();
-        let events = run(&mut e, "...SSSS...");
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0], Endpoint::SpeechStarted);
-        let Endpoint::Utterance(samples) = &events[1] else { panic!() };
+        let (events, samples) = run(&mut e, "...SSSS...");
+        assert_eq!(events, [Endpoint::SpeechStarted, Endpoint::Ended { keep: true }]);
         // Two pre-roll frames (1, 2) with the first speech frame (3), four speech, three silence.
         assert_eq!(samples.len(), (2 + 4 + 3) * 20);
         assert_eq!(samples[0], 1);
+        assert_eq!(samples[samples.len() - 1], 9);
     }
 
     #[test]
     fn drops_blips_and_cuts_long_speech() {
         let mut e = endpointer();
-        assert_eq!(run(&mut e, "S..."), [Endpoint::SpeechStarted]);
+        let (events, _) = run(&mut e, "S...");
+        assert_eq!(events, [Endpoint::SpeechStarted, Endpoint::Ended { keep: false }]);
         let mut e = endpointer();
-        let events = run(&mut e, &"S".repeat(25));
-        let Endpoint::Utterance(samples) = &events[1] else { panic!("{events:?}") };
+        let (events, samples) = run(&mut e, &"S".repeat(20));
+        assert_eq!(events, [Endpoint::SpeechStarted, Endpoint::Ended { keep: true }]);
         assert_eq!(samples.len(), 20 * 20);
+    }
+
+    /// Takes at most `room` samples.
+    struct Small {
+        room: usize,
+        took: usize,
+    }
+
+    impl Sink for Small {
+        fn take(&mut self, samples: &[i16], _speech: bool) -> bool {
+            self.took += samples.len();
+            self.took <= self.room
+        }
+    }
+
+    #[test]
+    fn a_full_sink_ends_the_utterance() {
+        let mut e = endpointer();
+        let mut sink = Small { room: 100, took: 0 };
+        assert_eq!(e.push(&[0; 20], true, &mut sink), Some(Endpoint::SpeechStarted));
+        let ended = (0..20).find_map(|_| e.push(&[0; 20], true, &mut sink));
+        assert_eq!(ended, Some(Endpoint::Ended { keep: true }));
+        assert_eq!(sink.took, 120);
+        // And it listens again: the next speech starts a new utterance.
+        assert_eq!(e.push(&[0; 20], true, &mut Small { room: 100, took: 0 }), Some(Endpoint::SpeechStarted));
+    }
+
+    /// Feeds the cutter frames of 100 samples at 1 kHz (100 ms) from a pattern ('S' speech,
+    /// '.' pause): the pieces, the last from `finish`.
+    fn cut(pattern: &str) -> Vec<Piece> {
+        let mut cutter = PieceCutter::new(1000);
+        let mut pieces: Vec<Piece> = pattern.chars().filter_map(|c| cutter.push(100, c == 'S')).collect();
+        pieces.extend(cutter.finish());
+        pieces
+    }
+
+    #[test]
+    fn a_short_utterance_is_one_piece() {
+        assert_eq!(cut(&"S".repeat(100)), [Piece { start: 0, len: 10_000 }]);
+    }
+
+    #[test]
+    fn pieces_end_in_the_middle_of_a_pause_once_long_enough() {
+        // 21 s of speech, a 400 ms pause, 5 s more: cut once the pause is 300 ms, in its middle.
+        let pattern = format!("{}....{}", "S".repeat(210), "S".repeat(50));
+        assert_eq!(cut(&pattern), [Piece { start: 0, len: 21_150 }, Piece { start: 21_150, len: 5_250 }]);
+        // A pause before 20 s doesn't cut.
+        let pattern = format!("{}....{}", "S".repeat(100), "S".repeat(50));
+        assert_eq!(cut(&pattern), [Piece { start: 0, len: 15_400 }]);
+    }
+
+    #[test]
+    fn pieces_are_cut_at_the_longest_and_cover_everything() {
+        let pieces = cut(&"S".repeat(700));
+        assert_eq!(pieces, [Piece { start: 0, len: 30_000 }, Piece { start: 30_000, len: 30_000 }, Piece { start: 60_000, len: 10_000 }]);
+        // Each piece starts where the last ended.
+        let pattern = format!("{}...{}.....{}", "S".repeat(230), "S".repeat(290), "S".repeat(40));
+        let pieces = cut(&pattern);
+        for pair in pieces.windows(2) {
+            assert_eq!(pair[0].start + pair[0].len as u64, pair[1].start);
+        }
+        let last = pieces[pieces.len() - 1];
+        assert_eq!(last.start + last.len as u64, pattern.len() as u64 * 100);
+    }
+
+    #[test]
+    fn a_tail_without_speech_is_passed_over() {
+        // 25 s of speech, then 2 s of quiet: one piece, cut in the pause; the quiet rest is no piece.
+        let pattern = format!("{}{}", "S".repeat(250), ".".repeat(20));
+        assert_eq!(cut(&pattern), [Piece { start: 0, len: 25_150 }]);
     }
 }

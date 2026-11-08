@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::settings::{
     McpAuth,
-    Corrections, FollowUps, ListenSecs, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
+    AlarmMinutes, Corrections, EndPause, FollowUps, ListenSecs, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
 };
 
 /// What a set secret looks like on the page; posting it back keeps the stored value.
@@ -226,7 +226,19 @@ pub const SCHEMA: &[Field] = &[
                         int(ListenSecs::MIN as i64, ListenSecs::MAX as i64, "s"),
                         "Seconds without speech before the device stops listening and says so on screen",
                     ),
+                    helped(
+                        "end_pause_ms",
+                        "Pause that ends your turn",
+                        int(EndPause::MIN as i64, EndPause::MAX as i64, "ms"),
+                        "How long you can pause mid-sentence before the device takes what you said and answers. Longer leaves time to think; shorter answers sooner",
+                    ),
                     helped("say_idle", "Say when it stops listening", Kind::Bool, "Also say it out loud"),
+                    helped(
+                        "auto_place_cards",
+                        "Place cards automatically",
+                        Kind::Bool,
+                        "On: the assistant gives only each card's size, and the device puts the cards in order in the first free slots. Off: the assistant places each card itself",
+                    ),
                     optional(
                         "follow_ups",
                         "Follow-ups without the wake word",
@@ -332,9 +344,9 @@ pub const SCHEMA: &[Field] = &[
             field("theme", "Theme", Kind::Choice(&[("dark", "Dark"), ("light", "Light")])),
             helped(
                 "sleep_after",
-                "Screen dims after",
+                "At night, dim after",
                 int(0, SleepAfter::MAX_MINUTES as i64, "min"),
-                "Idle minutes before the screen dims (0: never)",
+                "Idle minutes at night before the screen dims or turns off (0: never). During the day it stays bright",
             ),
             helped(
                 "custom_colors",
@@ -346,15 +358,28 @@ pub const SCHEMA: &[Field] = &[
                 "night",
                 "Night mode",
                 Kind::Object(&[
-                    field("enabled", "Screen off at night", Kind::Bool),
+                    field("enabled", "Night mode", Kind::Bool),
                     helped("from", "From", text(5), "24-hour, e.g. 22:00"),
                     helped("to", "Until", text(5), "e.g. 07:00"),
+                    field("screen", "Idle screen", Kind::Choice(&[("dim", "Dims"), ("off", "Turns off")])),
                 ]),
-                "During these hours an idle screen turns off instead of dimming; a touch wakes it",
+                "Only during these hours does an idle screen dim or turn off; a touch wakes it, and it comes back when they end. Live programs pause too",
             ),
         ]),
     ),
-    field("audio", "Audio", Kind::Object(&[field("volume", "Volume", int(0, 100, "%"))])),
+    field(
+        "audio",
+        "Audio",
+        Kind::Object(&[
+            field("volume", "Volume", int(0, 100, "%")),
+            helped(
+                "alarm_minutes",
+                "Timer alarm rings for",
+                int(AlarmMinutes::MIN as i64, AlarmMinutes::MAX as i64, "min"),
+                "How long a finished timer keeps sounding, every few seconds, until you tap Dismiss",
+            ),
+        ]),
+    ),
     field(
         "time",
         "Time",
@@ -387,10 +412,11 @@ pub const SCHEMA: &[Field] = &[
                 "Longest recording",
                 int(RecordingHours::MIN as i64, RecordingHours::MAX as i64, "h"),
             ),
-            field(
+            helped(
                 "notes_every_s",
-                "Update notes every",
+                "Longest wait for the notes",
                 int(NotesInterval::MIN as i64, NotesInterval::MAX as i64, "s"),
+                "The notes update once a few new lines are in (at most every 20 s); a lone new line waits at most this long",
             ),
             helped(
                 "corrections",

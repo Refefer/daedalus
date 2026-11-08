@@ -4,19 +4,19 @@
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Canvas, CanvasActions, CardData, Clock, ItemData, RowData, WidgetData, WidgetKind } from "canvas.slint";
+import { Canvas, CanvasActions, CardData, Clock, ItemData, WidgetData, WidgetKind, WidgetProbe, TextProbe } from "canvas.slint";
 import { AssistantState, ConversationLine, Speaker, Status, TimerChip, TopBar, TranscriptEntry, TranscriptSheet } from "chrome.slint";
 import { NetworkRow, SettingsModel, SettingsScreen, Setup, SetupScreen } from "settings.slint";
 import { GlyphCoverage } from "glyphs.slint";
-import { Button } from "controls.slint";
-import { NoteLine, NoteSection, NoteSession, NotesModel, NotesView } from "notes.slint";
+import { Button, IconButton } from "controls.slint";
+import { NoteLine, NoteSection, NoteSession, NotesModel, NotesPhase, NotesView } from "notes.slint";
 import { ListRow, ListSection, ListsModel, ListsView, LiveEntry, ReminderEntry } from "lists.slint";
 import { Keyboard, KeyboardModel } from "keyboard.slint";
 
-export { Theme, Icons, CanvasActions, CardData, Clock, ItemData, RowData, WidgetData, WidgetKind }
+export { Theme, Icons, CanvasActions, CardData, Clock, ItemData, WidgetData, WidgetKind, WidgetProbe, TextProbe }
 export { AssistantState, Speaker, Status, TimerChip, TranscriptEntry }
 export { NetworkRow, SettingsModel, Setup }
-export { NoteLine, NoteSection, NoteSession, NotesModel }
+export { NoteLine, NoteSection, NoteSession, NotesModel, NotesPhase }
 export { ListRow, ListSection, ListsModel, LiveEntry, ReminderEntry, KeyboardModel }
 
 export enum Screen { home, settings, setup }
@@ -29,7 +29,9 @@ export component AppWindow inherits Window {
     background: Theme.bg;
 
     in property <Screen> screen;
-    in property <[RowData]> rows;
+    in property <[CardData]> cards;
+    // The card grid's height (voice-core scene/layout.rs).
+    in property <length> cards-height;
     in property <[TranscriptEntry]> transcript;
     in-out property <bool> transcript-open;
     // The notes screen is over the canvas (the agent's own scenes take precedence).
@@ -48,7 +50,7 @@ export component AppWindow inherits Window {
     out property <length> canvas-top: canvas.y;
     out property <length> canvas-height: canvas.height;
     out property <length> canvas-scroll: canvas.scroll;
-    out property <bool> canvas-alone: canvas.visible && !transcript.visible && !Status.capture-confirm && !Status.capture-menu && !KeyboardModel.open;
+    out property <bool> canvas-alone: canvas.visible && !transcript.visible && !Status.capture-confirm && !Status.capture-menu && !KeyboardModel.open && Status.ringing.length == 0;
 
     GlyphCoverage { }
 
@@ -62,7 +64,8 @@ export component AppWindow inherits Window {
         y: Theme.bar-height;
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;
-        rows: root.rows;
+        cards: root.cards;
+        content-height: root.cards-height;
         visible: !root.covered && !root.sheet-covers && !root.notes-visible && !root.lists-visible;
     }
 
@@ -175,7 +178,7 @@ export component AppWindow inherits Window {
 
         Rectangle {
             width: 560px;
-            height: Status.capture-kind == 0 ? 268px : 200px;
+            height: 220px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius;
@@ -184,12 +187,26 @@ export component AppWindow inherits Window {
 
             VerticalLayout {
                 padding: 24px;
-                spacing: 12px;
-                Text {
-                    text: "Notes";
-                    font-size: 24px;
-                    font-weight: 700;
-                    color: Theme.text;
+                padding-top: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Notes";
+                        font-size: 24px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+
+                    IconButton {
+                        icon: Icons.close;
+                        tint: Theme.text-dim;
+                        clicked => {
+                            Status.capture-menu = false;
+                        }
+                    }
                 }
 
                 Text {
@@ -200,40 +217,12 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                 }
 
-                if Status.capture-kind == 0: HorizontalLayout {
-                    alignment: end;
-                    spacing: 12px;
-                    Button {
-                        text: "Record only";
-                        primary: false;
-                        clicked => {
-                            Status.capture-menu = false;
-                            Status.start-capture(1);
-                        }
-                    }
-
-                    Button {
-                        text: "Take notes";
-                        clicked => {
-                            Status.capture-menu = false;
-                            Status.start-capture(2);
-                        }
-                    }
-                }
-
+                // Every session's notes on the left (the one being taken among them); starting on the right.
                 HorizontalLayout {
-                    alignment: end;
+                    padding-right: 12px;
                     spacing: 12px;
-                    if Status.notes-available: Button {
-                        text: "Show notes";
-                        primary: false;
-                        clicked => {
-                            Status.capture-menu = false;
-                            Status.show-notes();
-                        }
-                    }
                     Button {
-                        text: "All notes";
+                        text: "View notes";
                         primary: false;
                         clicked => {
                             Status.capture-menu = false;
@@ -241,11 +230,23 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    Button {
-                        text: "Cancel";
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    if Status.capture-kind == 0: Button {
+                        text: "Record only";
                         primary: false;
                         clicked => {
                             Status.capture-menu = false;
+                            Status.start-capture(1);
+                        }
+                    }
+                    if Status.capture-kind == 0: Button {
+                        text: "Take notes";
+                        clicked => {
+                            Status.capture-menu = false;
+                            Status.start-capture(2);
                         }
                     }
                 }
@@ -267,5 +268,65 @@ export component AppWindow inherits Window {
     if root.screen == Screen.setup: SetupScreen {
         width: root.width;
         height: root.height;
+    }
+
+    // A timer ran out: over everything, sounding until Dismiss (or the alarm setting's limit).
+    if Status.ringing.length > 0: Rectangle {
+        width: root.width;
+        height: root.height;
+        background: #000000c0;
+        // Taps outside the card don't dismiss it; only the button does.
+        TouchArea { }
+
+        Rectangle {
+            width: 520px;
+            height: 280px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius;
+            background: Theme.surface;
+
+            VerticalLayout {
+                padding: 28px;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: center;
+                    Image {
+                        source: Icons.timer-chip;
+                        colorize: Theme.accent;
+                        width: 24px;
+                        height: 24px;
+                    }
+
+                    Text {
+                        text: Status.ringing.length == 1 ? "Timer done" : "\{Status.ringing.length} timers done";
+                        font-size: 18px;
+                        color: Theme.text-dim;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: Status.ringing.length == 1 ? Status.ringing[0] : Status.ringing[0] + " and " + (Status.ringing.length == 2 ? Status.ringing[1] : "\{Status.ringing.length - 1} more");
+                    font-size: 36px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    vertical-stretch: 1;
+                    vertical-alignment: center;
+                }
+
+                Button {
+                    text: "Dismiss";
+                    height: 64px;
+                    clicked => {
+                        Status.dismiss-timers();
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,25 +1,103 @@
 //! The speech thread: fetches processed 16 kHz frames from the AFE, hands them to a running
 //! recording (`crate::capture::tap`), reports wake words to the agent, and while a conversation
-//! listens, finds utterances (`voice_core::audio::Endpointer`).
+//! listens, finds utterances (`voice_core::audio::Endpointer`). An utterance goes to the memory
+//! card as it is spoken (`super::spool`), so it may be a monologue of up to ten minutes; without a
+//! card it is collected in memory, up to [`IN_MEMORY_MS`].
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use voice_core::audio::{EndpointConfig, Endpoint, Endpointer};
+use voice_core::audio::{EndpointConfig, Endpoint, Endpointer, MemorySink, Sink};
 use w7c_ui::{UiEvent, UiHandle};
 
 use super::afe::Afe;
+use super::spool::{self, SpoolSink};
 use super::{Capture, FORCED_STAGES, NOT_FORCED, STAGE_AEC, STAGE_VAD, STAGES_ON, capture_mode, heard_wake_word, set_capture, take_mic_level};
-use crate::agent::{self, Request};
+use crate::agent::{self, Heard, Request};
 use crate::task::stack_left;
 
 /// The AFE's output rate.
 const RATE: u32 = 16_000;
 /// How often the mic level goes to the UI while listening.
 const LEVEL_EVERY: Duration = Duration::from_millis(100);
+/// The longest utterance collected in memory (about 1 MB), when there's no card for it.
+const IN_MEMORY_MS: u32 = 30_000;
+
+/// Finding utterances with the owner's pause (`assistant.end_pause_ms`), read when listening
+/// starts so a change applies to the next question.
+fn new_endpointer() -> Endpointer {
+    let end_silence_ms = u32::from(crate::settings::current().assistant.end_pause_ms.get());
+    Endpointer::new(EndpointConfig { end_silence_ms, max_ms: spool::MAX_MS, ..EndpointConfig::default() }, RATE)
+}
+
+/// Where the utterance being heard goes.
+enum Collector {
+    Spool(SpoolSink),
+    Memory(MemorySink),
+}
+
+/// The endpointer's sink: picks the card or memory on the utterance's first samples, and
+/// measures its level.
+#[derive(Default)]
+struct Utterance {
+    collector: Option<Collector>,
+    samples: usize,
+    peak: u16,
+    sum_squares: f64,
+    clipped: usize,
+}
+
+impl Sink for Utterance {
+    fn take(&mut self, samples: &[i16], speech: bool) -> bool {
+        self.samples += samples.len();
+        for &s in samples {
+            self.peak = self.peak.max(s.unsigned_abs());
+            self.sum_squares += f64::from(s) * f64::from(s);
+            self.clipped += usize::from(s.unsigned_abs() >= 32_000);
+        }
+        let collector = self.collector.get_or_insert_with(|| match SpoolSink::begin() {
+            Some(spool) => Collector::Spool(spool),
+            None => Collector::Memory(MemorySink::default()),
+        });
+        match collector {
+            Collector::Spool(spool) => spool.take(samples, speech),
+            Collector::Memory(memory) => {
+                memory.take(samples, speech) && (self.samples as u64) * 1000 < u64::from(IN_MEMORY_MS) * u64::from(RATE)
+            }
+        }
+    }
+}
+
+impl Utterance {
+    /// The utterance ended: to the agent if it's worth keeping.
+    fn end(self, keep: bool) {
+        // Its level after the AFE: a faint or clipped utterance transcribes badly.
+        let rms = (self.sum_squares / self.samples.max(1) as f64).sqrt();
+        log::info!(
+            "utterance: {} ms, peak {} rms {rms:.0}, {} samples clipped{}",
+            (self.samples as u64 * 1000 / u64::from(RATE)),
+            self.peak,
+            self.clipped,
+            if keep { "" } else { " (too little speech: dropped)" }
+        );
+        if keep {
+            // Half duplex: nothing more until the agent listens again.
+            set_capture(Capture::Busy);
+        } else {
+            agent::send(Request::SpeechDiscarded);
+        }
+        match self.collector {
+            // The spool sends it on once the card has it all.
+            Some(Collector::Spool(spool)) => spool.finish(keep),
+            Some(Collector::Memory(memory)) if keep => agent::send(Request::Utterance(Heard::Samples(memory.into_samples()))),
+            _ => {}
+        }
+    }
+}
 
 pub fn run(afe: &Afe) {
-    let mut endpointer = Endpointer::new(EndpointConfig::default(), RATE);
+    let mut endpointer = new_endpointer();
+    let mut utterance = Utterance::default();
     // The AFE starts with every stage on; the first frame applies the wanted ones.
     let mut stages = STAGE_VAD | STAGE_AEC;
     let mut last_mode = Capture::Off;
@@ -45,7 +123,9 @@ pub fn run(afe: &Afe) {
             STAGES_ON.store(stages, Ordering::Relaxed);
         }
         if mode != last_mode {
-            endpointer.reset();
+            endpointer = new_endpointer();
+            // Listening stopped mid-utterance: it's dropped (and cleared from the card).
+            utterance = Utterance::default();
             last_mode = mode;
         }
 
@@ -81,21 +161,13 @@ pub fn run(afe: &Afe) {
         }
         // VAD needs AEC and VAD running; until the stage change lands, treat audio as silence.
         let speech = frame.speech && stages & STAGE_VAD != 0;
-        match endpointer.push(frame.audio, speech) {
+        match endpointer.push(frame.audio, speech, &mut utterance) {
             Some(Endpoint::SpeechStarted) => agent::send(Request::SpeechStarted),
-            Some(Endpoint::Utterance(samples)) => {
-                // Its level after the AFE: a faint or clipped utterance transcribes badly.
-                let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-                let rms = (samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / samples.len().max(1) as f64).sqrt();
-                let clipped = samples.iter().filter(|s| s.unsigned_abs() >= 32_000).count();
-                log::info!(
-                    "utterance: {} ms, peak {peak} rms {rms:.0}, {clipped} samples clipped",
-                    samples.len() as u32 * 1000 / RATE
-                );
-                // Half duplex: nothing more until the agent listens again.
-                set_capture(Capture::Busy);
-                last_mode = Capture::Busy;
-                agent::send(Request::Utterance(samples));
+            Some(Endpoint::Ended { keep }) => {
+                std::mem::take(&mut utterance).end(keep);
+                if keep {
+                    last_mode = Capture::Busy;
+                }
             }
             None => {}
         }

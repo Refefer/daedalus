@@ -1,27 +1,38 @@
-//! The note taker: transcribes each piece of conversation the recorder cuts at a pause, appends
-//! it to `transcript.txt` (line by line, so a crash keeps everything transcribed so far), and every
-//! few minutes of new conversation asks the model what those lines add to the notes, which are
-//! kept by topic and only ever grow (`voice_core::notes`). They're saved whole at each update as
-//! `notes.json` and `notes.md`, and shown on the notes screen. Pieces the server can't take yet wait in order and are
-//! retried; only after several failures is one marked as lost in the transcript.
+//! The note taker, on two threads of its own (so the recording never waits for a server, and the
+//! agent's conversations go on as usual):
 //!
-//! It runs on its own thread, so the recording never waits for the server, and the agent's
-//! conversations go on as usual (both share the endpoint).
+//! - the transcriber ([`Worker`]) transcribes each piece of conversation the recorder cuts at a
+//!   pause (read back from `audio.wav`), appends it to `transcript.txt` (line by line, so a crash
+//!   keeps everything transcribed so far) and hands the line on. Pieces the server can't take yet
+//!   wait in order and are retried; only after several failures is one marked as lost.
+//! - the writer ([`Writer`]) asks the model what new lines add to the notes, which are kept by
+//!   topic and only ever grow (`voice_core::notes`), as soon as a few lines are new (or one has
+//!   waited `notes_every_s`), never while the last update is still fresh. A slow model never holds
+//!   up the transcript. When the session ends, it writes the notes again from the whole
+//!   transcript, with a title and the conversation's to-dos (owners and due dates when said).
+//!
+//! The notes are saved whole at each update as `notes.json` and `notes.md`, and shown on the
+//! notes screen, where the final notes' to-dos can be added to the To-do list ([`add_todos`]).
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use voice_core::capture::{RecordingMeta, Segment};
-use voice_core::chat::build_request_once;
-use voice_core::notes::{Notes, Query, Update, transcript_line};
+use voice_core::chat::{build_request, build_request_once};
+use voice_core::lists::NewItem;
+use voice_core::notes::{
+    FinalNotes, Notes, Query, Update, action_label, combine_messages, final_messages, parse_combined, split_transcript,
+    transcript_line,
+};
+use voice_core::reminders::LocalDate;
 use voice_core::settings::{Correction, Corrections};
 use voice_core::text::{is_noise, normalize_transcript};
 use voice_core::web::RecordingId;
-use w7c_ui::{NoteSessionRow, NotesShown, Speaker, UiEvent, UiHandle};
+use w7c_ui::{NoteSessionRow, NotesShown, NotesState, Speaker, UiEvent, UiHandle};
 
 use super::{RecordingFile, path};
 use crate::agent::api::Api;
@@ -36,6 +47,17 @@ const MAX_QUEUED: usize = 120;
 const MAX_TRIES: u32 = 5;
 /// Wait before the next attempt, times the failures so far.
 const RETRY_AFTER: Duration = Duration::from_secs(15);
+/// New lines that are enough for a notes update...
+const ENOUGH_LINES: usize = 3;
+/// ...once this long has passed since the last one ended.
+const MIN_GAP: Duration = Duration::from_secs(20);
+/// The most transcript sent at once for the final notes (about 12k tokens); a longer one goes in
+/// parts.
+const FINAL_PART_BYTES: usize = 48 * 1024;
+/// The longest final notes answer read.
+const FINAL_ANSWER_MAX: usize = 96 * 1024;
+/// The list to-dos from notes go to (found loosely: "todo", "To-dos"; made if missing).
+const TODO_LIST: &str = "To-do";
 
 /// The notes being taken, shared with the agent and the web page.
 pub struct Live {
@@ -47,6 +69,17 @@ pub struct Live {
     pub started: Instant,
     /// Corrections for this session only (not remembered in settings).
     pub extra: Corrections,
+    phase: Phase,
+}
+
+/// How far along the session is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Taking,
+    /// Stopped; the last pieces are being transcribed.
+    Transcribing,
+    /// Writing the final notes.
+    Writing,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -166,7 +199,8 @@ pub fn sessions() -> Vec<NoteSessionRow> {
             if with_live(|l| l.id == id.as_str()).unwrap_or(false) {
                 detail.push_str(" · taking notes now");
             }
-            NoteSessionRow { id: id.as_str().to_owned(), title: title_of(&meta), detail }
+            let active = super::active_id().as_deref() == Some(id.as_str());
+            NoteSessionRow { id: id.as_str().to_owned(), title: title_of(&meta), detail, active }
         })
         .collect()
 }
@@ -371,20 +405,57 @@ pub fn load(id: &str) -> Option<NotesShown> {
     let id = RecordingId::parse(id)?;
     let meta = super::read_meta(&id);
     let notes = read_notes(&id)?;
-    Some(NotesShown { id: id.as_str().to_owned(), title: title_of(&meta), status: when_of(&id, &meta), live: false, notes })
+    let title = title_for(meta.as_ref().and_then(|m| m.title.as_deref()), &notes);
+    Some(NotesShown { id: id.as_str().to_owned(), title, status: when_of(&id, &meta), state: NotesState::Done, notes })
+}
+
+/// The name a session goes by: the user's, else the model's, else "Notes".
+fn title_for(own: Option<&str>, notes: &Notes) -> String {
+    own.or(notes.title.as_deref()).unwrap_or("Notes").to_owned()
 }
 
 fn live_shown(live: &Live) -> NotesShown {
-    NotesShown {
-        id: live.id.clone(),
-        title: live.title.clone(),
-        status: format!(
-            "Taking notes · {} · {} topics",
-            super::duration_words(live.started.elapsed().as_secs()),
-            live.notes.topics.len()
+    let (state, status) = match live.phase {
+        Phase::Taking => (
+            NotesState::Taking,
+            format!(
+                "Taking notes · {} · {} topics",
+                super::duration_words(live.started.elapsed().as_secs()),
+                live.notes.topics.len()
+            ),
         ),
-        live: true,
-        notes: live.notes.clone(),
+        Phase::Transcribing => (NotesState::Finishing, "Stopped · transcribing the last part…".to_owned()),
+        Phase::Writing => (NotesState::Finishing, "Stopped · writing the final notes…".to_owned()),
+    };
+    NotesShown { id: live.id.clone(), title: live.title.clone(), status, state, notes: live.notes.clone() }
+}
+
+/// Starts a session's live notes (before its threads start).
+pub(super) fn begin(meta: &RecordingMeta) {
+    *LIVE.lock().expect("notes lock") = Some(Live {
+        id: meta.id.clone(),
+        title: meta.title.clone().unwrap_or_else(|| "Notes".into()),
+        notes: Notes::default(),
+        tail: VecDeque::new(),
+        lines: 0,
+        started: Instant::now(),
+        extra: Corrections::default(),
+        phase: Phase::Taking,
+    });
+    show_live(&meta.id);
+}
+
+/// Changes the live session `id`, then shows it.
+fn change_live(id: &str, f: impl FnOnce(&mut Live)) {
+    if let Some(live) = LIVE.lock().expect("notes lock").as_mut().filter(|l| l.id == id) {
+        f(live);
+    }
+    show_live(id);
+}
+
+fn show_live(id: &str) {
+    if let Some(shown) = with_live(|l| (l.id == id).then(|| live_shown(l))).flatten() {
+        UiHandle.send(UiEvent::Notes(Box::new(shown)));
     }
 }
 
@@ -393,31 +464,51 @@ fn never() -> bool {
     false
 }
 
+fn api() -> Option<Api> {
+    Api::new(&crate::settings::current()).map(|api| api.with_cancel(never))
+}
+
+/// The remembered corrections and session `id`'s own.
+fn corrections(id: &str) -> Corrections {
+    let mut fixes = crate::settings::current().recording.corrections.clone();
+    let extra = with_live(|l| (l.id == id).then(|| l.extra.clone())).flatten().unwrap_or_default();
+    for c in extra.iter() {
+        fixes.add(c.clone()).ok();
+    }
+    fixes
+}
+
+/// The names and terms the corrections spell out, for the model.
+fn vocabulary(fixes: &Corrections) -> Vec<&str> {
+    let mut words: Vec<&str> = fixes.iter().map(|c| c.correct.as_str()).collect();
+    words.dedup();
+    words
+}
+
+/// `notes.json` (everything, by topic) and `notes.md` (to read), each replaced whole.
+fn save_notes(id: &RecordingId, notes: &Notes, title: &str, started: Option<&str>) {
+    let json = serde_json::to_vec_pretty(notes).unwrap_or_default();
+    let markdown = notes.to_markdown(title, started);
+    for (file, bytes) in [(RecordingFile::NotesData, json), (RecordingFile::Notes, markdown.into_bytes())] {
+        if let Err(e) = crate::board::sdcard::write_replacing(&path(id, file), &bytes) {
+            log::warn!("notes {}: writing {}: {e}", id.as_str(), file.name());
+        }
+    }
+}
+
+/// The transcriber: turns the recorder's pieces into transcript lines, and hands them to the
+/// writer.
 pub(super) struct Worker {
     pub meta: RecordingMeta,
     pub segments: Receiver<Segment>,
+    /// To the writer; dropped once everything is transcribed.
+    pub lines: Option<Sender<String>>,
 }
 
 impl Worker {
-    pub fn run(self) {
+    pub fn run(mut self) {
         crate::alloc::prefer_psram();
         let Some(id) = RecordingId::parse(&self.meta.id) else { return };
-        let title = self.meta.title.clone().unwrap_or_else(|| "Notes".into());
-        *LIVE.lock().expect("notes lock") =
-            Some(Live {
-                id: self.meta.id.clone(),
-                title: title.clone(),
-                notes: Notes::default(),
-                tail: VecDeque::new(),
-                lines: 0,
-                started: Instant::now(),
-                extra: Corrections::default(),
-            });
-        let every = Duration::from_secs(u64::from(crate::settings::current().recording.notes_every_s.get()));
-        let mut pending: Vec<String> = Vec::new();
-        let mut last_update = Instant::now();
-        let mut notes = Notes::default();
-        self.show_live();
         // Pieces wait here, in order, until transcribed: a busy or unreachable server delays the
         // transcript instead of losing parts of it.
         let mut queue: VecDeque<Segment> = VecDeque::new();
@@ -432,7 +523,10 @@ impl Worker {
                     Ok(_) if typed::on() => {}
                     Ok(segment) => queue.push_back(segment),
                     Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => ended = true,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        ended = true;
+                        change_live(&self.meta.id, |l| l.phase = Phase::Transcribing);
+                    }
                 }
                 while let Ok(segment) = self.segments.try_recv() {
                     #[cfg(feature = "dev-console")]
@@ -444,9 +538,8 @@ impl Worker {
                 #[cfg(feature = "dev-console")]
                 for text in typed::take() {
                     let at = with_live(|l| l.started.elapsed().as_millis() as u64).unwrap_or(0);
-                    let line = transcript_line(at, &self.corrections().apply(&text));
+                    let line = transcript_line(at, &corrections(&self.meta.id).apply(&text));
                     self.append(&id, &line);
-                    pending.push(line);
                 }
                 while queue.len() > MAX_QUEUED {
                     let lost = queue.pop_front().expect("not empty");
@@ -461,10 +554,6 @@ impl Worker {
                         failures = 0;
                         if let Some(line) = line {
                             self.append(&id, &line);
-                            pending.push(line);
-                            if pending.len() > MAX_PENDING {
-                                pending.remove(0);
-                            }
                         }
                         queue.pop_front();
                     }
@@ -486,14 +575,6 @@ impl Worker {
             } else if !queue.is_empty() {
                 std::thread::sleep(Duration::from_millis(500));
             }
-            if !ended && !pending.is_empty() && last_update.elapsed() >= every {
-                last_update = Instant::now();
-                if self.update(&mut notes, &pending, false) {
-                    pending.clear();
-                    self.save(&id, &notes, &title);
-                }
-                self.show_live();
-            }
         }
         // Everything is transcribed; without "keep the audio", the file was only for that.
         if !self.meta.audio
@@ -501,57 +582,20 @@ impl Worker {
         {
             log::warn!("notes {}: removing the audio: {e}", self.meta.id);
         }
-        // The session ended: the last lines and the final notes.
-        let had_lines = with_live(|l| l.lines > 0).unwrap_or(false);
-        if had_lines {
-            self.update(&mut notes, &pending, true);
-            self.save(&id, &notes, &title);
-        }
-        let mine = LIVE.lock().expect("notes lock").take_if(|l| l.id == self.meta.id).is_some();
-        if mine {
-            // The notes screen keeps showing them, now final (if it's open).
-            let status = match &self.meta.started {
-                Some(started) => format!("Final notes · {started}"),
-                None => "Final notes".into(),
-            };
-            UiHandle.send(UiEvent::Notes(Box::new(NotesShown {
-                id: self.meta.id.clone(),
-                title: title.clone(),
-                status,
-                live: false,
-                notes: notes.clone(),
-            })));
-        }
-        let line = if had_lines { "The final notes are ready." } else { "Nothing was said, so there are no notes." };
-        UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line.into() });
-        log::info!("notes {}: done", self.meta.id);
-        #[cfg(feature = "dev-console")]
-        typed::end();
+        // The writer now writes the final notes.
+        self.lines = None;
+        log::info!("notes {}: transcribed (stack left {} B)", self.meta.id, crate::task::stack_left());
         // SAFETY: plain query of the running task, which is about to end.
         crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
-    }
-
-    fn api(&self) -> Option<Api> {
-        Api::new(&crate::settings::current()).map(|api| api.with_cancel(never))
-    }
-
-    /// The remembered corrections and this session's own.
-    fn corrections(&self) -> Corrections {
-        let mut fixes = crate::settings::current().recording.corrections.clone();
-        let extra = with_live(|l| (l.id == self.meta.id).then(|| l.extra.clone())).flatten().unwrap_or_default();
-        for c in extra.iter() {
-            fixes.add(c.clone()).ok();
-        }
-        fixes
     }
 
     /// The segment's text as a transcript line, `None` for noise; an error if the server didn't
     /// answer (the piece is tried again).
     fn transcribe(&self, id: &RecordingId, segment: &Segment) -> anyhow::Result<Option<String>> {
-        let api = self.api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
+        let api = api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
         let started = Instant::now();
         let heard = api.transcribe_file(&path(id, RecordingFile::Audio), segment.start, segment.len)?;
-        let text = self.corrections().apply(heard.trim()).into_owned();
+        let text = corrections(&self.meta.id).apply(heard.trim()).into_owned();
         log::info!(
             "notes: {} s of speech in {} ms: {text:?}",
             segment.len / super::RATE as usize,
@@ -565,6 +609,7 @@ impl Worker {
         Ok(Some(transcript_line(segment.start_ms, &text)))
     }
 
+    /// Adds a line to the transcript (on the card and in memory) and hands it to the writer.
     fn append(&self, id: &RecordingId, line: &str) {
         let _transcript = TRANSCRIPT.lock().expect("transcript lock");
         let written = OpenOptions::new()
@@ -582,19 +627,81 @@ impl Worker {
             }
             live.lines += 1;
         }
+        if let Some(lines) = &self.lines {
+            lines.send(line.to_owned()).ok();
+        }
+    }
+}
+
+/// The writer: keeps the notes up to date as lines come, and writes the final notes at the end.
+pub(super) struct Writer {
+    pub meta: RecordingMeta,
+    pub lines: Receiver<String>,
+}
+
+impl Writer {
+    pub fn run(self) {
+        crate::alloc::prefer_psram();
+        let Some(id) = RecordingId::parse(&self.meta.id) else { return };
+        let every = Duration::from_secs(u64::from(crate::settings::current().recording.notes_every_s.get()));
+        let mut notes = Notes::default();
+        // Lines not in the notes yet, and since when the oldest has waited.
+        let mut pending: Vec<String> = Vec::new();
+        let mut waiting_since: Option<Instant> = None;
+        // When the last update ended (or failed).
+        let mut last_update: Option<Instant> = None;
+        loop {
+            let mut ended = false;
+            match self.lines.recv_timeout(Duration::from_secs(1)) {
+                Ok(line) => pending.push(line),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => ended = true,
+            }
+            pending.extend(self.lines.try_iter());
+            if ended {
+                break;
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            if pending.len() > MAX_PENDING {
+                pending.drain(..pending.len() - MAX_PENDING);
+            }
+            let now = Instant::now();
+            let since = *waiting_since.get_or_insert(now);
+            let enough = pending.len() >= ENOUGH_LINES && last_update.is_none_or(|t| now.duration_since(t) >= MIN_GAP);
+            if !enough && now.duration_since(since) < every {
+                continue;
+            }
+            if self.update(&mut notes, &pending, false) {
+                pending.clear();
+                waiting_since = None;
+                save_notes(&id, &notes, &self.title(&notes), self.meta.started.as_deref());
+            } else {
+                // Tried; the lines wait their turn again rather than retrying at once.
+                waiting_since = Some(Instant::now());
+            }
+            last_update = Some(Instant::now());
+            show_live(&self.meta.id);
+        }
+        self.finish(&id, notes, &pending);
+    }
+
+    /// The session's name: the user's, else the model's, else "Notes".
+    fn title(&self, notes: &Notes) -> String {
+        title_for(self.meta.title.as_deref(), notes)
     }
 
     /// Adds what `lines` say to `notes`; false if the server didn't answer usefully (the lines
     /// are offered again next time).
     fn update(&self, notes: &mut Notes, lines: &[String], finished: bool) -> bool {
-        let Some(api) = self.api() else { return false };
+        let Some(api) = api() else { return false };
         // Corrections made since (remembered or for this session) reach the notes and the lines.
-        let fixes = self.corrections();
+        let fixes = corrections(&self.meta.id);
         notes.correct(&fixes);
         let lines: Vec<String> = lines.iter().map(|l| fixes.apply(l).into_owned()).collect();
-        let mut vocabulary: Vec<&str> = fixes.iter().map(|c| c.correct.as_str()).collect();
-        vocabulary.dedup();
-        let messages = notes.update_messages(&lines, finished, &vocabulary);
+        let ask_title = self.meta.title.is_none() && notes.title.is_none();
+        let messages = notes.update_messages(&lines, finished, &vocabulary(&fixes), ask_title);
         let request = build_request_once(api.model_id(), &messages, api.options());
         let started = Instant::now();
         match api.chat_once(&request).map(|answer| Update::parse(&answer)) {
@@ -608,8 +715,10 @@ impl Worker {
                     started.elapsed().as_millis(),
                     notes.topics.len()
                 );
+                let title = self.title(notes);
                 if let Some(live) = LIVE.lock().expect("notes lock").as_mut().filter(|l| l.id == self.meta.id) {
                     live.notes = notes.clone();
+                    live.title = title;
                 }
                 true
             }
@@ -624,20 +733,141 @@ impl Worker {
         }
     }
 
-    /// `notes.json` (everything, by topic) and `notes.md` (to read), each replaced whole.
-    fn save(&self, id: &RecordingId, notes: &Notes, title: &str) {
-        let json = serde_json::to_vec_pretty(notes).unwrap_or_default();
-        let markdown = notes.to_markdown(title, self.meta.started.as_deref());
-        for (file, bytes) in [(RecordingFile::NotesData, json), (RecordingFile::Notes, markdown.into_bytes())] {
-            if let Err(e) = crate::board::sdcard::write_replacing(&path(id, file), &bytes) {
-                log::warn!("notes {}: writing {}: {e}", self.meta.id, file.name());
+    /// The session ended and everything is transcribed: the final notes, from the whole
+    /// transcript (or, if that fails, the live notes with the last lines added).
+    fn finish(self, id: &RecordingId, mut notes: Notes, pending: &[String]) {
+        let had_lines = with_live(|l| l.lines > 0).unwrap_or(false);
+        if had_lines {
+            change_live(&self.meta.id, |l| l.phase = Phase::Writing);
+            match self.final_notes(id) {
+                Ok(written) => notes = written,
+                Err(e) => {
+                    log::warn!("notes {}: final notes from the transcript failed ({e:#}); finishing the live notes", self.meta.id);
+                    self.update(&mut notes, pending, true);
+                }
+            }
+            let title = self.title(&notes);
+            save_notes(id, &notes, &title, self.meta.started.as_deref());
+            // The model's name for it, for "All notes" (the recorder has finished with meta.json).
+            if self.meta.title.is_none()
+                && let Some(named) = &notes.title
+                && let Some(mut meta) = super::read_meta(id)
+            {
+                meta.title = Some(named.clone());
+                if let Err(e) = super::write_meta(&meta) {
+                    log::warn!("notes {}: naming it: {e:#}", self.meta.id);
+                }
             }
         }
+        let mine = LIVE.lock().expect("notes lock").take_if(|l| l.id == self.meta.id).is_some();
+        if mine {
+            // The notes screen keeps showing them, now final (if it's open).
+            let status = match &self.meta.started {
+                Some(started) => format!("Final notes · {started}"),
+                None => "Final notes".into(),
+            };
+            UiHandle.send(UiEvent::Notes(Box::new(NotesShown {
+                id: self.meta.id.clone(),
+                title: self.title(&notes),
+                status,
+                state: NotesState::Done,
+                notes,
+            })));
+        }
+        let line = if had_lines { "The final notes are ready." } else { "Nothing was said, so there are no notes." };
+        UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line.into() });
+        log::info!("notes {}: done (stack left {} B)", self.meta.id, crate::task::stack_left());
+        #[cfg(feature = "dev-console")]
+        typed::end();
+        // SAFETY: plain query of the running task, which is about to end.
+        crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
     }
 
-    fn show_live(&self) {
-        if let Some(shown) = with_live(|l| (l.id == self.meta.id).then(|| live_shown(l))).flatten() {
-            UiHandle.send(UiEvent::Notes(Box::new(shown)));
+    /// The notes written from the whole transcript: in parts when it's long (each told the
+    /// topics found before it), then combined.
+    fn final_notes(&self, id: &RecordingId) -> anyhow::Result<Notes> {
+        let api = api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
+        let started = Instant::now();
+        let fixes = corrections(&self.meta.id);
+        let transcript = {
+            let _transcript = TRANSCRIPT.lock().expect("transcript lock");
+            std::fs::read_to_string(path(id, RecordingFile::Transcript))?
+        };
+        let transcript: String = transcript.lines().map(|line| format!("{}\n", fixes.apply(line))).collect();
+        let date = self.meta.started.as_deref().and_then(|s| s.get(..10)).and_then(LocalDate::parse);
+        let words = vocabulary(&fixes);
+        let parts = split_transcript(&transcript, FINAL_PART_BYTES);
+        let mut written: Vec<FinalNotes> = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let earlier: Vec<String> = written.iter().flat_map(|w| w.topics.iter().map(|t| t.title.clone())).collect();
+            let earlier: Vec<&str> = earlier.iter().map(String::as_str).collect();
+            let messages = final_messages(part, (i + 1, parts.len()), &earlier, date, &words);
+            let answer = api.chat_text(&build_request(api.model_id(), &messages, &[], api.options()), FINAL_ANSWER_MAX)?;
+            written.push(FinalNotes::parse(&answer, part).map_err(|e| anyhow::anyhow!("part {} of {}: {e}", i + 1, parts.len()))?);
         }
+        let combined = if written.len() > 1 {
+            let summaries: Vec<String> = written.iter().filter_map(|w| w.summary.clone()).collect();
+            let topics: Vec<&str> = written.iter().flat_map(|w| w.topics.iter().map(|t| t.title.as_str())).collect();
+            let request = build_request(api.model_id(), &combine_messages(&summaries, &topics, date), &[], api.options());
+            // Without it, the first part's title and summary stand.
+            match api.chat_text(&request, FINAL_ANSWER_MAX).map(|answer| parse_combined(&answer)) {
+                Ok(Ok(combined)) => Some(combined),
+                Ok(Err(e)) => {
+                    log::warn!("notes {}: the combined summary didn't parse: {e}", self.meta.id);
+                    None
+                }
+                Err(e) => {
+                    log::warn!("notes {}: combining the parts failed: {e:#}", self.meta.id);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut notes = Notes::from_final(written, combined);
+        notes.correct(&fixes);
+        log::info!(
+            "notes {}: final notes from {} lines ({} KB, {} parts) in {} ms: {} topics, {} to-dos",
+            self.meta.id,
+            transcript.lines().count(),
+            transcript.len() / 1024,
+            parts.len(),
+            started.elapsed().as_millis(),
+            notes.topics.len(),
+            notes.todos.len()
+        );
+        Ok(notes)
     }
+}
+
+/// Adds the to-dos at `picked` (positions in the final notes' `todo_items`) to the To-do list
+/// (made if missing), with their due dates; marks them added in the notes. How many were added
+/// (ones already open on the list aren't added twice, but are marked).
+pub fn add_todos(id: &str, picked: &[usize]) -> Result<usize, String> {
+    if with_live(|l| l.id == id).unwrap_or(false) {
+        return Err("these notes are still being taken".into());
+    }
+    let id = RecordingId::parse(id).ok_or("there are no such notes")?;
+    let bytes = std::fs::read(path(&id, RecordingFile::NotesData)).map_err(|e| format!("reading the notes: {e}"))?;
+    let mut notes: Notes = serde_json::from_slice(&bytes).map_err(|e| format!("reading the notes: {e}"))?;
+    let items: Vec<NewItem> = notes
+        .todo_items()
+        .into_iter()
+        .enumerate()
+        .filter(|(i, (_, a))| picked.contains(i) && !a.added)
+        .map(|(_, (_, a))| NewItem { text: action_label(a), due: a.due })
+        .collect();
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let (_, added) = crate::lists::change(|lists| lists.add_entries(TODO_LIST, &items))?;
+    notes.mark_added(picked);
+    let meta = super::read_meta(&id);
+    let title = title_for(meta.as_ref().and_then(|m| m.title.as_deref()), &notes);
+    save_notes(&id, &notes, &title, meta.as_ref().and_then(|m| m.started.as_deref()));
+    if let Some(shown) = load(id.as_str()) {
+        UiHandle.send(UiEvent::Notes(Box::new(shown)));
+    }
+    log::info!("notes {}: {added} to-dos added to {TODO_LIST}", id.as_str());
+    Ok(added)
 }

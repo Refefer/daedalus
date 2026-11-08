@@ -8,6 +8,9 @@
 //! - `w7c-sim --list` prints the state names.
 //! - `w7c-sim --bench SCENE.json [FRAMES]` draws a scene (as a live home screen) line by line, as
 //!   the device does, and prints the time per frame: for comparing what layouts cost to draw.
+//! - `w7c-sim --probe` prints Slint's own height for every guide example widget at spans 1, 2 and
+//!   4 (and for each widget JSON in `W7C_PROBE`, one a line): for checking the scene layout's
+//!   measurements.
 
 mod backend;
 mod headless;
@@ -34,6 +37,7 @@ fn main() -> Result<()> {
             };
             headless::screenshots(&dir, &names)
         }
+        Some("--probe") => headless::probe(),
         Some("--bench") => {
             let file = PathBuf::from(args.get(1).context("--bench needs a scene JSON file")?);
             let frames = args.get(2).map_or(Ok(30), |n| n.parse()).context("frame count")?;

@@ -5,7 +5,11 @@ use std::cell::{Cell, RefCell};
 use voice_core::scene::{Action, Widget};
 use voice_core::settings::{Percent, Settings};
 use voice_core::capture::SessionKind;
-use w7c_ui::{Backend, CaptureKind, Change, Dictation, ListAction, LocalTime, ScreenPower, Speaker, UiEvent, UiHandle, WidgetInput};
+use voice_core::web::RecordingId;
+use esp_idf_svc::hal::cpu::Core;
+use w7c_ui::{
+    Backend, CaptureKind, Change, Dictation, ListAction, LocalTime, NotesAction, ScreenPower, Speaker, UiEvent, UiHandle, WidgetInput,
+};
 
 use crate::agent::{self, Request};
 use crate::audio::Audio;
@@ -70,6 +74,7 @@ impl Backend for FirmwareBackend {
             Change::Theme
             | Change::SleepAfter
             | Change::NightMode
+            | Change::NightScreen
             | Change::HourFormat
             | Change::ForgetNetwork(_)
             | Change::WebEnabled => {}
@@ -82,6 +87,7 @@ impl Backend for FirmwareBackend {
             Change::Theme => stored.display.theme = settings.display.theme,
             Change::SleepAfter => stored.display.sleep_after = settings.display.sleep_after,
             Change::NightMode => stored.display.night.enabled = settings.display.night.enabled,
+            Change::NightScreen => stored.display.night.screen = settings.display.night.screen,
             Change::TimeZone => stored.time.tz = settings.time.tz.clone(),
             Change::HourFormat => stored.time.clock_24h = settings.time.clock_24h,
             Change::ForgetNetwork(ssid) => {
@@ -124,6 +130,41 @@ impl Backend for FirmwareBackend {
 
     fn stop_capture(&self) {
         crate::capture::request_stop();
+    }
+
+    fn dismiss_timers(&self) {
+        crate::timers::dismiss();
+    }
+
+    fn notes_action(&self, action: NotesAction) {
+        // Reading and saving notes and the lists, deleting from the card: off the UI thread's
+        // small stack.
+        let spawned = crate::task::spawn(c"notes-act", Core::Core1, 3, crate::task::Stack::Psram(16 * 1024), move || {
+            crate::alloc::prefer_psram();
+            let line = match action {
+                NotesAction::AddTodos { id, picked } => match crate::capture::notes::add_todos(&id, &picked) {
+                    Ok(0) => "Those to-dos are already on your To-do list.".to_owned(),
+                    Ok(1) => "Added 1 to-do to your To-do list.".to_owned(),
+                    Ok(n) => format!("Added {n} to-dos to your To-do list."),
+                    Err(e) => format!("Couldn't add the to-dos: {e}."),
+                },
+                NotesAction::Delete { id } => {
+                    let deleted = RecordingId::parse(&id).ok_or_else(|| anyhow::anyhow!("no such notes")).and_then(|id| crate::capture::delete(&id));
+                    // The list again, without it (or with it, if it couldn't go).
+                    UiHandle.send(UiEvent::NoteSessions(crate::capture::notes::sessions()));
+                    match deleted {
+                        Ok(()) => "Deleted those notes, with their audio and transcript.".to_owned(),
+                        Err(e) => format!("Couldn't delete those notes: {e:#}."),
+                    }
+                }
+            };
+            UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line });
+            // SAFETY: plain query of the running task, which is about to end.
+            crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
+        });
+        if let Err(e) = spawned {
+            log::warn!("notes action: {e:#}");
+        }
     }
 
     fn refresh_lists(&self) {

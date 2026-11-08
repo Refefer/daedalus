@@ -1,8 +1,8 @@
 //! Scenes: what the agent (or the pinned home screen) puts on the canvas.
 //!
-//! The agent describes structure, not pixels: a scene is a list of cards, each spanning 1–4 of
-//! the canvas's columns and holding a short list of widgets from a fixed vocabulary. The device
-//! packs cards into rows ([`Scene::rows`]). Depth is fixed (scene → card → widget) because the
+//! The agent describes structure, not pixels: a scene is a list of cards on a grid of slots, 4
+//! columns × 6 rows a screen ([`layout`]), each card covering `span` × `rows` slots and holding a
+//! short list of widgets from a fixed vocabulary. Depth is fixed (scene → card → widget) because the
 //! UI toolkit has no recursive components, and that is enough for dashboards, lists and panels.
 //!
 //! [`Scene::parse`] is the only way to build a scene from JSON. Errors name the offending path
@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 
 mod chart;
 pub mod guide;
+pub mod layout;
 mod parts;
 mod style;
 mod table;
 
-pub use chart::{Chart, ChartHeight, ChartStyle, Geometry, MAX_SERIES, Series, number_text, small_text_width};
+pub use chart::{Chart, ChartHeight, ChartStyle, Geometry, MAX_SERIES, Series, number_text, small_text_width, text_width};
 pub use parts::{Chip, Event, EventState, MAX_CHIPS, MAX_EVENTS, MAX_TILES, MIN_TILES, Tile};
 pub use style::{Align, Color, Resolved, Tone};
 pub use table::{Column, MAX_COLUMNS, Table, TableLayout, is_numeric};
@@ -32,8 +33,6 @@ pub const MAX_CHART_POINTS: usize = 64;
 pub const MAX_COUNTDOWN_SECONDS: u32 = 7 * 24 * 3600;
 /// A stat's trend line.
 pub const MAX_SPARK_POINTS: usize = 32;
-/// Charts drawn [`ChartHeight::Large`] per scene (each is a large image in memory).
-pub const MAX_LARGE_CHARTS: usize = 2;
 
 /// How long a scene stays up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +82,52 @@ impl From<Span> for u8 {
         value.0
     }
 }
+
+/// A card's place and size on the grid, as slots counted from 1: `$name(1..=$max)`.
+macro_rules! slot_number {
+    ($(#[$doc:meta])* $name:ident, $max:expr, $what:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(try_from = "u8", into = "u8")]
+        pub struct $name(u8);
+
+        impl $name {
+            pub fn get(self) -> u8 {
+                self.0
+            }
+        }
+
+        impl TryFrom<u8> for $name {
+            type Error = String;
+            fn try_from(value: u8) -> Result<Self, String> {
+                if (1..=$max).contains(&value) {
+                    Ok(Self(value))
+                } else {
+                    Err(format!(concat!($what, " must be 1–{}"), $max))
+                }
+            }
+        }
+
+        impl From<$name> for u8 {
+            fn from(value: $name) -> u8 {
+                value.0
+            }
+        }
+    };
+}
+
+slot_number!(
+    /// Rows of the grid a card covers.
+    Rows, layout::MAX_ROWS, "rows"
+);
+slot_number!(
+    /// The column a card's left edge is in.
+    Col, COLUMNS, "col"
+);
+slot_number!(
+    /// The grid row a card's top is in.
+    Row, layout::MAX_ROWS, "row"
+);
 
 /// A widget id for later updates: 1–32 of `a-z 0-9 _ -`, unique within a scene.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -580,6 +625,14 @@ impl Widget {
 pub struct Card {
     #[serde(default)]
     pub span: Span,
+    /// Unset: as many as its widgets need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Rows>,
+    /// Unset: the first free spot that fits (in this column or row, if one is given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<Col>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<Row>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -604,6 +657,8 @@ pub struct Scene {
     title: Option<String>,
     keep: Keep,
     cards: Vec<Card>,
+    #[serde(skip)]
+    layout: layout::Layout,
 }
 
 /// `card` with its widgets' ids removed.
@@ -615,14 +670,6 @@ fn without_ids(card: &Card) -> Option<Card> {
         }
     }
     serde_json::from_value(value).ok()
-}
-
-/// A card's place in the packed layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Placement {
-    pub card: usize,
-    /// The span used, which can be wider than requested to fill out a row.
-    pub span: u8,
 }
 
 impl Scene {
@@ -678,20 +725,13 @@ impl Scene {
                 }
             }
         }
-        let large = cards
-            .iter()
-            .flat_map(|c| &c.widgets)
-            .filter(|w| matches!(w, Widget::Chart(c) if c.height == ChartHeight::Large))
-            .count();
-        if large > MAX_LARGE_CHARTS {
-            return Err(format!("at most {MAX_LARGE_CHARTS} large charts in a scene"));
-        }
         if text > MAX_TEXT_BYTES {
             return Err(format!(
                 "too much text: {text} bytes, at most {MAX_TEXT_BYTES}"
             ));
         }
-        Ok(Scene { title, keep, cards })
+        let layout = layout::lay_out(&cards)?;
+        Ok(Scene { title, keep, cards, layout })
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -706,30 +746,14 @@ impl Scene {
         &self.cards
     }
 
-    /// Packs the cards into rows of [`COLUMNS`] in order: a card that doesn't fit the current
-    /// row starts the next, and the last card of a short row widens to fill it. Reading order
-    /// is always the agent's order.
-    pub fn rows(&self) -> Vec<Vec<Placement>> {
-        let mut rows: Vec<Vec<Placement>> = Vec::new();
-        let mut used = COLUMNS;
-        for (card, c) in self.cards.iter().enumerate() {
-            let span = c.span.get();
-            if used + span > COLUMNS {
-                rows.push(Vec::new());
-                used = 0;
-            }
-            rows.last_mut()
-                .expect("a row was pushed")
-                .push(Placement { card, span });
-            used += span;
-        }
-        for row in &mut rows {
-            let total: u8 = row.iter().map(|p| p.span).sum();
-            if let Some(last) = row.last_mut() {
-                last.span += COLUMNS - total;
-            }
-        }
-        rows
+    /// Where each card is on the grid and how tall its widgets are, in card order.
+    pub fn layout(&self) -> &layout::Layout {
+        &self.layout
+    }
+
+    /// The grid as text for the agent ([`layout::map`]).
+    pub fn layout_map(&self) -> String {
+        layout::map(&self.cards, &self.layout)
     }
 
     /// Changes the widget with `id`: the fields in `patch` replace its own (its `type` and `id`
@@ -770,10 +794,12 @@ impl Scene {
         let mut cards = self.cards.clone();
         let mut left_out = 0;
         for card in extra {
-            let Some(card) = without_ids(card) else {
+            let Some(mut card) = without_ids(card) else {
                 left_out += 1;
                 continue;
             };
+            // Placed in the free slots around this scene's own cards.
+            (card.col, card.row) = (None, None);
             let mut trial = cards.clone();
             trial.push(card);
             match Scene::new(self.title.clone(), self.keep, trial) {
@@ -781,7 +807,8 @@ impl Scene {
                 Err(_) => left_out += 1,
             }
         }
-        (Scene { title: self.title.clone(), keep: self.keep, cards }, left_out)
+        let scene = Scene::new(self.title.clone(), self.keep, cards).expect("every card was checked as it was added");
+        (scene, left_out)
     }
 
     pub fn to_json(&self) -> String {
@@ -807,19 +834,21 @@ impl Scene {
 
     /// The default idle screen: a large clock.
     pub fn default_home() -> Scene {
-        Scene {
+        Self::home_clock(Span::FULL)
+    }
+
+    /// The default home's clock, `span` columns wide and a screen tall.
+    fn home_clock(span: Span) -> Scene {
+        let card = Card {
+            span,
+            rows: Some(Rows(layout::SCREEN_ROWS)),
+            col: Some(Col(1)),
+            row: Some(Row(1)),
             title: None,
-            keep: Keep::Home,
-            cards: vec![Card {
-                span: Span::FULL,
-                title: None,
-                title_align: Align::default(),
-                widgets: vec![Widget::Clock {
-                    id: None,
-                    date: true,
-                }],
-            }],
-        }
+            title_align: Align::default(),
+            widgets: vec![Widget::Clock { id: None, date: true }],
+        };
+        Scene::new(None, Keep::Home, vec![card]).expect("the default home fits")
     }
 
     /// What the agent should know about how this scene is drawn: custom colours shown as tones,
@@ -845,11 +874,21 @@ impl Scene {
                 ));
             }
         }
-        for placement in self.rows().into_iter().flatten() {
-            let card = &self.cards[placement.card];
-            let width = content_width(placement.span);
+        for placed in &self.layout.cards {
+            let card = &self.cards[placed.card];
+            let width = content_width(placed.span);
+            let grows = placed.widgets.iter().any(|w| w.plot.is_some()) || card.widgets.iter().any(|w| matches!(w, Widget::Clock { .. }));
+            let spare = layout::content_height(placed.rows, card.title.as_deref().is_some_and(|t| !t.is_empty())) - placed.used;
+            if !grows && card.rows.is_some() && spare >= 2 * (layout::ROW_HEIGHT + layout::GAP) {
+                let fits = placed.rows - (spare / (layout::ROW_HEIGHT + layout::GAP)) as u8;
+                notes.push(format!(
+                    "cards[{}] has {} empty rows at the bottom; rows: {fits} would hold it",
+                    placed.card,
+                    placed.rows - fits
+                ));
+            }
             for (w, widget) in card.widgets.iter().enumerate() {
-                let at = format!("cards[{}].widgets[{w}]", placement.card);
+                let at = format!("cards[{}].widgets[{w}]", placed.card);
                 match widget {
                     Widget::Chart(chart) => {
                         let outside = chart.points_outside();
@@ -868,7 +907,7 @@ impl Scene {
                         notes.push(format!(
                             "{at}: {} tiles are cramped in a {}-column card; use a wider span or fewer tiles",
                             tiles.len(),
-                            placement.span
+                            placed.span
                         ));
                     }
                     Widget::Gauge { value, min, max, .. } if value < min || value > max => {
@@ -883,26 +922,14 @@ impl Scene {
 
     /// The default home with its clock at half width, leaving room beside it for live cards.
     pub fn default_home_beside() -> Scene {
-        let mut home = Scene::default_home();
-        home.cards[0].span = Span::try_from(2).expect("2 is a valid span");
-        home
+        Self::home_clock(Span(2))
     }
 }
 
-/// The canvas grid (`ui/canvas.slint` and `ui/theme.slint` in w7c-ui): an 800 px canvas in four
-/// columns with 12 px gaps, cards padded by 16 px.
-const CANVAS_WIDTH: u32 = 800;
-const GAP: u32 = 12;
-const CARD_PADDING: u32 = 16;
 /// Narrower tiles can't show a figure legibly.
 const MIN_TILE_WIDTH: u32 = 56;
 
-/// The width inside a card spanning `span` columns.
-pub fn content_width(span: u8) -> u32 {
-    let span = u32::from(span.clamp(1, COLUMNS));
-    let column = (CANVAS_WIDTH - 5 * GAP) / 4;
-    column * span + GAP * (span - 1) - 2 * CARD_PADDING
-}
+pub use layout::content_width;
 
 fn ordinal(n: usize) -> String {
     match n {
@@ -1079,7 +1106,21 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
 }
 
 /// JSON Schema for the scene the agent passes to its `ui_show` tool.
-pub fn schema(custom_colors: bool) -> serde_json::Value {
+pub fn schema(custom_colors: bool, placing: layout::Placing) -> serde_json::Value {
+    let mut card = serde_json::json!({
+        "span": { "type": "integer", "minimum": 1, "maximum": COLUMNS, "description": "Columns, default 4." },
+        "rows": { "type": "integer", "minimum": 1, "maximum": layout::MAX_ROWS, "description": "Rows of the grid (6 a screen); leave out to fit the widgets." },
+        "col": { "type": "integer", "minimum": 1, "maximum": COLUMNS, "description": "Column of its left edge, from 1." },
+        "row": { "type": "integer", "minimum": 1, "maximum": layout::MAX_ROWS, "description": "Row of its top, from 1." },
+        "title": { "type": "string" },
+        "title_align": { "type": "string", "enum": ["start", "center", "end"], "description": "Default start." },
+        "widgets": { "type": "array", "minItems": 1, "items": widget_schema(custom_colors) }
+    });
+    if placing == layout::Placing::Automatic {
+        let card = card.as_object_mut().expect("an object");
+        card.remove("col");
+        card.remove("row");
+    }
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -1096,12 +1137,7 @@ pub fn schema(custom_colors: bool) -> serde_json::Value {
                 "description": "Cards fill rows of 4 columns, in order.",
                 "items": {
                     "type": "object",
-                    "properties": {
-                        "span": { "type": "integer", "minimum": 1, "maximum": COLUMNS, "description": "Columns, default 4." },
-                        "title": { "type": "string" },
-                        "title_align": { "type": "string", "enum": ["start", "center", "end"], "description": "Default start." },
-                        "widgets": { "type": "array", "minItems": 1, "items": widget_schema(custom_colors) }
-                    },
+                    "properties": card,
                     "required": ["widgets"]
                 }
             }
@@ -1244,7 +1280,7 @@ mod tests {
 
     #[test]
     fn the_schema_names_every_field_the_parser_reads() {
-        let props = schema(false)["properties"]["cards"]["items"]["properties"]["widgets"]["items"]["properties"].clone();
+        let props = schema(false, layout::Placing::Positions)["properties"]["cards"]["items"]["properties"]["widgets"]["items"]["properties"].clone();
         for field in ["items", "rows", "points", "seconds", "payload", "action", "label", "value", "text"] {
             assert!(props.get(field).is_some(), "{field}");
         }
@@ -1283,7 +1319,7 @@ mod tests {
     #[test]
     fn the_schema_describes_every_field_written() {
         let scene = Scene::parse(EVERYTHING).unwrap();
-        let full = schema(true);
+        let full = schema(true, layout::Placing::Positions);
         let card_props = &full["properties"]["cards"]["items"]["properties"];
         let props = &card_props["widgets"]["items"]["properties"];
         let kinds = props["type"]["enum"].as_array().unwrap();
@@ -1300,8 +1336,8 @@ mod tests {
             }
         }
         assert_eq!(kinds.len(), 18, "every kind is in EVERYTHING or the clock/list/countdown/qr/button/toggle/slider tests");
-        assert!(schema(false).to_string().contains("\"enum\":[\"accent\""));
-        assert!(!schema(false).to_string().contains("#rrggbb"));
+        assert!(schema(false, layout::Placing::Positions).to_string().contains("\"enum\":[\"accent\""));
+        assert!(!schema(false, layout::Placing::Positions).to_string().contains("#rrggbb"));
     }
 
     #[test]
@@ -1328,7 +1364,7 @@ mod tests {
         assert!(one(r#"{"type":"stat","label":"a","value":1,"points":[1]}"#).unwrap_err().contains("2–32"));
         assert!(one(r#"{"type":"text","text":"a","color":"red"}"#).unwrap_err().contains("isn't a colour"));
         let big = r#"{"type":"chart","points":[1,2],"height":"large"}"#;
-        assert!(Scene::parse(&format!(r#"{{"cards":[{{"widgets":[{big},{big},{big}]}}]}}"#)).unwrap_err().contains("at most 2 large charts"));
+        assert!(Scene::parse(&format!(r#"{{"cards":[{{"widgets":[{big},{big},{big}]}}]}}"#)).unwrap_err().starts_with("charts: "));
         // Old shapes still load.
         assert!(one(r#"{"type":"table","rows":[["a","b"]]}"#).is_ok());
         assert!(one(r#"{"type":"chart","style":"bars","points":[1,2]}"#).is_ok());
@@ -1338,28 +1374,29 @@ mod tests {
     fn round_trips_through_json() {
         let scene = Scene::parse(SHOPPING).unwrap();
         assert_eq!(Scene::parse(&scene.to_json()).unwrap(), scene);
-        assert_eq!(schema(false)["properties"]["cards"]["maxItems"], 8);
+        assert_eq!(schema(false, layout::Placing::Positions)["properties"]["cards"]["maxItems"], 8);
     }
 
     #[test]
-    fn packs_rows_in_order() {
-        let scene = Scene::parse(SHOPPING).unwrap();
-        let spans = |rows: Vec<Vec<Placement>>| -> Vec<Vec<(usize, u8)>> {
-            rows.into_iter()
-                .map(|r| r.into_iter().map(|p| (p.card, p.span)).collect())
-                .collect()
+    fn lays_cards_out_on_the_grid_in_order() {
+        let slots = |scene: &Scene| -> Vec<(u8, u8, u8, u8)> {
+            scene.layout().cards.iter().map(|b| (b.col, b.row, b.span, b.rows)).collect()
         };
-        assert_eq!(spans(scene.rows()), vec![vec![(0, 2), (1, 1), (2, 1)]]);
-
-        let widgets = r#"[{"type":"clock"}]"#;
+        // Old scenes give only spans: each card is as tall as its widgets, in reading order.
+        let scene = Scene::parse(SHOPPING).unwrap();
+        assert_eq!(slots(&scene).iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [(1, 1), (3, 1), (4, 1)]);
+        // A span that doesn't fit beside the last card starts the next free row.
+        let widgets = r#"[{"type":"text","text":"x"}]"#;
         let json = format!(
             r#"{{"cards":[{{"span":3,"widgets":{widgets}}},{{"span":2,"widgets":{widgets}}},{{"span":1,"widgets":{widgets}}}]}}"#
         );
-        // 3 | 2+1: the 2 doesn't fit beside the 3, so the 3 widens to 4.
-        assert_eq!(
-            spans(Scene::parse(&json).unwrap().rows()),
-            vec![vec![(0, 4)], vec![(1, 2), (2, 2)]]
-        );
-        assert_eq!(spans(Scene::default_home().rows()), vec![vec![(0, 4)]]);
+        assert_eq!(slots(&Scene::parse(&json).unwrap()), [(1, 1, 3, 1), (1, 2, 2, 1), (4, 1, 1, 1)]);
+        assert_eq!(slots(&Scene::default_home()), [(1, 1, 4, 6)]);
+        // Rows, col and row round-trip in the schema's order.
+        let placed = Scene::parse(r#"{"cards":[{"span":2,"rows":3,"col":3,"row":2,"widgets":[{"type":"text","text":"x"}]}]}"#).unwrap();
+        assert_eq!(slots(&placed), [(3, 2, 2, 3)]);
+        assert!(placed.to_json().contains(r#""span":2,"rows":3,"col":3,"row":2,"title""#), "{}", placed.to_json());
+        assert_eq!(Scene::parse(r#"{"cards":[{"rows":25,"widgets":[{"type":"text","text":"x"}]}]}"#).unwrap_err(), "cards[0].rows: rows must be 1–24");
     }
+
 }

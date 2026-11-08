@@ -92,6 +92,14 @@ impl Backend for FakeBackend {
         self.later(Duration::ZERO, || UiEvent::Capture(None));
     }
 
+    fn dismiss_timers(&self) {
+        println!("dismiss timers");
+    }
+
+    fn notes_action(&self, action: w7c_ui::NotesAction) {
+        println!("notes: {action:?}");
+    }
+
     fn refresh_lists(&self) {
         self.later(Duration::ZERO, || UiEvent::Lists(Box::new(crate::states::sample_lists())));
         self.later(Duration::ZERO, || UiEvent::Reminders(crate::states::sample_reminders()));

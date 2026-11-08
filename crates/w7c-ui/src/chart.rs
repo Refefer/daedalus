@@ -13,7 +13,7 @@ const AREA_ALPHA: f32 = 0.22;
 /// Point markers when values are written.
 const MARKER: f32 = 3.5;
 /// Series colours when the agent gives none.
-const SERIES_TONES: [Tone; 3] = [Tone::Accent, Tone::Info, Tone::Warn];
+const SERIES_TONES: [Tone; 5] = [Tone::Accent, Tone::Info, Tone::Warn, Tone::Danger, Tone::Good];
 
 /// The theme's colours as RGB, for drawing into images (read from `Theme` when a scene is
 /// built, so a theme change re-renders the scene).
@@ -52,18 +52,44 @@ impl Default for Palette {
     }
 }
 
-/// An RGBA canvas with straight alpha, painted with "over" compositing.
+/// A plot's largest image: a taller one is cut into strips of rows. After a day running, PSRAM
+/// may have no single block as big as a full-width plot (about 500 KB), and Slint aborts when
+/// an image can't be allocated.
+const STRIP_BYTES: u32 = 64 * 1024;
+
+/// An RGBA canvas with straight alpha, painted with "over" compositing: one image, or strips of
+/// `rows` rows from the top down.
 struct Canvas {
     width: u32,
     height: u32,
-    pixels: SharedPixelBuffer<Rgba8Pixel>,
+    rows: u32,
+    strips: Vec<SharedPixelBuffer<Rgba8Pixel>>,
 }
 
 impl Canvas {
+    /// A canvas that is one image.
     fn new(width: u32, height: u32) -> Self {
-        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width.max(1), height.max(1));
-        pixels.make_mut_slice().fill(Rgba8Pixel { r: 0, g: 0, b: 0, a: 0 });
-        Self { width: width.max(1), height: height.max(1), pixels }
+        Self::striped(width, height, height.max(1))
+    }
+
+    /// A canvas in strips of `rows` rows (the last one shorter).
+    fn striped(width: u32, height: u32, rows: u32) -> Self {
+        let (width, height, rows) = (width.max(1), height.max(1), rows.max(1));
+        let strips = (0..height)
+            .step_by(rows as usize)
+            .map(|top| {
+                let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width, rows.min(height - top));
+                pixels.make_mut_slice().fill(Rgba8Pixel { r: 0, g: 0, b: 0, a: 0 });
+                pixels
+            })
+            .collect();
+        Self { width, height, rows, strips }
+    }
+
+    /// The pixel at (x, y), which must be on the canvas.
+    fn pixel(&mut self, x: i32, y: i32) -> &mut Rgba8Pixel {
+        let (x, y) = (x as u32, y as u32);
+        &mut self.strips[(y / self.rows) as usize].make_mut_slice()[((y % self.rows) * self.width + x) as usize]
     }
 
     /// Paints `rgb` at `alpha` (0..1) over the pixel at (x, y).
@@ -71,7 +97,7 @@ impl Canvas {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || alpha <= 0.0 {
             return;
         }
-        let pixel = &mut self.pixels.make_mut_slice()[(y as u32 * self.width + x as u32) as usize];
+        let pixel = self.pixel(x, y);
         let a = alpha.min(1.0);
         let below = f32::from(pixel.a) / 255.0;
         let out = a + below * (1.0 - a);
@@ -111,14 +137,13 @@ impl Canvas {
 
     /// Like `paint`, but a stroke's overlapping segments don't darken their joints.
     fn paint_max(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
-        let i = (y as u32 * self.width + x as u32) as usize;
-        let pixel = self.pixels.make_mut_slice()[i];
+        let pixel = *self.pixel(x, y);
         let target = (alpha * 255.0) as u8;
         if pixel.a >= target && pixel.r == rgb[0] && pixel.g == rgb[1] && pixel.b == rgb[2] {
             return;
         }
         if pixel.r == rgb[0] && pixel.g == rgb[1] && pixel.b == rgb[2] {
-            self.pixels.make_mut_slice()[i].a = pixel.a.max(target);
+            self.pixel(x, y).a = pixel.a.max(target);
         } else {
             self.paint(x, y, rgb, alpha);
         }
@@ -150,14 +175,25 @@ impl Canvas {
         }
     }
 
+    /// The strips as images, top first.
+    fn images(self) -> Vec<Image> {
+        self.strips.into_iter().map(Image::from_rgba8).collect()
+    }
+
+    /// The canvas as one image (made with [`Canvas::new`]).
     fn image(self) -> Image {
-        Image::from_rgba8(self.pixels)
+        self.images().pop().unwrap_or_default()
     }
 }
 
-/// The plot of `chart` laid out as `geometry`, in `colors` (one per series).
-pub fn plot(chart: &Chart, geometry: &Geometry, colors: &[[u8; 3]], palette: &Palette) -> Image {
-    let mut canvas = Canvas::new(geometry.plot_width, geometry.height);
+/// The plot of `chart` laid out as `geometry`, in `colors` (one per series): strips of
+/// [`plot_rows`] rows, top first.
+pub fn plot(chart: &Chart, geometry: &Geometry, colors: &[[u8; 3]], palette: &Palette) -> Vec<Image> {
+    plot_in(chart, geometry, colors, palette, plot_rows(geometry.plot_width))
+}
+
+fn plot_in(chart: &Chart, geometry: &Geometry, colors: &[[u8; 3]], palette: &Palette, rows: u32) -> Vec<Image> {
+    let mut canvas = Canvas::striped(geometry.plot_width, geometry.height, rows);
     if chart.grid {
         for (y, _) in &geometry.ticks {
             canvas.hline(*y, palette.line);
@@ -195,7 +231,12 @@ pub fn plot(chart: &Chart, geometry: &Geometry, colors: &[[u8; 3]], palette: &Pa
             }
         }
     }
-    canvas.image()
+    canvas.images()
+}
+
+/// Rows in each strip of a plot `width` pixels wide.
+pub fn plot_rows(width: u32) -> u32 {
+    (STRIP_BYTES / (width.max(1) * 4)).max(1)
 }
 
 /// Fills between the polyline `points` and `bottom`, column by column.
@@ -271,8 +312,21 @@ pub fn gauge(fraction: f32, size: u32, rgb: [u8; 3], track: [u8; 3]) -> Image {
 mod tests {
     use super::*;
 
-    fn alpha(image: &Image, x: u32, y: u32) -> u8 {
-        let buffer = image.to_rgba8().unwrap();
+    /// The plot's strips as one picture.
+    fn joined(strips: &[Image]) -> SharedPixelBuffer<Rgba8Pixel> {
+        let buffers: Vec<_> = strips.iter().map(|s| s.to_rgba8().unwrap()).collect();
+        let height = buffers.iter().map(|b| b.height()).sum();
+        let mut whole = SharedPixelBuffer::<Rgba8Pixel>::new(buffers[0].width(), height);
+        let mut at = 0;
+        for b in &buffers {
+            whole.make_mut_slice()[at..at + b.as_slice().len()].copy_from_slice(b.as_slice());
+            at += b.as_slice().len();
+        }
+        whole
+    }
+
+    fn alpha(strips: &[Image], x: u32, y: u32) -> u8 {
+        let buffer = joined(strips);
         buffer.as_slice()[(y * buffer.width() + x) as usize].a
     }
 
@@ -296,6 +350,22 @@ mod tests {
         let image = plot(&chart, &g, &[[255, 0, 0]], &Palette::default());
         let (y, _) = &g.ticks[1];
         assert_eq!(alpha(&image, g.plot_width - 2, y.round() as u32), 255);
+    }
+
+    #[test]
+    fn a_wide_plot_is_cut_into_small_strips_that_make_the_same_picture() {
+        let chart: Chart =
+            serde_json::from_str(r#"{"style":"area","series":[{"points":[3,9,4,12,7]},{"points":[1,2,8,3,5]}],"values":true}"#).unwrap();
+        let g = chart.geometry_sized(voice_core::scene::content_width(4), 240);
+        let colors = [[255, 0, 0], [0, 0, 255]];
+        let strips = plot(&chart, &g, &colors, &Palette::default());
+        assert!(strips.len() > 1);
+        for s in &strips {
+            assert!(s.size().width * s.size().height * 4 <= STRIP_BYTES, "{:?}", s.size());
+        }
+        let whole = plot_in(&chart, &g, &colors, &Palette::default(), g.height);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(joined(&strips).as_slice(), joined(&whole).as_slice());
     }
 
     #[test]

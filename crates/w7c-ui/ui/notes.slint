@@ -1,43 +1,146 @@
-// The note taker's notes, navigable: an overview and one page per topic, picked from a list on
-// the left; and every session's notes saved on the memory card ("All notes").
+// The note taker's notes, navigable: the summary, every to-do, every decision and one page per
+// topic of the outline, picked from tabs and the outline on the left (under the title); and every session's
+// notes saved on the memory card ("All notes").
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Button, IconButton } from "controls.slint";
 import { ListView } from "std-widgets.slint";
 
+// A tab (its count as the detail) or a topic of the outline (when it starts).
 export struct NoteSection {
     title: string,
     detail: string,
+    // A tab with nothing in it can't be opened.
+    enabled: bool,
 }
 
-// kind: 0 heading, 1 paragraph, 2 point, 3 decision, 4 action, 5 open question, 6 answered question.
+// kind: 0 heading, 1 paragraph, 2 point, 3 decision, 4 action, 5 open question, 6 answered question,
+// 7 hint (how to use the page).
 export struct NoteLine {
     kind: int,
     text: string,
     detail: string,
+    // A to-do: its position among the notes' to-dos (to pick it in the final notes); -1 otherwise.
+    todo: int,
+    selected: bool,
+    // Already on the To-do list.
+    added: bool,
+}
+
+// Where a session's notes are.
+export enum NotesPhase {
+    // Being taken (Stop ends it).
+    taking,
+    // Stopped: finishing the transcript and writing the final notes.
+    finishing,
+    // Final: to-dos can be added to the To-do list.
+    done,
 }
 
 export struct NoteSession {
     id: string,
     title: string,
     detail: string,
+    // Still being taken or recorded: it can't be deleted.
+    active: bool,
 }
 
 export global NotesModel {
     in property <string> title;
     in property <string> status;
-    in property <bool> live;
+    in property <NotesPhase> phase: NotesPhase.done;
+    // Summary, To-dos, Decisions.
+    in property <[NoteSection]> tabs;
+    // The outline's topics.
     in property <[NoteSection]> sections;
+    // The page shown: a tab, or a topic after the tabs (tabs.length + its index).
     in-out property <int> selected;
     in property <[NoteLine]> lines;
+    // To-dos that can still be added, and how many of them are picked.
+    in property <int> pickable;
+    in property <int> picked;
     // Showing the list of saved sessions instead of one session's notes.
     in-out property <bool> browsing;
     in property <[NoteSession]> sessions;
     callback select(int);
     callback browse();
     callback open-session(string);
+    // Deletes a saved session (its audio, transcript and notes) from the card.
+    callback delete-session(string);
+    // Back: to All notes when the notes were opened from there, else off the notes screen.
     callback close();
+    callback stop();
+    callback toggle-todo(int);
+    callback pick-all-todos();
+    callback add-todos();
+}
+
+// A saved session in All notes: tap to open; the bin, then Delete within a few seconds, deletes it.
+component SessionRow inherits Rectangle {
+    in property <NoteSession> session;
+    property <bool> armed;
+    height: 64px;
+    background: touch.pressed ? Theme.surface-high : transparent;
+    touch := TouchArea {
+        clicked => {
+            NotesModel.open-session(root.session.id);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 8px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.session.title;
+                font-size: 18px;
+                color: Theme.text;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.armed ? "Deletes its audio, transcript and notes" : root.session.detail;
+                font-size: 14px;
+                color: root.armed ? Theme.danger : Theme.text-dim;
+                overflow: elide;
+            }
+        }
+
+        if !root.session.active && !root.armed: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.delete;
+                tint: Theme.text-dim;
+                clicked => {
+                    root.armed = true;
+                }
+            }
+        }
+        if root.armed: VerticalLayout {
+            alignment: center;
+            Button {
+                height: 44px;
+                text: "Delete";
+                danger: true;
+                clicked => {
+                    root.armed = false;
+                    NotesModel.delete-session(root.session.id);
+                }
+            }
+        }
+    }
+
+    Timer {
+        interval: 5s;
+        running: root.armed;
+        triggered => {
+            root.armed = false;
+        }
+    }
 }
 
 component Panel inherits Rectangle {
@@ -52,7 +155,7 @@ export component NotesView inherits Rectangle {
     TouchArea { }
 
     VerticalLayout {
-        Rectangle {
+        if NotesModel.browsing: Rectangle {
             height: 56px;
             HorizontalLayout {
                 padding-left: 16px;
@@ -62,34 +165,16 @@ export component NotesView inherits Rectangle {
                     alignment: center;
                     horizontal-stretch: 1;
                     Text {
-                        text: NotesModel.browsing ? "All notes" : NotesModel.title;
+                        text: "All notes";
                         font-size: 18px;
                         font-weight: 700;
                         color: Theme.text;
-                        overflow: elide;
                     }
 
                     Text {
-                        text: NotesModel.browsing ? "Saved on the memory card" : NotesModel.status;
+                        text: "Saved on the memory card";
                         font-size: 14px;
-                        color: NotesModel.live && !NotesModel.browsing ? Theme.danger : Theme.text-dim;
-                        overflow: elide;
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    Button {
-                        height: 40px;
-                        text: NotesModel.browsing ? "Back" : "All notes";
-                        primary: false;
-                        clicked => {
-                            if NotesModel.browsing {
-                                NotesModel.browsing = false;
-                            } else {
-                                NotesModel.browse();
-                            }
-                        }
+                        color: Theme.text-dim;
                     }
                 }
 
@@ -104,41 +189,128 @@ export component NotesView inherits Rectangle {
         }
 
         if !NotesModel.browsing: HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
-            padding-bottom: 8px;
+            padding: 8px;
+            padding-top: 4px;
             spacing: 8px;
-            Panel {
-                width: 240px;
-                ListView {
-                    mouse-drag-pan-enabled: true;
-                    for section[i] in NotesModel.sections: Rectangle {
-                        height: 58px;
-                        background: i == NotesModel.selected ? Theme.surface-high : section-touch.pressed ? Theme.line : transparent;
+            VerticalLayout {
+                width: 260px;
+                spacing: 6px;
+                // The title where the outline starts, so the notes get the whole height.
+                HorizontalLayout {
+                    spacing: 2px;
+                    VerticalLayout {
+                        alignment: start;
+                        IconButton {
+                            icon: Icons.close;
+                            tint: Theme.text-dim;
+                            clicked => {
+                                NotesModel.close();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        padding-right: 4px;
+                        Text {
+                            text: NotesModel.title;
+                            font-size: 18px;
+                            font-weight: 700;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: NotesModel.status;
+                            font-size: 14px;
+                            color: NotesModel.phase == NotesPhase.taking ? Theme.danger : Theme.text-dim;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if NotesModel.phase == NotesPhase.taking: Button {
+                    height: 44px;
+                    text: "Stop taking notes";
+                    danger: true;
+                    clicked => {
+                        NotesModel.stop();
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 52px;
+                    spacing: 4px;
+                    for tab[i] in NotesModel.tabs: Rectangle {
+                        width: (260px - 8px) / 3;
+                        border-radius: Theme.radius;
+                        background: i == NotesModel.selected ? Theme.surface-high : tab-touch.pressed ? Theme.line : Theme.surface;
                         VerticalLayout {
-                            padding-left: 14px;
-                            padding-right: 10px;
                             alignment: center;
                             Text {
-                                text: section.title;
-                                font-size: 18px;
+                                text: tab.title;
+                                font-size: 16px;
                                 font-weight: i == NotesModel.selected ? 700 : 400;
-                                color: Theme.text;
+                                color: tab.enabled ? Theme.text : Theme.text-faint;
+                                horizontal-alignment: center;
                                 overflow: elide;
                             }
 
-                            if section.detail != "": Text {
-                                text: section.detail;
-                                font-size: 14px;
-                                color: Theme.text-dim;
+                            Text {
+                                text: tab.detail;
+                                font-size: 13px;
+                                color: tab.enabled ? Theme.text-dim : Theme.text-faint;
+                                horizontal-alignment: center;
                                 overflow: elide;
                             }
                         }
 
-                        section-touch := TouchArea {
+                        tab-touch := TouchArea {
+                            enabled: tab.enabled;
                             clicked => {
                                 NotesModel.selected = i;
                                 NotesModel.select(i);
+                            }
+                        }
+                    }
+                }
+
+                Panel {
+                    vertical-stretch: 1;
+                    ListView {
+                        mouse-drag-pan-enabled: true;
+                        for topic[i] in NotesModel.sections: Rectangle {
+                            // The topic's name wraps to two lines, beside when it starts.
+                            property <int> page: NotesModel.tabs.length + i;
+                            height: name.height + 18px;
+                            background: page == NotesModel.selected ? Theme.surface-high : topic-touch.pressed ? Theme.line : transparent;
+                            Text {
+                                x: 10px;
+                                y: 11px;
+                                width: 52px;
+                                text: topic.detail;
+                                font-size: 14px;
+                                color: Theme.text-dim;
+                            }
+
+                            name := Text {
+                                x: 64px;
+                                y: 9px;
+                                width: parent.width - self.x - 12px;
+                                height: min(self.preferred-height, 46px);
+                                text: topic.title;
+                                font-size: 17px;
+                                font-weight: page == NotesModel.selected ? 700 : 400;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                overflow: elide;
+                            }
+
+                            topic-touch := TouchArea {
+                                clicked => {
+                                    NotesModel.selected = page;
+                                    NotesModel.select(page);
+                                }
                             }
                         }
                     }
@@ -147,8 +319,10 @@ export component NotesView inherits Rectangle {
 
             Panel {
                 horizontal-stretch: 1;
+                // Adding the picked to-dos to the To-do list: only once some are picked.
+                property <length> bar-height: NotesModel.picked > 0 ? 60px : 0px;
                 if NotesModel.lines.length == 0: Text {
-                    text: NotesModel.live ? "Listening. Notes appear as the conversation goes on." : "No notes.";
+                    text: NotesModel.phase == NotesPhase.taking ? "Listening. Notes appear as the conversation goes on." : NotesModel.phase == NotesPhase.finishing ? "Writing the notes…" : "No notes.";
                     font-size: 18px;
                     color: Theme.text-dim;
                     horizontal-alignment: center;
@@ -156,12 +330,17 @@ export component NotesView inherits Rectangle {
                     wrap: word-wrap;
                 }
                 ListView {
+                    y: 0;
+                    height: parent.height - parent.bar-height;
                     mouse-drag-pan-enabled: true;
                     for line in NotesModel.lines: Rectangle {
                         // Sized by hand: a layout would measure wrapped text at its unwrapped width.
-                        property <bool> tagged: line.kind >= 3;
-                        property <length> top: line.kind == 0 ? 14px : 6px;
-                        height: top + body.height + (line.detail != "" ? detail.height + 2px : 0px) + 6px;
+                        property <bool> tagged: line.kind >= 3 && line.kind <= 6;
+                        // A to-do that can be picked (or already added): a box instead of the tag.
+                        property <bool> boxed: line.todo >= 0 && NotesModel.phase == NotesPhase.done;
+                        background: boxed && !line.added && line-touch.pressed ? Theme.surface-high : transparent;
+                        property <length> top: line.kind == 0 ? 14px : line.kind == 7 ? 12px : 6px;
+                        height: top + body.height + (line.detail != "" ? detail.height + 2px : 0px) + (line.kind == 7 ? 10px : 6px);
                         if line.kind == 2: Text {
                             x: 18px;
                             y: top;
@@ -169,7 +348,15 @@ export component NotesView inherits Rectangle {
                             font-size: 18px;
                             color: Theme.text-dim;
                         }
-                        if tagged: Text {
+                        if boxed: Image {
+                            x: 16px;
+                            y: top;
+                            width: 24px;
+                            height: 24px;
+                            source: line.selected || line.added ? Icons.box-checked : Icons.box-empty;
+                            colorize: line.added ? Theme.text-faint : line.selected ? Theme.accent : Theme.text-dim;
+                        }
+                        if tagged && !boxed: Text {
                             x: 16px;
                             y: top + 2px;
                             width: 84px;
@@ -179,13 +366,13 @@ export component NotesView inherits Rectangle {
                             color: line.kind == 3 ? Theme.accent : line.kind == 4 ? Theme.good : line.kind == 5 ? Theme.thinking : Theme.text-faint;
                         }
                         body := Text {
-                            x: tagged ? 104px : line.kind == 2 ? 36px : 16px;
+                            x: boxed ? 52px : tagged ? 104px : line.kind == 2 ? 36px : 16px;
                             y: top;
                             width: parent.width - self.x - 16px;
                             text: line.text;
-                            font-size: line.kind == 0 ? 14px : 18px;
+                            font-size: line.kind == 0 || line.kind == 7 ? 14px : 18px;
                             font-weight: line.kind == 0 ? 700 : 400;
-                            color: line.kind == 0 || line.kind == 6 ? Theme.text-dim : Theme.text;
+                            color: line.kind == 0 || line.kind == 6 || line.kind == 7 || line.added ? Theme.text-dim : Theme.text;
                             wrap: word-wrap;
                         }
 
@@ -198,6 +385,55 @@ export component NotesView inherits Rectangle {
                             font-size: 14px;
                             color: Theme.text-dim;
                             wrap: word-wrap;
+                        }
+
+                        line-touch := TouchArea {
+                            enabled: boxed && !line.added;
+                            clicked => {
+                                NotesModel.toggle-todo(line.todo);
+                            }
+                        }
+                    }
+                }
+
+                if NotesModel.picked > 0: Rectangle {
+                    y: parent.height - parent.bar-height;
+                    height: parent.bar-height;
+                    background: Theme.surface-high;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: NotesModel.picked == 1 ? "1 to-do picked" : "\{NotesModel.picked} to-dos picked";
+                            font-size: 16px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if NotesModel.picked < NotesModel.pickable: VerticalLayout {
+                            alignment: center;
+                            Button {
+                                height: 44px;
+                                text: "Pick all \{NotesModel.pickable}";
+                                primary: false;
+                                clicked => {
+                                    NotesModel.pick-all-todos();
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                height: 44px;
+                                text: "Add to To-do";
+                                clicked => {
+                                    NotesModel.add-todos();
+                                }
+                            }
                         }
                     }
                 }
@@ -217,33 +453,8 @@ export component NotesView inherits Rectangle {
             }
             ListView {
                 mouse-drag-pan-enabled: true;
-                for session in NotesModel.sessions: Rectangle {
-                    height: 64px;
-                    background: session-touch.pressed ? Theme.surface-high : transparent;
-                    VerticalLayout {
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        alignment: center;
-                        Text {
-                            text: session.title;
-                            font-size: 18px;
-                            color: Theme.text;
-                            overflow: elide;
-                        }
-
-                        Text {
-                            text: session.detail;
-                            font-size: 14px;
-                            color: Theme.text-dim;
-                            overflow: elide;
-                        }
-                    }
-
-                    session-touch := TouchArea {
-                        clicked => {
-                            NotesModel.open-session(session.id);
-                        }
-                    }
+                for session in NotesModel.sessions: SessionRow {
+                    session: session;
                 }
             }
         }

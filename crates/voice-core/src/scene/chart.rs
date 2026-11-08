@@ -1,4 +1,4 @@
-//! Charts: one to three series of numbers as lines, filled areas or bars, with x labels under
+//! Charts: one to five series of numbers as lines, filled areas or bars, with x labels under
 //! their points, a y axis (a chosen or a rounded automatic range) and optional value labels.
 
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::style::Color;
 use super::{MAX_CHART_POINTS, WidgetId};
 
-pub const MAX_SERIES: usize = 3;
+pub const MAX_SERIES: usize = 5;
 /// Bytes per x label and per series name.
 pub const MAX_LABEL: usize = 24;
 
@@ -221,9 +221,54 @@ impl Chart {
     }
 }
 
-/// Estimated width of `text` at 14 px (Noto Sans runs about 0.55 em a character).
+/// Noto Sans Regular's advance widths in thousandths of an em (`w7c-ui/ui/fonts`), for
+/// U+0020–U+007E.
+const ASCII_WIDTHS: [u16; 95] = [
+    260, 269, 408, 646, 572, 831, 732, 225, 300, 300, 551, 572, 268, 322, 268, 372,
+    572, 572, 572, 572, 572, 572, 572, 572, 572, 572, 268, 268, 572, 572, 572, 434,
+    899, 639, 650, 632, 730, 556, 519, 728, 741, 339, 273, 619, 524, 907, 760, 781,
+    605, 781, 622, 549, 556, 731, 600, 930, 586, 566, 572, 329, 372, 329, 572, 444,
+    281, 561, 615, 480, 615, 564, 344, 615, 618, 258, 258, 534, 258, 935, 618, 605,
+    615, 615, 413, 479, 361, 618, 508, 786, 529, 510, 470, 380, 551, 380, 572,
+];
+/// The same for U+00A0–U+00FF (°, accented letters).
+const LATIN1_WIDTHS: [u16; 96] = [
+    260, 269, 572, 572, 572, 572, 551, 513, 580, 832, 357, 509, 572, 322, 832, 500,
+    428, 572, 350, 350, 281, 623, 655, 268, 225, 350, 376, 509, 745, 771, 781, 434,
+    639, 639, 639, 639, 639, 639, 881, 632, 556, 556, 556, 556, 339, 339, 339, 339,
+    730, 760, 781, 781, 781, 781, 781, 572, 781, 731, 731, 731, 731, 566, 605, 631,
+    561, 561, 561, 561, 561, 561, 864, 480, 564, 564, 564, 564, 258, 258, 258, 258,
+    605, 618, 605, 605, 605, 605, 605, 572, 605, 618, 618, 618, 618, 510, 615, 510,
+];
+
+/// A character's advance in thousandths of an em.
+fn char_width(c: char) -> u16 {
+    match c {
+        ' '..='~' => ASCII_WIDTHS[c as usize - 0x20],
+        '\u{a0}'..='\u{ff}' => LATIN1_WIDTHS[c as usize - 0xa0],
+        '–' => 500,
+        '—' => 1000,
+        '‘' | '’' => 175,
+        '“' | '”' => 359,
+        '•' => 376,
+        '…' => 791,
+        '€' => 572,
+        // CJK and other full-width scripts.
+        '\u{2e80}'.. => 1000,
+        // Anything else: as wide as the font's missing-glyph box.
+        _ => 600,
+    }
+}
+
+/// The width of `text` on one line at `size` px, in Noto Sans Regular, as Slint's renderer
+/// lays it out: each character's advance rounded to whole pixels.
+pub fn text_width(text: &str, size: f32) -> f32 {
+    text.chars().map(|c| (f32::from(char_width(c)) * size / 1000.0).round()).sum()
+}
+
+/// The width of `text` at 14 px (axis numbers, x labels, legend names, chips).
 pub fn small_text_width(text: &str) -> f32 {
-    text.chars().count() as f32 * 14.0 * 0.55
+    text_width(text, 14.0)
 }
 
 /// Space kept free above and below the plotted range (half a tick label).
@@ -284,7 +329,13 @@ fn nice_step(raw: f32) -> f32 {
 
 /// A rounded axis range for data in `lo..=hi` (`include_zero` for bars), honouring a given
 /// `y_min`/`y_max`: (min, max, step) with about four steps.
-pub fn nice_range(lo: f32, hi: f32, include_zero: bool, y_min: Option<f32>, y_max: Option<f32>) -> (f32, f32, f32) {
+#[cfg(test)]
+fn nice_range(lo: f32, hi: f32, include_zero: bool, y_min: Option<f32>, y_max: Option<f32>) -> (f32, f32, f32) {
+    nice_range_in(lo, hi, include_zero, y_min, y_max, 4.0)
+}
+
+/// [`nice_range`] with about `steps` steps.
+fn nice_range_in(lo: f32, hi: f32, include_zero: bool, y_min: Option<f32>, y_max: Option<f32>, steps: f32) -> (f32, f32, f32) {
     let (mut lo, mut hi) = if include_zero { (lo.min(0.0), hi.max(0.0)) } else { (lo, hi) };
     if let Some(m) = y_min {
         lo = m;
@@ -296,7 +347,7 @@ pub fn nice_range(lo: f32, hi: f32, include_zero: bool, y_min: Option<f32>, y_ma
         let pad = if lo == 0.0 { 1.0 } else { lo.abs() * 0.1 };
         (lo, hi) = (lo - pad, lo + pad);
     }
-    let step = nice_step((hi - lo) / 4.0);
+    let step = nice_step((hi - lo) / steps);
     let min = y_min.unwrap_or((lo / step).floor() * step);
     let max = y_max.unwrap_or((hi / step).ceil() * step);
     (min, max, step)
@@ -317,15 +368,22 @@ pub fn number_text(v: f32, decimals: usize, unit: &str) -> String {
 }
 
 impl Chart {
-    /// The layout for a card `content_width` wide.
+    /// The layout for a card `content_width` wide, at the chart's own height.
     pub fn geometry(&self, content_width: u32) -> Geometry {
+        self.geometry_sized(content_width, self.height.pixels())
+    }
+
+    /// The layout for a card `content_width` wide with a plot `height` px tall (a chart filling
+    /// its card); a short plot gets fewer ticks, so their labels don't run together.
+    pub fn geometry_sized(&self, content_width: u32, height: u32) -> Geometry {
         let all = self.series.iter().flat_map(|s| s.points.iter().copied());
         let (lo, hi) = all.fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
         let bars = self.style == ChartStyle::Bars;
-        let (min, max, step) = nice_range(lo, hi, bars, self.y_min, self.y_max);
+        // A tick label is 18 px tall: keep them about 24 px apart, four steps at most.
+        let steps = ((height as f32 - 2.0 * INSET_Y) / 24.0).floor().clamp(1.0, 4.0);
+        let (min, max, step) = nice_range_in(lo, hi, bars, self.y_min, self.y_max, steps);
         let unit = self.unit.as_deref().unwrap_or("");
         let places = decimals(step);
-        let height = self.height.pixels();
 
         let mut tick_values = Vec::new();
         let mut v = (min / step).ceil() * step;
@@ -459,6 +517,9 @@ mod tests {
         assert!(err(r#"{"points":[1,2],"labels":["a"]}"#).contains("one per point"));
         assert!(err(r#"{"points":[1,2],"y_min":5,"y_max":5}"#).contains("above y_min"));
         assert!(err(r#"{"label":"x"}"#).contains("numbers go in points"));
+        let series = |n: usize| format!(r#"{{"series":[{}]}}"#, vec![r#"{"points":[1,2]}"#; n].join(","));
+        assert_eq!(chart(&series(5)).series.len(), 5);
+        assert!(err(&series(6)).contains("1–5 series"));
     }
 
     #[test]

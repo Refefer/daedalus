@@ -34,7 +34,7 @@ pub const RATE: u32 = 16_000;
 /// Where recordings live, one directory each.
 pub const ROOT: &str = "/sdcard/recordings";
 /// About a second of audio per block.
-const BLOCK_SAMPLES: usize = RATE as usize;
+pub(crate) const BLOCK_SAMPLES: usize = RATE as usize;
 /// Blocks in flight: the card may stall this many seconds before audio is dropped.
 const POOL: usize = 10;
 const PATCH_EVERY: Duration = Duration::from_secs(10);
@@ -106,7 +106,7 @@ pub struct Block {
 }
 
 impl Block {
-    fn new() -> Block {
+    pub(crate) fn new() -> Block {
         Block { samples: Vec::with_capacity(BLOCK_SAMPLES + 1024), frames: Vec::with_capacity(64) }
     }
 }
@@ -243,7 +243,11 @@ pub fn start(kind: SessionKind, title: Option<&str>, keep_audio: bool) -> Result
     let (done_tx, done_rx) = mpsc::channel();
     let notes = if kind == SessionKind::Notes {
         let (tx, rx) = mpsc::sync_channel(NOTES_QUEUE);
-        let worker = notes::Worker { meta: meta.clone(), segments: rx };
+        let (lines_tx, lines_rx) = mpsc::channel();
+        notes::begin(&meta);
+        let writer = notes::Writer { meta: meta.clone(), lines: lines_rx };
+        spawn(c"notes-write", Core::Core1, 3, Stack::Psram(24 * 1024), move || writer.run())?;
+        let worker = notes::Worker { meta: meta.clone(), segments: rx, lines: Some(lines_tx) };
         spawn(c"notes", Core::Core1, 3, Stack::Psram(16 * 1024), move || worker.run())?;
         Some((Segmenter::new(SegmenterConfig::default(), RATE), tx))
     } else {
@@ -325,7 +329,7 @@ pub fn read_meta(id: &RecordingId) -> Option<RecordingMeta> {
     fs::read(dir(id).join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-fn write_meta(meta: &RecordingMeta) -> Result<()> {
+pub(super) fn write_meta(meta: &RecordingMeta) -> Result<()> {
     let id = RecordingId::parse(&meta.id).ok_or_else(|| anyhow!("bad id"))?;
     let json = serde_json::to_vec_pretty(meta)?;
     fs::write(dir(&id).join("meta.json"), json).context("writing meta.json")
@@ -457,7 +461,7 @@ impl Recorder {
     }
 }
 
-fn write_samples(file: &mut File, samples: &[i16]) -> std::io::Result<()> {
+pub(crate) fn write_samples(file: &mut File, samples: &[i16]) -> std::io::Result<()> {
     // SAFETY: i16 has no padding; the target is little-endian, as WAV is.
     let bytes = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2) };
     file.write_all(bytes)

@@ -345,8 +345,20 @@ pub struct Assistant {
     pub follow_ups: Option<FollowUps>,
     /// How long the device listens for a follow-up (or a first question) before it stops.
     pub listen_for: ListenSecs,
+    /// How long a pause ends what the user is saying (and the device answers).
+    pub end_pause_ms: EndPause,
     /// Also say out loud that it stopped listening (it's always shown).
     pub say_idle: bool,
+    /// The assistant gives only each card's size and the device places the cards in order;
+    /// off, the assistant gives positions too (`scene::layout::Placing`).
+    pub auto_place_cards: bool,
+}
+
+impl Assistant {
+    /// How the assistant places cards on the screen.
+    pub fn placing(&self) -> crate::scene::layout::Placing {
+        if self.auto_place_cards { crate::scene::layout::Placing::Automatic } else { crate::scene::layout::Placing::Positions }
+    }
 }
 
 /// A value in hundredths, 0..=`MAX` (stored and written as a decimal: 0.7).
@@ -584,6 +596,15 @@ bounded!(
     /// Seconds without speech before the device stops listening.
     ListenSecs(u8), 5..=120, default 20, "listen_for must be 5–120 seconds"
 );
+bounded!(
+    /// Milliseconds of silence after speech that end the user's turn: long enough to pause and
+    /// think mid-sentence, short enough not to keep them waiting.
+    EndPause(u16), 300..=5000, default 1500, "end_pause_ms must be 300–5000 milliseconds"
+);
+bounded!(
+    /// Minutes a finished timer keeps sounding (every few seconds) until it's dismissed.
+    AlarmMinutes(u8), 1..=60, default 5, "alarm_minutes must be 1–60 minutes"
+);
 
 pub mod models;
 pub use models::{
@@ -740,7 +761,8 @@ pub enum Theme {
     Light,
 }
 
-/// When the screen turns off without touch or assistant activity. Stored as minutes, 0 = never.
+/// How long the screen stays bright at night without touch or assistant activity (during the day
+/// it never dims). Stored as minutes, 0 = never.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u16", into = "u16")]
 pub enum SleepAfter {
@@ -750,8 +772,9 @@ pub enum SleepAfter {
 
 impl SleepAfter {
     pub const MAX_MINUTES: u16 = 240;
-    /// The choices the settings screen cycles through.
-    pub const CHOICES: [u16; 6] = [1, 5, 10, 30, 60, 0];
+    /// The choices the settings screen offers (never: turn night mode off; the web page can
+    /// still store 0).
+    pub const CHOICES: [u16; 5] = [1, 5, 10, 30, 60];
 
     pub fn minutes(self) -> Option<u16> {
         match self {
@@ -809,18 +832,30 @@ impl ClockTime {
     }
 }
 
-/// Night hours, when an idle screen turns off instead of dimming.
+/// What an idle screen does at night.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NightScreen {
+    /// The backlight at its lowest: still readable in the dark.
+    #[default]
+    Dim,
+    Off,
+}
+
+/// Night hours: the only time an idle screen dims or turns off (after
+/// [`Display::sleep_after`]); a touch wakes it, and it comes back by itself when they end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NightMode {
     pub enabled: bool,
     pub from: ClockTime,
     pub to: ClockTime,
+    pub screen: NightScreen,
 }
 
 impl Default for NightMode {
     fn default() -> Self {
-        Self { enabled: false, from: ClockTime("22:00".into()), to: ClockTime("07:00".into()) }
+        Self { enabled: false, from: ClockTime("22:00".into()), to: ClockTime("07:00".into()), screen: NightScreen::Dim }
     }
 }
 
@@ -862,12 +897,15 @@ impl Default for Display {
 #[serde(default, deny_unknown_fields)]
 pub struct Audio {
     pub volume: Percent,
+    /// How long a finished timer keeps sounding when nobody dismisses it.
+    pub alarm_minutes: AlarmMinutes,
 }
 
 impl Default for Audio {
     fn default() -> Self {
         Self {
             volume: Percent(70),
+            alarm_minutes: AlarmMinutes::default(),
         }
     }
 }
@@ -933,7 +971,8 @@ bounded!(
 );
 
 bounded!(
-    /// How often the note taker updates the notes, in seconds of new conversation.
+    /// The longest a new transcript line waits for the notes (they update sooner once a few lines
+    /// are new), in seconds.
     NotesInterval(u16), 30..=600, default 90, "notes must update every 30–600 seconds"
 );
 
@@ -1638,7 +1677,7 @@ fn migrate_v2(map: &mut serde_json::Map<String, serde_json::Value>) {
     if let Some(rounds) = rounds {
         assistant.insert("max_tool_rounds".into(), rounds);
     }
-    for key in ["system_prompt", "follow_ups", "listen_for", "say_idle"] {
+    for key in ["system_prompt", "follow_ups", "listen_for", "end_pause_ms", "say_idle"] {
         if let Some(v) = old.remove(key) {
             assistant.insert(key.into(), v);
         }
@@ -1920,6 +1959,14 @@ mod tests {
         assert_eq!((assistant.follow_ups.map(FollowUps::get), assistant.listen_for.get()), (Some(0), 45));
         assert!(serde_json::from_str::<Assistant>(r#"{"follow_ups":21}"#).is_err());
         assert!(serde_json::from_str::<Assistant>(r#"{"listen_for":2}"#).is_err());
+        assert_eq!(assistant.end_pause_ms.get(), 1500, "unset: a pause of a second and a half");
+        let assistant: Assistant = serde_json::from_str(r#"{"end_pause_ms":2500}"#).unwrap();
+        assert_eq!(assistant.end_pause_ms.get(), 2500);
+        assert!(serde_json::from_str::<Assistant>(r#"{"end_pause_ms":100}"#).is_err());
+        let audio: Audio = serde_json::from_str(r#"{"volume":40}"#).unwrap();
+        assert_eq!(audio.alarm_minutes.get(), 5, "unset: a timer rings for five minutes");
+        assert_eq!(serde_json::from_str::<Audio>(r#"{"alarm_minutes":15}"#).unwrap().alarm_minutes.get(), 15);
+        assert!(serde_json::from_str::<Audio>(r#"{"alarm_minutes":0}"#).is_err());
     }
 
     #[test]
@@ -1991,7 +2038,12 @@ mod tests {
 
     #[test]
     fn night_hours_wrap_past_midnight() {
-        let night = |from: &str, to: &str| NightMode { enabled: true, from: from.try_into().unwrap(), to: to.try_into().unwrap() };
+        let night = |from: &str, to: &str| NightMode {
+            enabled: true,
+            from: from.try_into().unwrap(),
+            to: to.try_into().unwrap(),
+            ..NightMode::default()
+        };
         let n = night("22:00", "07:00");
         assert!(n.covers(23, 30) && n.covers(0, 0) && n.covers(6, 59) && n.covers(22, 0));
         assert!(!n.covers(7, 0) && !n.covers(12, 0) && !n.covers(21, 59));
@@ -2000,5 +2052,14 @@ mod tests {
         assert!(!night("07:00", "07:00").covers(7, 0));
         assert!(!NightMode::default().covers(23, 0), "off by default");
         assert!(ClockTime::try_from("24:00").is_err() && ClockTime::try_from("7:5").is_err() && ClockTime::try_from("7:05").is_ok());
+    }
+
+    #[test]
+    fn night_mode_dims_unless_told_to_turn_off() {
+        let old: NightMode = serde_json::from_str(r#"{"enabled":true,"from":"22:00","to":"07:00"}"#).unwrap();
+        assert_eq!(old.screen, NightScreen::Dim, "settings saved before the choice existed");
+        let off: NightMode = serde_json::from_str(r#"{"enabled":true,"screen":"off"}"#).unwrap();
+        assert_eq!(off.screen, NightScreen::Off);
+        assert!(serde_json::from_str::<NightMode>(r#"{"screen":"dark"}"#).is_err());
     }
 }

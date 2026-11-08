@@ -1,13 +1,15 @@
 //! Audio: capture → resample → AFE (AEC, VAD, WakeNet) → endpointing, and playback.
 //!
 //! The agent drives capture through [`set_capture`]: while a conversation listens, the speech
-//! thread finds utterances and hands them to the agent; while the agent works it ignores the
-//! microphone (half duplex), except for the wake word, which always reaches the agent.
+//! thread finds utterances and hands them to the agent (through the memory card, `spool`); while
+//! the agent works it ignores the microphone (half duplex), except for the wake word, which
+//! always reaches the agent.
 
 mod afe;
 mod player;
 mod resample;
 mod speech;
+pub mod spool;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -167,6 +169,9 @@ pub fn start(codec: Codec) -> Result<Audio> {
     let player = player::start(codec.clone())?;
     let (c, a) = (codec.clone(), afe.clone());
     spawn(c"capture", Core::Core0, 8, Stack::Internal(6 * 1024), move || capture(&c, &a))?;
+    if let Err(e) = spool::init() {
+        log::warn!("spool: {e:#}; requests are heard in memory (at most 30 s)");
+    }
     let a = afe.clone();
     spawn(c"speech", Core::Core0, 7, Stack::Internal(6 * 1024), move || speech::run(&a))?;
     player.play(clips::sweep(400.0, 1200.0, Duration::from_millis(300)));

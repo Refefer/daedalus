@@ -5,6 +5,7 @@ use voice_core::capture::SessionKind;
 use voice_core::chat::function_tool;
 use voice_core::lists::NewItem;
 use voice_core::reminders::LocalDate;
+use voice_core::scene::layout::Placing;
 use voice_core::scene::{self, Keep, Scene};
 use voice_core::settings::{Percent, Theme};
 use w7c_ui::{Speaker, UiEvent};
@@ -69,6 +70,15 @@ pub const MAX_FETCHES: u8 = 5;
 /// Searches `web_search` makes for one question.
 pub const MAX_SEARCHES: u8 = 3;
 
+/// Quick actions the assistant then just confirms: their narration (every tool's `description`)
+/// isn't said, so a volume change or a timer doesn't come with a running commentary.
+pub const QUIET: &[&str] = &[
+    "get_device_status", "set_volume", "set_brightness", "set_theme", "screen_off", "ui_show", "ui_update", "ui_clear", "ui_layout",
+    "timer_set", "timer_list", "timer_cancel", "reminder_set", "reminder_list", "reminder_cancel", "recording_start",
+    "recording_stop", "notes_start", "notes_correct", "list_add", "list_check", "list_edit", "list_remove", "list_delete",
+    "end_conversation", "live_pause", "live_resume", "live_delete",
+];
+
 /// The tool definitions sent with every chat request: the device's own, then the approved tools
 /// of MCP servers (`offered`).
 pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Value> {
@@ -108,8 +118,15 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         ),
         function_tool(
             "ui_show",
-            &scene::guide::ui_show_description(crate::settings::current().display.custom_colors),
-            scene::schema(crate::settings::current().display.custom_colors),
+            &scene::guide::ui_show_description(crate::settings::current().display.custom_colors, crate::settings::current().assistant.placing()),
+            scene::schema(crate::settings::current().display.custom_colors, crate::settings::current().assistant.placing()),
+        ),
+        function_tool(
+            "ui_layout",
+            "Where every card and widget is on the screen now (your scene, or the home screen with any live programs' \
+             cards), as a map of the 4 × 6 grid with each card's position, size and widgets, and which slots are free. \
+             For \"what's on the screen?\", or before changing part of what's shown.",
+            no_parameters(),
         ),
         function_tool(
             "ui_update",
@@ -142,7 +159,8 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
     tools.extend([
         function_tool(
             "timer_set",
-            "Start a countdown timer of up to 24 hours: an alarm sounds when it ends, and it shows on screen. \
+            "Start a countdown timer of up to 24 hours: when it ends an alarm rings every few seconds, with a Dismiss \
+             card on screen, until the user dismisses it (or timer_cancel). \
              Setting an existing label restarts it; several timers can run at once. \"Set a timer for 10 minutes\": \
              {\"seconds\": 600, \"label\": \"timer\"}; \"pasta timer, 9 minutes\": {\"seconds\": 540, \"label\": \
              \"pasta\"}. For anything later, or a set day and time, use reminder_set.",
@@ -191,11 +209,12 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         ),
         function_tool(
             "timer_cancel",
-            "Cancel a running timer by its label (see timer_list), e.g. {\"label\": \"pasta\"}.",
+            "Cancel a running timer, or silence one that's ringing, by its label (see timer_list), e.g. \
+             {\"label\": \"pasta\"}. \"Stop the alarm\" or \"turn it off\" while a timer rings: {} silences every \
+             ringing timer.",
             json!({
                 "type": "object",
-                "properties": { "label": { "type": "string" } },
-                "required": ["label"],
+                "properties": { "label": { "type": "string", "description": "Leave out to silence whatever is ringing." } },
             }),
         ),
         function_tool(
@@ -225,9 +244,11 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         ),
         function_tool(
             "notes_get",
-            "Notes from a conversation or meeting. With no id: the notes being taken now with the latest \
+            "Notes from a conversation or meeting: summary, decisions, action items (with owners and due dates when \
+             they were said), open questions, topics. With no id: the notes being taken now with the latest \
              transcript lines, or if none are being taken, the most recent saved notes. With an id (from \
-             notes_list or notes_search): those saved notes.",
+             notes_list or notes_search): those saved notes. The final notes are written from the whole transcript \
+             when the session ends; the user can add their to-dos to the To-do list on the notes screen.",
             json!({
                 "type": "object",
                 "properties": { "id": { "type": "string", "description": "A saved session's id." } },
@@ -473,7 +494,7 @@ impl Agent {
         self.ui.send(UiEvent::Working(Some(status.map_or_else(|| doing(name, &args), str::to_owned))));
         let result = self.run_tool(name, &args);
         self.ui.send(UiEvent::Working(None));
-        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "notes_get" | "notes_list" | "notes_search" | "lists_get" | "list_show") {
+        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "ui_layout" | "notes_get" | "notes_list" | "notes_search" | "lists_get" | "list_show") {
             self.ui.send(UiEvent::Transcript { speaker: Speaker::Notice, text: activity(name, &args) });
         }
         result
@@ -515,13 +536,27 @@ impl Agent {
                     end_conversation: false,
                     image: Some(voice_core::png::data_url(&png)),
                 },
-                Err(e) => ToolResult::error(e),
+                // A model told only "error" has been seen describing the screen anyway.
+                Err(e) => ToolResult::error(format!(
+                    "{e:#}. You have not seen the screen: don't describe how it looks; say you couldn't check it \
+                     (ui_layout still tells where everything is)"
+                )),
             },
             "screen_off" => {
                 self.ui.send(UiEvent::ScreenOff);
                 ToolResult::ok("the screen is off")
             }
             "ui_show" => {
+                let mut args = args.clone();
+                if crate::settings::current().assistant.placing() == Placing::Automatic
+                    && let Some(Value::Array(cards)) = args.get_mut("cards")
+                {
+                    // The device places the cards: positions the model wrote anyway are dropped.
+                    for card in cards.iter_mut().filter_map(Value::as_object_mut) {
+                        card.remove("col");
+                        card.remove("row");
+                    }
+                }
                 let json = Value::Object(args.clone()).to_string();
                 match Scene::parse(&json) {
                     Ok(scene) => {
@@ -533,8 +568,9 @@ impl Agent {
                             self.scene = Some(scene.clone());
                         }
                         let notes = scene.notes(crate::settings::current().display.custom_colors);
+                        let map = scene.layout_map();
                         self.ui.send(UiEvent::Scene(Box::new(scene)));
-                        ToolResult::ok(with_notes("shown", &notes))
+                        ToolResult::ok(format!("{}\n{map}", with_notes("shown", &notes)))
                     }
                     Err(e) => ToolResult::error(format!("{e}. {}", scene::guide::error_help(&Value::Object(args.clone()), &e))),
                 }
@@ -547,8 +583,9 @@ impl Agent {
                     Some(Ok(())) => {
                         let scene = self.scene.clone().expect("checked");
                         let notes = scene.notes(crate::settings::current().display.custom_colors);
+                        let map = scene.layout_map();
                         self.ui.send(UiEvent::Scene(Box::new(scene)));
-                        ToolResult::ok(with_notes("updated", &notes))
+                        ToolResult::ok(format!("{}\n{map}", with_notes("updated", &notes)))
                     }
                     _ => match self.home.update(id, fields) {
                         Ok(()) => {
@@ -556,7 +593,8 @@ impl Agent {
                             if self.scene.is_none() {
                                 self.ui.send(UiEvent::Scene(Box::new(self.home.clone())));
                             }
-                            ToolResult::ok(with_notes("updated", &self.home.notes(crate::settings::current().display.custom_colors)))
+                            let notes = self.home.notes(crate::settings::current().display.custom_colors);
+                            ToolResult::ok(format!("{}\n{}", with_notes("updated", &notes), self.home.layout_map()))
                         }
                         Err(e) => ToolResult::error(match in_overlay {
                             Some(Err(overlay_error)) if !overlay_error.starts_with("id:") => overlay_error,
@@ -569,6 +607,19 @@ impl Agent {
                 self.scene = None;
                 self.ui.send(UiEvent::ClearScene);
                 ToolResult::ok("cleared")
+            }
+            "ui_layout" => {
+                let live = crate::live::scenes();
+                let live: Vec<_> = live.iter().map(|(placement, scene)| (*placement, scene)).collect();
+                let preview = crate::live::preview_shown();
+                let shown = voice_core::live::on_screen(self.scene.as_ref().or(preview.as_ref()), &self.home, &live);
+                let what = match (&self.scene, &preview, live.is_empty()) {
+                    (Some(_), _, _) => "your scene",
+                    (None, Some(_), _) => "the test round of the live program being written, with its approval card",
+                    (None, None, true) => "the home screen",
+                    (None, None, false) => "the home screen with live programs' cards",
+                };
+                ToolResult::ok(format!("On screen: {what}.\n{}", shown.layout_map()))
             }
             "timer_set" => {
                 let (Some(seconds), Some(label)) = (int("seconds"), text("label")) else {
@@ -598,17 +649,22 @@ impl Agent {
                 Err(e) => ToolResult::error(e),
             },
             "timer_list" => {
-                let timers = crate::timers::list();
-                if timers.is_empty() {
-                    ToolResult::ok("no timers are running")
-                } else {
-                    ToolResult::ok(
-                        timers.iter().map(|(label, left)| format!("{label}: {} left", seconds_text(*left))).collect::<Vec<_>>().join("; "),
-                    )
-                }
+                let timers: Vec<String> = crate::timers::ringing()
+                    .into_iter()
+                    .map(|label| format!("{label}: done, ringing"))
+                    .chain(crate::timers::list().iter().map(|(label, left)| format!("{label}: {} left", seconds_text(*left))))
+                    .collect();
+                if timers.is_empty() { ToolResult::ok("no timers are running") } else { ToolResult::ok(timers.join("; ")) }
             }
             "timer_cancel" => {
-                let Some(label) = text("label") else { return ToolResult::error("label is required") };
+                let Some(label) = text("label").filter(|l| !l.trim().is_empty()) else {
+                    let ringing = crate::timers::ringing();
+                    if ringing.is_empty() {
+                        return ToolResult::error("nothing is ringing; give the label of the timer to cancel");
+                    }
+                    crate::timers::dismiss();
+                    return ToolResult::ok(format!("silenced {}", ringing.join(", ")));
+                };
                 if crate::timers::cancel(label) {
                     ToolResult::ok(format!("timer \"{label}\" cancelled"))
                 } else {
@@ -845,7 +901,11 @@ impl Agent {
                     Err(e) => return ToolResult::error(e),
                 };
                 match crate::live::preview(draft, super::cancelled) {
-                    Ok(report) => ToolResult::ok_up_to(report, 6000),
+                    Ok(report) => {
+                        // The test round replaced any scene of ours on screen.
+                        self.scene = None;
+                        ToolResult::ok_up_to(report, 6000)
+                    }
                     Err(e) => ToolResult::error(format!("{e:#}")),
                 }
             }
@@ -1001,6 +1061,9 @@ impl Agent {
         if let Some(next) = crate::reminders::next() {
             parts.push(format!("next reminder {next}"));
         }
+        for label in crate::timers::ringing() {
+            parts.push(format!("timer {label} done and ringing"));
+        }
         let timers = crate::timers::list();
         if timers.is_empty() {
             parts.push("no timers".into());
@@ -1029,7 +1092,10 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
         },
         "ui_clear" => "Cleared the screen".into(),
         "timer_set" => format!("Timer \"{}\" set", get("label")),
-        "timer_cancel" => format!("Timer \"{}\" cancelled", get("label")),
+        "timer_cancel" => match get("label") {
+            label if label.trim().is_empty() => "Alarm silenced".into(),
+            label => format!("Timer \"{label}\" cancelled"),
+        },
         "recording_start" => "Recording started".into(),
         "recording_stop" => "Recording stopped".into(),
         "notes_start" => "Note taking started".into(),
@@ -1057,6 +1123,7 @@ fn doing(name: &str, args: &Map<String, Value>) -> String {
         "web_fetch" => format!("Reading {}", host_of(&get("url"))),
         "screen_look" => "Looking at the screen".into(),
         "ui_show" | "ui_update" | "ui_clear" => "Updating the screen".into(),
+        "ui_layout" => "Looking at the screen".into(),
         "live_start" => "Starting a program".into(),
         "live_edit" => format!("Opening {}", get("name")),
         "live_preview" => "Testing the program".into(),

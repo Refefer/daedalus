@@ -236,10 +236,11 @@ pub const NARRATION: &str = "description";
 
 /// Short, since every tool carries it; the system prompt says when to use it
 /// ([`crate::prompt::NARRATION_GUIDE`]).
-const NARRATION_HELP: &str = "Optional: a few words said aloud while this runs.";
+const NARRATION_HELP: &str = "A few words said aloud while this runs.";
 
 /// Adds the narration parameter to each tool definition (`function_tool` shape) whose parameters
-/// don't already have one of that name; the names of the tools that got it.
+/// don't already have one of that name, as a required one: left optional, models mostly skip it
+/// (the device decides which tools' narrations it says). The names of the tools that got it.
 pub fn add_narration(tools: &mut [Value]) -> Vec<String> {
     let mut narrated = Vec::new();
     for tool in tools {
@@ -257,6 +258,9 @@ pub fn add_narration(tools: &mut [Value]) -> Vec<String> {
         let rest = std::mem::take(properties);
         properties.insert(NARRATION.into(), json!({ "type": "string", "description": NARRATION_HELP }));
         properties.extend(rest);
+        if let Value::Array(required) = parameters.entry("required").or_insert_with(|| json!([])) {
+            required.insert(0, NARRATION.into());
+        }
         narrated.push(name);
     }
     narrated
@@ -610,6 +614,8 @@ mod tests {
         let order: Vec<&String> = tools[0]["function"]["parameters"]["properties"].as_object().unwrap().keys().collect();
         assert_eq!(order, [NARRATION, "query"], "first, so a server keeping the schema's order never loses an argument to it");
         assert_eq!(tools[2]["function"]["parameters"]["properties"]["description"], json!({ "type": "string" }));
+        assert_eq!(tools[0]["function"]["parameters"]["required"], json!([NARRATION]), "required, or models leave it out");
+        assert_eq!(tools[2]["function"]["parameters"].get("required"), None);
         let (args, said) = take_narration(r#"{"query":"tides","description":"Checking the tides"}"#);
         assert_eq!((args.as_str(), said.as_deref()), (r#"{"query":"tides"}"#, Some("Checking the tides")));
         assert_eq!(take_narration(r#"{"description":"  "}"#).1, None);

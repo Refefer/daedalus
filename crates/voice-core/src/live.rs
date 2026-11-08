@@ -110,9 +110,30 @@ impl Program {
 pub enum Placement {
     /// It is the home screen while it runs.
     Home,
-    /// Its cards follow the home screen's own.
+    /// Its cards go in the free slots around the home screen's own.
     #[default]
     Card,
+}
+
+/// What the canvas shows: the agent's scene; else a live program shown as home; else home with
+/// the live programs' cards in the free slots around its own (beside a half-width clock when
+/// home is the default one, so they don't go below it).
+pub fn on_screen(overlay: Option<&crate::scene::Scene>, home: &crate::scene::Scene, live: &[(Placement, &crate::scene::Scene)]) -> crate::scene::Scene {
+    use crate::scene::Scene;
+    if let Some(overlay) = overlay {
+        return overlay.clone();
+    }
+    if let Some((_, scene)) = live.iter().find(|(p, _)| *p == Placement::Home) {
+        return (*scene).clone();
+    }
+    let cards: Vec<_> = live.iter().filter(|(p, _)| *p == Placement::Card).flat_map(|(_, s)| s.cards().to_vec()).collect();
+    if cards.is_empty() {
+        home.clone()
+    } else if *home == Scene::default_home() {
+        Scene::default_home_beside().compose(&cards).0
+    } else {
+        home.compose(&cards).0
+    }
 }
 
 /// Whether a model may call tools inside a run (`agent()`).
@@ -359,7 +380,7 @@ const save = (state) => { __host("save", { state }); };
 
 /// What the assistant reads while writing a program (added to its instructions in authoring
 /// mode).
-pub const AUTHORING_GUIDE: &str = r#"You are writing a live program with the user: a small JavaScript program that keeps part of the device's screen up to date, run on a schedule without you. Work in a test round: draft it, call live_preview (it runs once, shows the result on the screen and reports back), fix what the report says (if you have screen_look, look at the screen after each preview: text cut off, cards crowded or too small to read count as errors; the screen is 800×480 and shows one row of cards without scrolling, up to four one-column cards, so a home program should fit in one row), and ask the user to tap Approve on the screen when it looks right. Keep the spoken replies short.
+pub const AUTHORING_GUIDE: &str = r#"You are writing a live program with the user: a small JavaScript program that keeps part of the device's screen up to date, run on a schedule without you. Work in a test round: draft it, call live_preview (it runs once, shows the result on the screen and reports back), fix what the report says (if you have screen_look, look at the screen after each preview: text cut off, cards crowded or too small to read count as errors; the screen is a grid of 4 columns × 6 rows of slots, laid out as for ui_show: a home program has the whole grid, so it should fit 6 rows; a card program's cards go in the free slots beside or below the home screen's own (the default clock leaves columns 3–4 free), so give them span and rows but not col or row), and ask the user to tap Approve on the screen when it looks right. Keep the spoken replies short.
 
 The program defines function render(ctx, state) and returns a scene, the same JSON as ui_show ({"title": ..., "cards": [...]}), or null to keep what is on screen. It must not be async; every call below returns its result directly (no await, no promises, no setTimeout). Standard JavaScript (JSON, Date, Math, string and array methods) is there; nothing else (no fetch, require or files).
 - ctx: {now: "2026-10-31T14:05", today: "2026-10-31", weekday: "Saturday", hour, minute, clock_24h, first_run}. state: what the program saved last time ({} at first).
@@ -374,7 +395,7 @@ Throw an Error with a short message when something is wrong; the screen then kee
 
 Pick widgets that fit the data, and let the device do the layout:
 - A week or a few places side by side: one "tiles" widget ({label, icon, value, detail, color} per tile, up to 7) in a span-4 card, not one card per day.
-- Numbers over time: "chart" with "labels" (one per point, drawn under it), a sensible "y_min"/"y_max" and "unit" ("°", "%"); "style" line, area or bars; up to 3 named "series" for highs and lows; "values": true writes each value.
+- Numbers over time: "chart" with "labels" (one per point, drawn under it), a sensible "y_min"/"y_max" and "unit" ("°", "%"); "style" line, area or bars; up to 5 named "series" for highs and lows; "values": true writes each value.
 - A day's events: "agenda" ({time, end, title, detail, state: past|now|next}); compute state from ctx.
 - Rows with several values: "table" with "columns" ([{label, align}]) and rows of cells; figures align right by themselves.
 - One reading against a range: "gauge"; tags: "chips"; a separator: "divider"; a stat can carry "points" for a small trend line.

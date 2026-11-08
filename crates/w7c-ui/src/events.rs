@@ -51,6 +51,17 @@ pub enum SetupStatus {
     Closed,
 }
 
+/// Where a session's notes are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotesState {
+    /// Being taken (it can be stopped).
+    Taking,
+    /// Stopped: the last part is being transcribed and the final notes written.
+    Finishing,
+    /// Final (its to-dos can be added to the To-do list).
+    Done,
+}
+
 /// One session's notes, for the notes screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotesShown {
@@ -59,9 +70,17 @@ pub struct NotesShown {
     pub title: String,
     /// `Taking notes · 12 min` or when it was.
     pub status: String,
-    /// Still being taken.
-    pub live: bool,
+    pub state: NotesState,
     pub notes: Notes,
+}
+
+/// Something done to a session's notes on the notes screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotesAction {
+    /// Adds these to-dos (positions in `Notes::todo_items`) to the To-do list.
+    AddTodos { id: String, picked: Vec<usize> },
+    /// Deletes a saved session from the card: its audio, transcript and notes.
+    Delete { id: String },
 }
 
 /// A saved session in "All notes".
@@ -70,6 +89,8 @@ pub struct NoteSessionRow {
     pub id: String,
     pub title: String,
     pub detail: String,
+    /// Still being taken or recorded (it can't be deleted).
+    pub active: bool,
 }
 
 /// What a capture session is doing.
@@ -174,6 +195,8 @@ pub enum UiEvent {
     Transcript { speaker: Speaker, text: String },
     /// Running timers: label and seconds left.
     Timers(Vec<(String, u32)>),
+    /// Timers that ran out and are sounding (their labels); empty: none, the alarm is closed.
+    Ringing(Vec<String>),
     /// Turn the screen off now (the agent's `screen_off` tool).
     ScreenOff,
     /// Turn the screen on (an alarm or reminder went off).

@@ -2,6 +2,7 @@
 //! hands user actions to the [`Backend`].
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -10,15 +11,18 @@ use voice_core::display_text::sanitize;
 use voice_core::live::Placement;
 use voice_core::reminders::LocalDate;
 use voice_core::scene::{Keep, Scene, Widget};
-use voice_core::settings::{Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
+use voice_core::settings::{NightScreen, Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
 
-use crate::events::{CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesShown, ReminderRow, SetupStatus, UiEvent, WebStatus, WifiStatus};
+use crate::events::{
+    CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesAction, NotesShown, NotesState, ReminderRow, SetupStatus, UiEvent, WebStatus,
+    WifiStatus,
+};
 use crate::lists_view::Section;
 use crate::lists_view;
-use crate::notes_view;
+use crate::notes_view::{self, NotesPage};
 use crate::scene_view::{self, Shown};
 use crate::{
-    AppWindow, AssistantState, CanvasActions, Clock, ItemData, KeyboardModel, ListsModel, NetworkRow, NotesModel, Screen, SettingsModel, Setup, Speaker,
+    AppWindow, AssistantState, CanvasActions, Clock, ItemData, KeyboardModel, ListsModel, NetworkRow, NotesModel, NotesPhase, Screen, SettingsModel, Setup, Speaker,
     Status, Theme, TimerChip, TranscriptEntry,
 };
 
@@ -47,10 +51,11 @@ pub enum Change {
     ForgetNetwork(Ssid),
     WebEnabled,
     NightMode,
+    NightScreen,
 }
 
-/// The backlight: on, dimmed when idle (the pinned home scene stays readable), or off (the
-/// agent's `screen_off`).
+/// The backlight: on, dimmed (night mode; the pinned home scene stays readable), or off (night
+/// mode, or the agent's `screen_off`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenPower {
     On,
@@ -86,8 +91,12 @@ pub trait Backend {
     fn list_notes(&self);
     /// Opens a session's notes from the card (answered with `UiEvent::Notes`).
     fn open_notes(&self, id: &str);
-    /// Stops the recording or note taking (the top bar's chip).
+    /// Stops the recording or note taking (the top bar's chip, the notes screen's Stop).
     fn stop_capture(&self);
+    /// Silences every timer that's ringing (the alarm's Dismiss).
+    fn dismiss_timers(&self);
+    /// Something done to a session's notes on the notes screen (answered with `UiEvent::Notes`).
+    fn notes_action(&self, action: NotesAction);
     /// Sends the lists and reminders (`UiEvent::Lists`, `UiEvent::Reminders`): the lists screen
     /// opened.
     fn refresh_lists(&self);
@@ -138,8 +147,13 @@ pub struct App {
     lists_section: RefCell<Section>,
     /// Lists arrived from the card at least once.
     lists_loaded: Cell<bool>,
-    /// The section shown: `None` for the overview, else a topic's title (kept as notes grow).
-    notes_section: RefCell<Option<String>>,
+    /// The page of the notes shown, and the page each row on the left opens.
+    notes_page: RefCell<NotesPage>,
+    notes_pages: RefCell<Vec<NotesPage>>,
+    /// These notes were opened from All notes, so closing them goes back there.
+    notes_from_list: Cell<bool>,
+    /// The to-dos picked on the notes screen (positions in `Notes::todo_items`).
+    notes_picked: RefCell<BTreeSet<usize>>,
     shown: RefCell<Vec<Shown>>,
     transcript: Rc<VecModel<TranscriptEntry>>,
     wifi: RefCell<WifiStatus>,
@@ -207,7 +221,10 @@ impl App {
             lists_open: Cell::new(false),
             lists_section: RefCell::new(Section::First),
             lists_loaded: Cell::new(false),
-            notes_section: RefCell::new(None),
+            notes_page: RefCell::new(NotesPage::Summary),
+            notes_pages: RefCell::new(Vec::new()),
+            notes_from_list: Cell::new(false),
+            notes_picked: RefCell::new(BTreeSet::new()),
             shown: RefCell::new(Vec::new()),
             transcript,
             wifi: RefCell::new(WifiStatus::Off),
@@ -319,6 +336,14 @@ impl App {
                 *self.live_rows.borrow_mut() = rows;
                 self.render_lists();
             }
+            UiEvent::Ringing(labels) => {
+                if !labels.is_empty() {
+                    self.last_activity.set(Instant::now());
+                    self.wake();
+                }
+                let labels: Vec<SharedString> = labels.iter().map(|l| sanitize(l, false).as_ref().into()).collect();
+                status.set_ringing(ModelRc::new(VecModel::from(labels)));
+            }
             UiEvent::Wake => {
                 self.last_activity.set(Instant::now());
                 self.wake();
@@ -384,14 +409,19 @@ impl App {
                 }
             }
             UiEvent::Notes(shown) => {
-                let opens = shown.live && self.notes.borrow().as_ref().is_none_or(|n| n.id != shown.id);
+                let opens = shown.state == NotesState::Taking && self.notes.borrow().as_ref().is_none_or(|n| n.id != shown.id);
                 let replaced = self.notes.borrow().as_ref().is_none_or(|n| n.id != shown.id);
                 if replaced {
-                    *self.notes_section.borrow_mut() = None;
+                    *self.notes_page.borrow_mut() = NotesPage::Summary;
+                }
+                // A new session, or these notes changed (to-dos added): nothing is picked.
+                if replaced || self.notes.borrow().as_ref().is_some_and(|n| n.notes != shown.notes) {
+                    self.notes_picked.borrow_mut().clear();
                 }
                 *self.notes.borrow_mut() = Some(*shown);
                 if opens {
                     self.notes_open.set(true);
+                    self.notes_from_list.set(false);
                     self.lists_open.set(false);
                     self.window.global::<NotesModel>().set_browsing(false);
                 }
@@ -485,33 +515,31 @@ impl App {
                 }
             }
         }
-        let night = now.is_some_and(|t| self.settings.borrow().display.night.covers(t.hour, t.minute));
-        if asleep {
-            // Night falls or ends while the screen sleeps.
-            if !self.off_by_agent.get() {
-                self.set_power(if night { ScreenPower::Off } else { ScreenPower::Dim });
-            }
-            return;
-        }
-        // At night an idle screen goes off after the sleep time, or after a minute if it never
-        // dims otherwise.
-        let sleep_after = match self.settings.borrow().display.sleep_after.minutes() {
-            None if night => Some(1),
-            minutes => minutes,
+        let (night, sleep_after) = {
+            let settings = self.settings.borrow();
+            let night = &settings.display.night;
+            let night = now.is_some_and(|t| night.covers(t.hour, t.minute)).then_some(night.screen);
+            (night, settings.display.sleep_after)
         };
-        let status = self.window.global::<Status>();
-        let idle = status.get_assistant() == AssistantState::Idle;
-        // Taking notes keeps the screen bright: the notes are on it.
-        let taking_notes = status.get_capture_kind() == 2;
-        if let Some(minutes) = sleep_after
-            && idle
-            && !taking_notes
-            && self.window.get_screen() == Screen::Home
-            && self.last_activity.get().elapsed() >= Duration::from_secs(u64::from(minutes) * 60)
-        {
-            self.asleep.set(true);
-            self.window.set_transcript_open(false);
-            self.set_power(if night { ScreenPower::Off } else { ScreenPower::Dim });
+        let screen = if asleep {
+            ScreenState::Asleep { by_agent: self.off_by_agent.get() }
+        } else {
+            let status = self.window.global::<Status>();
+            // Taking notes keeps the screen bright: the notes are on it.
+            let busy = status.get_assistant() != AssistantState::Idle
+                || status.get_capture_kind() == 2
+                || self.window.get_screen() != Screen::Home;
+            ScreenState::Awake { idle_for: if busy { Duration::ZERO } else { self.last_activity.get().elapsed() } }
+        };
+        match sleep_step(screen, night, sleep_after) {
+            SleepStep::Stay => {}
+            SleepStep::Power(power) => self.set_power(power),
+            SleepStep::Sleep(power) => {
+                self.asleep.set(true);
+                self.window.set_transcript_open(false);
+                self.set_power(power);
+            }
+            SleepStep::Wake => self.wake(),
         }
     }
 
@@ -527,26 +555,11 @@ impl App {
         f(&self.canvas.borrow())
     }
 
-    /// The agent's scene; else a live program shown as home; else home with live programs'
-    /// cards after its own.
+    /// What the canvas shows ([`voice_core::live::on_screen`]).
     fn compose_canvas(&self) -> Scene {
-        if let Some(overlay) = self.overlay.borrow().as_ref() {
-            return overlay.clone();
-        }
         let live = self.live.borrow();
-        if let Some((_, _, scene)) = live.iter().find(|(_, p, _)| *p == Placement::Home) {
-            return scene.clone();
-        }
-        let cards: Vec<_> = live.iter().filter(|(_, p, _)| *p == Placement::Card).flat_map(|(_, _, s)| s.cards().to_vec()).collect();
-        let home = self.home.borrow();
-        if cards.is_empty() {
-            home.clone()
-        } else if *home == Scene::default_home() {
-            // The full-width clock would push the cards off the screen.
-            Scene::default_home_beside().compose(&cards).0
-        } else {
-            home.compose(&cards).0
-        }
+        let live: Vec<(Placement, &Scene)> = live.iter().map(|(_, p, s)| (*p, s)).collect();
+        voice_core::live::on_screen(self.overlay.borrow().as_ref(), &self.home.borrow(), &live)
     }
 
     fn render_scene(&self) {
@@ -555,8 +568,9 @@ impl App {
         *self.canvas.borrow_mut() = self.compose_canvas();
         let style = self.scene_style();
         self.drawn_style.set(Some((self.window.global::<Theme>().get_dark(), style.custom_colors)));
-        let rows = self.with_scene(|scene| scene_view::rows(scene, self.now_s(), &mut self.shown.borrow_mut(), &style));
-        self.window.set_rows(rows);
+        let (cards, height) = self.with_scene(|scene| scene_view::cards(scene, self.now_s(), &mut self.shown.borrow_mut(), &style));
+        self.window.set_cards(cards);
+        self.window.set_cards_height(height);
         self.show_screens();
     }
 
@@ -618,14 +632,23 @@ impl App {
         let notes = self.notes.borrow();
         status.set_notes_available(notes.is_some());
         if let Some(shown) = notes.as_ref() {
-            let mut section = self.notes_section.borrow_mut();
-            let (sections, selected, lines) = notes_view::render(&shown.notes, &mut section);
+            let mut page = self.notes_page.borrow_mut();
+            let picked = self.notes_picked.borrow();
+            let r = notes_view::render(&shown.notes, &mut page, shown.state, &picked, self.today());
+            *self.notes_pages.borrow_mut() = r.pages;
             model.set_title(sanitize(&shown.title, false).as_ref().into());
             model.set_status(sanitize(&shown.status, false).as_ref().into());
-            model.set_live(shown.live);
-            model.set_sections(ModelRc::new(VecModel::from(sections)));
-            model.set_selected(selected);
-            model.set_lines(ModelRc::new(VecModel::from(lines)));
+            model.set_phase(match shown.state {
+                NotesState::Taking => NotesPhase::Taking,
+                NotesState::Finishing => NotesPhase::Finishing,
+                NotesState::Done => NotesPhase::Done,
+            });
+            model.set_tabs(ModelRc::new(VecModel::from(r.tabs)));
+            model.set_sections(ModelRc::new(VecModel::from(r.topics)));
+            model.set_selected(r.selected);
+            model.set_lines(ModelRc::new(VecModel::from(r.lines)));
+            model.set_pickable(r.pickable as i32);
+            model.set_picked(picked.len() as i32);
         }
         self.show_screens();
     }
@@ -689,8 +712,13 @@ impl App {
             }
         };
         status.on_stop_capture(on(|app| app.backend.stop_capture()));
+        status.on_dismiss_timers(on(|app| {
+            app.window.global::<Status>().set_ringing(ModelRc::default());
+            app.backend.dismiss_timers();
+        }));
         status.on_show_notes(on(|app| {
             app.notes_open.set(true);
+            app.notes_from_list.set(false);
             app.lists_open.set(false);
             app.window.global::<NotesModel>().set_browsing(false);
             app.render_notes();
@@ -800,23 +828,75 @@ impl App {
         });
         let notes_model = self.window.global::<NotesModel>();
         notes_model.on_browse(on(|app| app.backend.list_notes()));
+        notes_model.on_stop(on(|app| app.backend.stop_capture()));
+        let weak = Rc::downgrade(self);
+        notes_model.on_toggle_todo(move |i| {
+            if let Some(app) = weak.upgrade()
+                && let Ok(i) = usize::try_from(i)
+            {
+                let mut picked = app.notes_picked.borrow_mut();
+                if !picked.remove(&i) {
+                    picked.insert(i);
+                }
+                drop(picked);
+                app.render_notes();
+            }
+        });
+        notes_model.on_pick_all_todos(on(|app| {
+            let all: BTreeSet<usize> = app.notes.borrow().as_ref().map_or_else(BTreeSet::new, |n| {
+                n.notes.todo_items().iter().enumerate().filter(|(_, (_, a))| !a.added).map(|(i, _)| i).collect()
+            });
+            *app.notes_picked.borrow_mut() = all;
+            app.render_notes();
+        }));
+        notes_model.on_add_todos(on(|app| {
+            let picked: Vec<usize> = std::mem::take(&mut *app.notes_picked.borrow_mut()).into_iter().collect();
+            if let Some(id) = app.notes.borrow().as_ref().map(|n| n.id.clone())
+                && !picked.is_empty()
+            {
+                app.backend.notes_action(NotesAction::AddTodos { id, picked });
+            }
+            app.render_notes();
+        }));
+        let weak = Rc::downgrade(self);
+        notes_model.on_delete_session(move |id| {
+            if let Some(app) = weak.upgrade() {
+                // Notes kept for "back to them" are gone with the session.
+                let shown = app.notes.borrow().as_ref().is_some_and(|n| n.id == id.as_str());
+                if shown {
+                    *app.notes.borrow_mut() = None;
+                    app.notes_from_list.set(false);
+                }
+                app.backend.notes_action(NotesAction::Delete { id: id.to_string() });
+            }
+        });
         notes_model.on_close(on(|app| {
+            let model = app.window.global::<NotesModel>();
+            if !model.get_browsing() && app.notes_from_list.get() {
+                // Back to All notes (asked again: a title may have changed since).
+                app.notes_from_list.set(false);
+                app.backend.list_notes();
+                return;
+            }
             app.notes_open.set(false);
-            app.window.global::<NotesModel>().set_browsing(false);
+            model.set_browsing(false);
             app.render_notes();
         }));
         let weak = Rc::downgrade(self);
         notes_model.on_select(move |i| {
             if let Some(app) = weak.upgrade() {
-                let title = app.notes.borrow().as_ref().and_then(|n| notes_view::section_title(&n.notes, i));
-                *app.notes_section.borrow_mut() = title;
-                app.render_notes();
+                let page = usize::try_from(i).ok().and_then(|i| app.notes_pages.borrow().get(i).cloned());
+                if let Some(page) = page {
+                    *app.notes_page.borrow_mut() = page;
+                    app.render_notes();
+                }
             }
         });
         let weak = Rc::downgrade(self);
         notes_model.on_open_session(move |id| {
             if let Some(app) = weak.upgrade() {
                 app.window.global::<NotesModel>().set_browsing(false);
+                app.notes_from_list.set(true);
                 app.backend.open_notes(id.as_str());
             }
         });
@@ -900,8 +980,9 @@ impl App {
         });
         let weak = Rc::downgrade(self);
         model.on_sleep_chosen(move |i| {
-            if let Some(app) = weak.upgrade() {
-                let minutes = SleepAfter::CHOICES.get(i as usize).copied().unwrap_or(0);
+            if let Some(app) = weak.upgrade()
+                && let Some(&minutes) = SleepAfter::CHOICES.get(i as usize)
+            {
                 if let Ok(sleep) = SleepAfter::try_from(minutes) {
                     app.change(Change::SleepAfter, |s| s.display.sleep_after = sleep);
                 }
@@ -949,6 +1030,13 @@ impl App {
         model.on_night_changed(move |enabled| {
             if let Some(app) = weak.upgrade() {
                 app.change(Change::NightMode, |s| s.display.night.enabled = enabled);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_night_screen_chosen(move |i| {
+            if let Some(app) = weak.upgrade() {
+                let screen = if i == 1 { NightScreen::Off } else { NightScreen::Dim };
+                app.change(Change::NightScreen, |s| s.display.night.screen = screen);
             }
         });
         self.window.global::<Setup>().on_cancel(on(|app| app.backend.cancel_setup()));
@@ -1010,6 +1098,7 @@ impl App {
         model.set_hour_format(i32::from(!settings.time.clock_24h));
         model.set_web_enabled(settings.web.enabled);
         model.set_night_enabled(settings.display.night.enabled);
+        model.set_night_screen(i32::from(settings.display.night.screen == NightScreen::Off));
         model.set_night_hours(format!("{} to {}", settings.display.night.from.as_str(), settings.display.night.to.as_str()).into());
 
         // Each role: its model, the id it asks for, and the provider it's on.
@@ -1159,6 +1248,45 @@ fn format_date(t: &LocalTime) -> String {
     format!("{weekday} {} {month}", t.day)
 }
 
+/// The screen as screen sleep sees it.
+#[derive(Clone, Copy, Debug)]
+enum ScreenState {
+    /// Asleep: dimmed or off, by night mode or by the agent (`screen_off`, until a touch).
+    Asleep { by_agent: bool },
+    /// Awake, with nothing happening for `idle_for` (zero while busy).
+    Awake { idle_for: Duration },
+}
+
+/// What screen sleep does this second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SleepStep {
+    Stay,
+    /// Still asleep: the backlight as the night setting says now (it may have changed).
+    Power(ScreenPower),
+    /// Fall asleep at this backlight.
+    Sleep(ScreenPower),
+    Wake,
+}
+
+/// Screen sleep: the screen stays bright all day; during night mode's hours (`night`, with what
+/// an idle screen does then) it sleeps after `sleep_after` idle, and the morning wakes it.
+fn sleep_step(screen: ScreenState, night: Option<NightScreen>, sleep_after: SleepAfter) -> SleepStep {
+    let power = |screen: NightScreen| match screen {
+        NightScreen::Dim => ScreenPower::Dim,
+        NightScreen::Off => ScreenPower::Off,
+    };
+    match (screen, night) {
+        (ScreenState::Asleep { by_agent: true }, _) => SleepStep::Stay,
+        (ScreenState::Asleep { by_agent: false }, Some(screen)) => SleepStep::Power(power(screen)),
+        (ScreenState::Asleep { by_agent: false }, None) => SleepStep::Wake,
+        (ScreenState::Awake { .. }, None) => SleepStep::Stay,
+        (ScreenState::Awake { idle_for }, Some(screen)) => match sleep_after.minutes() {
+            Some(minutes) if idle_for >= Duration::from_secs(u64::from(minutes) * 60) => SleepStep::Sleep(power(screen)),
+            _ => SleepStep::Stay,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1299,26 @@ mod tests {
         assert_eq!(format_time(&T, false), "12:05 AM");
         assert_eq!(format_time(&LocalTime { hour: 14, ..T }, false), "2:05 PM");
         assert_eq!(format_date(&T), "Thu 29 Oct");
+    }
+
+    #[test]
+    fn the_screen_only_sleeps_at_night() {
+        let ten = SleepAfter::try_from(10).unwrap();
+        let idle = |minutes: u64| ScreenState::Awake { idle_for: Duration::from_secs(minutes * 60) };
+        // By day it stays bright however long it's idle.
+        assert_eq!(sleep_step(idle(600), None, ten), SleepStep::Stay);
+        // At night, after the sleep time, as the night setting says.
+        assert_eq!(sleep_step(idle(9), Some(NightScreen::Dim), ten), SleepStep::Stay);
+        assert_eq!(sleep_step(idle(10), Some(NightScreen::Dim), ten), SleepStep::Sleep(ScreenPower::Dim));
+        assert_eq!(sleep_step(idle(10), Some(NightScreen::Off), ten), SleepStep::Sleep(ScreenPower::Off));
+        assert_eq!(sleep_step(idle(600), Some(NightScreen::Off), SleepAfter::Never), SleepStep::Stay);
+        // Asleep: a changed setting applies, and the morning wakes it.
+        let asleep = ScreenState::Asleep { by_agent: false };
+        assert_eq!(sleep_step(asleep, Some(NightScreen::Off), ten), SleepStep::Power(ScreenPower::Off));
+        assert_eq!(sleep_step(asleep, None, ten), SleepStep::Wake);
+        // The agent's screen_off lasts until a touch, day or night.
+        let by_agent = ScreenState::Asleep { by_agent: true };
+        assert_eq!(sleep_step(by_agent, None, ten), SleepStep::Stay);
+        assert_eq!(sleep_step(by_agent, Some(NightScreen::Dim), ten), SleepStep::Stay);
     }
 }

@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use slint::{Color as SlintColor, ModelRc, SharedString, VecModel};
 use voice_core::display_text::sanitize;
+use voice_core::scene::layout::{self, WidgetBox};
 use voice_core::scene::{
     Align, Chart, Color, EventState, IconName, ListItem, Resolved, Scene, Table, TableLayout, TextSize, Tone, Trend, Widget,
     content_width, is_numeric, small_text_width,
@@ -11,7 +12,7 @@ use voice_core::scene::{
 
 use crate::chart::{self, Palette};
 use crate::{
-    CardData, ChartData, ChipData, ChipRowData, ColumnData, EventData, ItemData, LegendData, RowData, TableData, TableRowData,
+    CardData, ChartData, ChipData, ChipRowData, ColumnData, EventData, ItemData, LegendData, LegendRowData, TableData, TableRowData,
     TickData, TileData, ValueLabelData, WidgetData, WidgetKind, XLabelData,
 };
 
@@ -67,52 +68,55 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
 }
 
-/// Builds the rows for `scene`. `now_s` is the canvas clock (for countdown deadlines); every
-/// widget is appended to `shown` in scene order, so its position is its callback index.
-pub fn rows(scene: &Scene, now_s: i32, shown: &mut Vec<Shown>, style: &Style) -> ModelRc<RowData> {
+/// Builds the cards for `scene`, at their slots on the grid, and the grid's height. `now_s` is
+/// the canvas clock (for countdown deadlines); every widget is appended to `shown` in scene
+/// order, so its position is its callback index.
+pub fn cards(scene: &Scene, now_s: i32, shown: &mut Vec<Shown>, style: &Style) -> (ModelRc<CardData>, f32) {
     shown.clear();
-    let rows: Vec<RowData> = scene
-        .rows()
-        .into_iter()
-        .map(|placements| {
-            let cards: Vec<CardData> = placements
-                .into_iter()
-                .map(|placement| {
-                    let card = &scene.cards()[placement.card];
-                    let model = Rc::new(VecModel::default());
-                    for (w, widget) in card.widgets.iter().enumerate() {
-                        let mut data = widget_data(widget, now_s, placement.span, style);
-                        data.index = shown.len() as i32;
-                        model.push(data);
-                        shown.push(Shown { model: model.clone(), card: placement.card, widget: w });
-                    }
-                    CardData {
-                        title: opt(&card.title),
-                        title_align: align(card.title_align),
-                        span: i32::from(placement.span),
-                        fill: card.widgets.iter().any(|w| matches!(w, Widget::Clock { .. })),
-                        widgets: ModelRc::from(model),
-                    }
-                })
-                .collect();
-            RowData { cards: model(cards) }
+    let layout = scene.layout();
+    let cards: Vec<CardData> = layout
+        .cards
+        .iter()
+        .map(|placed| {
+            let card = &scene.cards()[placed.card];
+            let model = Rc::new(VecModel::default());
+            for (w, (widget, size)) in card.widgets.iter().zip(&placed.widgets).enumerate() {
+                let mut data = widget_data(widget, now_s, placed.span, size, style);
+                data.index = shown.len() as i32;
+                model.push(data);
+                shown.push(Shown { model: model.clone(), card: placed.card, widget: w });
+            }
+            let rect = placed.rect();
+            CardData {
+                title: opt(&card.title),
+                title_align: align(card.title_align),
+                x: rect.x as f32,
+                y: rect.y as f32,
+                width: rect.width as f32,
+                height: rect.height as f32,
+                pad_y: placed.pad_y() as f32,
+                widgets: ModelRc::from(model),
+            }
         })
         .collect();
-    model(rows)
+    (model(cards), layout.height() as f32)
 }
 
-/// Pre-rendered font sizes for figures (`build.rs`), largest first.
-const FIGURE_SIZES: [f32; 4] = [32.0, 24.0, 18.0, 14.0];
-
-/// The largest figure size at which `text` fits `width` (Noto Sans: ~0.55 em a character).
-fn figure_size(text: &str, width: f32) -> f32 {
-    let chars = text.chars().count() as f32;
-    FIGURE_SIZES.into_iter().find(|size| size * 0.55 * chars <= width).unwrap_or(14.0)
+/// One widget's data as a card `span` columns wide shows it (for layout tests).
+#[doc(hidden)]
+pub fn probe_data(widget: &Widget, span: u8) -> WidgetData {
+    let plot = match widget {
+        Widget::Chart(c) => Some(c.height.pixels()),
+        _ => None,
+    };
+    widget_data(widget, 0, span, &WidgetBox { height: 0, plot, big_clock: span >= 2 }, &Style::default())
 }
 
-fn widget_data(widget: &Widget, now_s: i32, span: u8, style: &Style) -> WidgetData {
+use layout::figure_size;
+
+fn widget_data(widget: &Widget, now_s: i32, span: u8, size: &WidgetBox, style: &Style) -> WidgetData {
     let width = content_width(span);
-    let mut d = WidgetData { wide: span >= 2, tone: -2, ..WidgetData::default() };
+    let mut d = WidgetData { wide: size.big_clock, height: size.height as f32, tone: -2, ..WidgetData::default() };
     match widget {
         Widget::Clock { date, .. } => {
             d.kind = WidgetKind::Clock;
@@ -174,7 +178,7 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, style: &Style) -> WidgetDa
         Widget::Chart(c) => {
             d.kind = WidgetKind::Chart;
             d.text = opt(&c.label);
-            (d.chart, d.image) = chart_data(c, width, style);
+            d.chart = chart_data(c, width, size.plot.unwrap_or_else(|| c.height.pixels()), style);
         }
         Widget::Countdown { label, seconds, .. } => {
             d.kind = WidgetKind::Countdown;
@@ -213,8 +217,7 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, style: &Style) -> WidgetDa
         }
         Widget::Tiles { tiles, .. } => {
             d.kind = WidgetKind::Tiles;
-            let gaps = TILE_GAP * (tiles.len() as f32 - 1.0);
-            let tile_width = ((width as f32 - gaps) / tiles.len() as f32).floor();
+            let tile_width = layout::tile_width(tiles.len(), width);
             d.part_width = tile_width;
             let widest = tiles.iter().filter_map(|t| t.value.as_deref()).max_by_key(|v| v.chars().count()).unwrap_or("");
             d.part_size = figure_size(widest, tile_width - 4.0);
@@ -266,7 +269,7 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, style: &Style) -> WidgetDa
             d.kind = WidgetKind::Gauge;
             d.text = opt(label);
             d.unit = opt(unit);
-            let size: u32 = if span >= 2 { 150 } else { 120 };
+            let size = layout::gauge_size(span);
             d.part_width = size as f32;
             d.value_text = voice_core::scene::number_text(*value, usize::from(value.fract() != 0.0), "").into();
             d.part_size = figure_size(&d.value_text, size as f32 - 2.0 * 22.0).min(32.0);
@@ -275,19 +278,21 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, style: &Style) -> WidgetDa
         }
         Widget::Chips { chips, .. } => {
             d.kind = WidgetKind::Chips;
-            let mut rows: Vec<Vec<ChipData>> = vec![Vec::new()];
-            let mut used = 0.0;
-            for chip in chips {
-                let chip_width = small_text_width(&chip.text) + CHIP_PADDING;
-                if used > 0.0 && used + CHIP_GAP + chip_width > width as f32 {
-                    rows.push(Vec::new());
-                    used = 0.0;
-                }
-                used += if used > 0.0 { CHIP_GAP } else { 0.0 } + chip_width;
-                let (tone, custom) = style.tone(chip.color);
-                rows.last_mut().expect("a row").push(ChipData { text: text(&chip.text), tone, custom });
-            }
-            d.chip_rows = model(rows.into_iter().map(|chips| ChipRowData { chips: model(chips) }).collect());
+            let rows = layout::chip_rows(chips, width);
+            d.chip_rows = model(
+                rows.into_iter()
+                    .map(|row| {
+                        let row = row
+                            .into_iter()
+                            .map(|i| {
+                                let (tone, custom) = style.tone(chips[i].color);
+                                ChipData { text: text(&chips[i].text), tone, custom }
+                            })
+                            .collect();
+                        ChipRowData { chips: model(row) }
+                    })
+                    .collect(),
+            );
         }
         Widget::Divider { label, .. } => {
             d.kind = WidgetKind::Divider;
@@ -297,43 +302,34 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, style: &Style) -> WidgetDa
     d
 }
 
-/// Between tiles (`canvas.slint`).
-const TILE_GAP: f32 = 8.0;
-/// A chip's horizontal padding, and the gap between chips (`canvas.slint`).
-const CHIP_PADDING: f32 = 24.0;
-const CHIP_GAP: f32 = 6.0;
-/// A table row's padding each side, and the gap between its cells (`canvas.slint`).
-const TABLE_PADDING: f32 = 6.0;
-const TABLE_GAP: f32 = 10.0;
-/// No column gets narrower than this.
-const MIN_COLUMN: f32 = 36.0;
 
 fn icon_index(name: IconName) -> i32 {
     IconName::ALL.iter().position(|&n| n == name).unwrap_or(0) as i32
 }
 
-/// The plot image and the text around it.
-fn chart_data(c: &Chart, width: u32, style: &Style) -> (ChartData, slint::Image) {
-    let geometry = c.geometry(width);
+/// The plot's images and the text around it.
+fn chart_data(c: &Chart, width: u32, plot: u32, style: &Style) -> ChartData {
+    let geometry = c.geometry_sized(width, plot);
     let colors: Vec<[u8; 3]> = c
         .series
         .iter()
         .enumerate()
         .map(|(i, s)| style.palette.series(i, s.color.map(|c| c.resolve(style.custom_colors))))
         .collect();
-    let image = chart::plot(c, &geometry, &colors, &style.palette);
-    let legend = if c.series.iter().any(|s| s.name.is_some()) {
-        c.series
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let [r, g, b] = colors[i];
-                LegendData { text: opt(&s.name), tone: -1, custom: SlintColor::from_rgb_u8(r, g, b) }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let strips = chart::plot(c, &geometry, &colors, &style.palette);
+    let legend = layout::legend_rows(c, width)
+        .into_iter()
+        .map(|row| {
+            let entries = row
+                .into_iter()
+                .map(|i| {
+                    let [r, g, b] = colors[i];
+                    LegendData { text: opt(&c.series[i].name), tone: -1, custom: SlintColor::from_rgb_u8(r, g, b) }
+                })
+                .collect();
+            LegendRowData { entries: model(entries) }
+        })
+        .collect();
     let data = ChartData {
         height: geometry.height as f32,
         axis_width: geometry.axis_width as f32,
@@ -341,86 +337,46 @@ fn chart_data(c: &Chart, width: u32, style: &Style) -> (ChartData, slint::Image)
         labels: model(geometry.labels.iter().map(|(x, w, t)| XLabelData { x: *x, width: *w, text: text(t) }).collect()),
         values: model(geometry.values.iter().map(|(x, y, t)| ValueLabelData { x: *x, y: *y, text: t.as_str().into() }).collect()),
         legend: model(legend),
+        strips: model(strips),
+        strip_height: chart::plot_rows(geometry.plot_width) as f32,
     };
-    (data, image)
+    data
 }
 
-/// Column widths that fill the card, each column as wide as its longest cell needs (shrunk
-/// evenly when they don't all fit), and the alignment of each.
+/// The table's columns (widths from [`Table::column_widths`]) and the alignment of each.
 fn table_data(table: &Table, width: u32) -> TableData {
-    let (columns, rows, key_value): (Vec<(String, Option<Align>)>, Vec<Vec<String>>, bool) = match &table.layout {
-        TableLayout::KeyValue(rows) => (
-            vec![(String::new(), Some(Align::Start)), (String::new(), Some(Align::End))],
-            rows.iter().map(|r| r.to_vec()).collect(),
-            true,
-        ),
-        TableLayout::Grid { columns, rows } => (columns.iter().map(|c| (c.label.clone(), c.align)).collect(), rows.clone(), false),
-    };
-    let n = columns.len();
-    let available = (width as f32 - 2.0 * TABLE_PADDING - TABLE_GAP * (n as f32 - 1.0)).max(n as f32 * MIN_COLUMN);
-    let needs: Vec<f32> = (0..n)
-        .map(|c| {
-            let longest = rows.iter().map(|r| r[c].chars().count()).chain([columns[c].0.chars().count()]).max().unwrap_or(0);
-            (longest as f32 * 18.0 * 0.55).max(MIN_COLUMN)
-        })
-        .collect();
-    let widths = fit_columns(&needs, available);
-    let aligns: Vec<Align> = (0..n)
-        .map(|c| {
-            columns[c].1.unwrap_or_else(|| {
-                let figures = rows.iter().filter(|r| is_numeric(&r[c])).count();
+    let (columns, rows) = table.grid();
+    let widths = table.column_widths(width);
+    let (header_height, row_heights) = layout::table_heights(table, width);
+    let aligns: Vec<Align> = columns
+        .iter()
+        .enumerate()
+        .map(|(c, (_, align))| {
+            align.unwrap_or_else(|| {
+                let figures = rows.iter().filter(|r| is_numeric(r[c])).count();
                 if figures * 2 > rows.len() { Align::End } else { Align::Start }
             })
         })
         .collect();
     TableData {
         columns: model(
-            (0..n)
-                .map(|c| ColumnData { width: widths[c], align: align(aligns[c]), label: text(&columns[c].0) })
+            columns
+                .iter()
+                .enumerate()
+                .map(|(c, (label, _))| ColumnData { width: widths[c], align: align(aligns[c]), label: text(label) })
                 .collect(),
         ),
         rows: model(
             rows.iter()
-                .map(|r| TableRowData { cells: model(r.iter().map(|cell| text(cell)).collect()) })
+                .zip(row_heights)
+                .map(|(r, height)| TableRowData { cells: model(r.iter().map(|cell| text(cell)).collect()), height: height as f32 })
                 .collect(),
         ),
+        header_height: header_height as f32,
         header: table.has_header(),
         striped: table.striped,
-        key_value,
+        key_value: matches!(table.layout, TableLayout::KeyValue(_)),
     }
-}
-
-/// Widths for columns needing `needs` that fill `available` exactly: extra space is shared in
-/// proportion to need; a shortfall comes out of the widest columns first.
-fn fit_columns(needs: &[f32], available: f32) -> Vec<f32> {
-    let total: f32 = needs.iter().sum();
-    let mut widths: Vec<f32> = if total <= available {
-        needs.iter().map(|n| n + (available - total) * n / total).collect()
-    } else {
-        // Cap every column at the same width, the largest cap that fits.
-        let mut sorted = needs.to_vec();
-        sorted.sort_by(f32::total_cmp);
-        let mut cap = available / needs.len() as f32;
-        let mut rest = available;
-        for (i, need) in sorted.iter().enumerate() {
-            let left = (needs.len() - i) as f32;
-            if need * left <= rest {
-                rest -= need;
-            } else {
-                cap = rest / left;
-                break;
-            }
-        }
-        needs.iter().map(|n| n.min(cap)).collect()
-    };
-    for w in &mut widths {
-        *w = w.floor();
-    }
-    let used: f32 = widths.iter().sum();
-    if let Some(last) = widths.last_mut() {
-        *last += (available - used).max(0.0).floor();
-    }
-    widths
 }
 
 #[cfg(test)]
@@ -436,24 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn columns_fill_the_card() {
-        for (needs, available) in [(vec![40.0, 100.0, 60.0], 400.0), (vec![300.0, 300.0, 50.0], 400.0), (vec![50.0], 120.0)] {
-            let widths = fit_columns(&needs, available);
-            let sum: f32 = widths.iter().sum();
-            assert!((sum - available.floor()).abs() <= 1.0, "{widths:?} for {available}");
-        }
-        let widths = fit_columns(&[300.0, 300.0, 50.0], 400.0);
-        assert_eq!(widths[2], 50.0, "the narrow column keeps its width");
-        assert_eq!(widths[0], widths[1]);
-    }
-
-    #[test]
-    fn figures_shrink_to_fit() {
-        assert_eq!(figure_size("63°", 100.0), 32.0);
-        assert_eq!(figure_size("1,234,567", 80.0), 14.0);
-    }
-
-    #[test]
     fn chips_wrap_and_tables_align_figures() {
         let scene = Scene::parse(
             r#"{"cards":[{"span":1,"widgets":[
@@ -463,8 +401,13 @@ mod tests {
         )
         .unwrap();
         let mut shown = Vec::new();
-        let rows = rows(&scene, 0, &mut shown, &Style::default());
-        let _ = rows;
+        let (cards, height) = cards(&scene, 0, &mut shown, &Style::default());
+        // Two cards side by side on the first screen, at their slots.
+        let second = cards.row_data(1).unwrap();
+        assert_eq!((second.x, second.y, second.width), (12.0 + 197.0, 12.0, 185.0 * 3.0 + 24.0));
+        assert_eq!(height, 384.0, "one screen");
+        let table_height = shown[1].model.row_data(1).unwrap().height;
+        assert_eq!(table_height, 23.0 + 2.0 * 36.0, "the table is drawn at its laid-out height");
         let chips = shown[0].model.row_data(0).unwrap();
         assert!(chips.chip_rows.row_count() > 1, "four chips don't fit one 153 px row");
         let table = shown[1].model.row_data(1).unwrap().table;
