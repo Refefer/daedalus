@@ -207,18 +207,31 @@ impl Endpointer {
         }
     }
 
+    /// Feeds a frame from just before listening opens: it can only become pre-roll. An answer
+    /// given as the assistant stops talking starts before the microphone opens, and without its
+    /// first sound a short one ("nope") is transcribed as nothing.
+    pub fn push_ahead(&mut self, frame: &[i16]) {
+        let preroll_samples = self.preroll_samples();
+        if let Phase::Waiting { preroll } = &mut self.phase {
+            preroll.extend(frame.iter().copied());
+            let excess = preroll.len().saturating_sub(preroll_samples);
+            preroll.drain(..excess);
+        }
+    }
+
+    fn preroll_samples(&self) -> usize {
+        (u64::from(self.config.preroll_ms) * u64::from(self.sample_rate) / 1000) as usize
+    }
+
     fn step(&mut self, frame: &[i16], speech: bool, sink: &mut dyn Sink, held: bool) -> Option<Endpoint> {
         let frame_ms = self.ms(frame.len());
-        let preroll_samples = (u64::from(self.config.preroll_ms) * u64::from(self.sample_rate) / 1000) as usize;
+        if !speech && !held && matches!(self.phase, Phase::Waiting { .. }) {
+            // Keep the pre-roll window.
+            self.push_ahead(frame);
+            return None;
+        }
         match &mut self.phase {
             Phase::Waiting { preroll } => {
-                if !speech && !held {
-                    // Keep the pre-roll window.
-                    preroll.extend(frame.iter().copied());
-                    let excess = preroll.len().saturating_sub(preroll_samples);
-                    preroll.drain(..excess);
-                    return None;
-                }
                 let (a, b) = preroll.as_slices();
                 let samples = a.len() + b.len() + frame.len();
                 let room = sink.take(a, false) && sink.take(b, false) && sink.take(frame, speech);
@@ -429,6 +442,25 @@ mod tests {
         assert_eq!(samples.len(), (2 + 4 + 3) * 20);
         assert_eq!(samples[0], 1);
         assert_eq!(samples[samples.len() - 1], 9);
+    }
+
+    #[test]
+    fn what_came_just_before_listening_is_the_preroll() {
+        // Speech from the first frame of listening: the frames from before it opened lead it,
+        // speech or not, and only the pre-roll's worth of them.
+        let mut e = endpointer();
+        for i in 0..5 {
+            e.push_ahead(&[100 + i; 20]);
+        }
+        let (events, samples) = run(&mut e, "SSSS...");
+        assert_eq!(events, ["start", "kept"]);
+        assert_eq!(samples.len(), (2 + 4 + 3) * 20);
+        assert_eq!((samples[0], samples[20], samples[40]), (103, 104, 0));
+        // Mid-utterance it changes nothing, and a reset forgets it.
+        let mut e = endpointer();
+        e.push_ahead(&[7; 20]);
+        e.reset();
+        assert_eq!(run(&mut e, "SSSS...").1.len(), (4 + 3) * 20);
     }
 
     #[test]

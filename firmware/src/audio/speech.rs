@@ -145,6 +145,9 @@ pub fn run(afe: &Afe) {
                 }
                 // Held while already talking: the utterance under way goes on as the held one.
                 (Capture::Listening, Capture::Held) => {}
+                // The answer is over: what the endpointer heard just before (as pre-roll only)
+                // is the start of a reply that came as it ended.
+                (Capture::Busy, Capture::Listening) => utterance = Utterance::default(),
                 _ => {
                     endpointer = new_endpointer();
                     // Listening stopped mid-utterance: it's dropped (and cleared from the card).
@@ -184,6 +187,8 @@ pub fn run(afe: &Afe) {
                 continue;
             } else {
                 log::info!("wake word");
+                // The word itself isn't part of the question.
+                endpointer.reset();
                 heard_wake_word();
                 agent::send(Request::Wake);
                 continue;
@@ -192,7 +197,11 @@ pub fn run(afe: &Afe) {
         let held = match mode {
             Capture::Listening => false,
             Capture::Held => true,
-            Capture::Off | Capture::Busy => continue,
+            Capture::Busy => {
+                endpointer.push_ahead(frame.audio);
+                continue;
+            }
+            Capture::Off => continue,
         };
         if level_sent.elapsed() >= LEVEL_EVERY {
             level_sent = Instant::now();

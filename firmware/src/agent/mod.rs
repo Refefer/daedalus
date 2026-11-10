@@ -782,6 +782,10 @@ impl Agent {
         if is_noise(&transcript) || cancelled() {
             log::info!("ignored: {transcript:?}");
             api.log("ignored", || json!({ "why": if cancelled() { "interrupted" } else { "noise" } }));
+            if !cancelled() {
+                // Otherwise it looks as if it's still listening to what was just said.
+                self.ui.send(UiEvent::Line { speaker: Speaker::Notice, text: "Didn't catch that. Say it again?".into() });
+            }
             return Outcome::default();
         }
         if follow_up && !self.meant_for_me(&transcript) {
