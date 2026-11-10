@@ -1,13 +1,15 @@
 //! The speech thread: fetches processed 16 kHz frames from the AFE, hands them to a running
-//! recording (`crate::capture::tap`), reports wake words to the agent, and while a conversation
-//! listens, finds utterances (`voice_core::audio::Endpointer`). An utterance goes to the memory
+//! recording (`crate::capture::tap`), reports wake words to the agent (unless they're off), and
+//! while a conversation listens, finds utterances (`voice_core::audio::Endpointer`); while the
+//! microphone button is held, everything heard is the utterance until it's let go. It goes to the memory
 //! card as it is spoken (`super::spool`), so it may be a monologue of up to ten minutes; without a
 //! card it is collected in memory, up to [`IN_MEMORY_MS`].
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use voice_core::audio::{EndpointConfig, Endpoint, Endpointer, MemorySink, Sink};
+use voice_core::audio::{EndpointConfig, Endpoint, Endpointer, MemorySink, Sink, VoiceStats};
+use voice_core::settings::WakeWord;
 use w7c_ui::{UiEvent, UiHandle};
 
 use super::afe::Afe;
@@ -70,14 +72,20 @@ impl Sink for Utterance {
 
 impl Utterance {
     /// The utterance ended: to the agent if it's worth keeping.
-    fn end(self, keep: bool) {
-        // Its level after the AFE: a faint or clipped utterance transcribes badly.
+    fn end(self, keep: bool, voice: VoiceStats) {
+        // Its level after the AFE: a faint or clipped utterance transcribes badly. Speech far
+        // below the voice (from across the room) counted as pause.
         let rms = (self.sum_squares / self.samples.max(1) as f64).sqrt();
         log::info!(
-            "utterance: {} ms, peak {} rms {rms:.0}, {} samples clipped{}",
+            "utterance: {} ms, peak {} rms {rms:.0}, {} samples clipped; voice {} ms at up to {}, \
+             quieter speech {} ms at up to {}{}",
             (self.samples as u64 * 1000 / u64::from(RATE)),
             self.peak,
             self.clipped,
+            voice.voice_ms,
+            voice.level,
+            voice.quiet_ms,
+            voice.loudest_quiet,
             if keep { "" } else { " (too little speech: dropped)" }
         );
         if keep {
@@ -123,9 +131,34 @@ pub fn run(afe: &Afe) {
             STAGES_ON.store(stages, Ordering::Relaxed);
         }
         if mode != last_mode {
-            endpointer = new_endpointer();
-            // Listening stopped mid-utterance: it's dropped (and cleared from the card).
-            utterance = Utterance::default();
+            let sent_held = super::take_sent_held();
+            match (last_mode, mode) {
+                // The button was let go: what was said while it was held is the question.
+                (Capture::Held, Capture::Busy) => {
+                    match endpointer.release() {
+                        Some(Endpoint::Ended { keep, voice }) => std::mem::take(&mut utterance).end(keep, voice),
+                        // Let go before a single frame: nothing was heard.
+                        _ => agent::send(Request::SpeechDiscarded),
+                    }
+                    endpointer = new_endpointer();
+                    utterance = Utterance::default();
+                }
+                // Held while already talking: the utterance under way goes on as the held one.
+                (Capture::Listening, Capture::Held) => {}
+                _ => {
+                    endpointer = new_endpointer();
+                    // Listening stopped mid-utterance: it's dropped (and cleared from the card).
+                    utterance = Utterance::default();
+                    // Held and let go between two frames: the agent is waiting to hear of it.
+                    if sent_held && mode == Capture::Busy {
+                        agent::send(Request::SpeechDiscarded);
+                    }
+                }
+            }
+            // The conversation closed: the spool's blocks aren't needed until the next one.
+            if mode == Capture::Off {
+                spool::release();
+            }
             last_mode = mode;
         }
 
@@ -142,29 +175,40 @@ pub fn run(afe: &Afe) {
             ring_free_min = 1.0;
         }
         crate::capture::tap(frame.audio, frame.speech && stages & STAGE_VAD != 0, mode != Capture::Off);
-        if frame.wake_word {
-            if crate::capture::ignores_wake_word() {
+        // While the button is held the frame is part of the question, wake word or not.
+        if frame.wake_word && mode != Capture::Held {
+            if crate::settings::current().assistant.wake_word == WakeWord::Off {
+                log::info!("wake word ignored: it's off (Settings → Sound)");
+            } else if crate::capture::ignores_wake_word() {
                 log::info!("wake word ignored while recording (Settings → Recording)");
                 continue;
+            } else {
+                log::info!("wake word");
+                heard_wake_word();
+                agent::send(Request::Wake);
+                continue;
             }
-            log::info!("wake word");
-            heard_wake_word();
-            agent::send(Request::Wake);
-            continue;
         }
-        if mode != Capture::Listening {
-            continue;
-        }
+        let held = match mode {
+            Capture::Listening => false,
+            Capture::Held => true,
+            Capture::Off | Capture::Busy => continue,
+        };
         if level_sent.elapsed() >= LEVEL_EVERY {
             level_sent = Instant::now();
             UiHandle.send(UiEvent::MicLevel(take_mic_level()));
         }
         // VAD needs AEC and VAD running; until the stage change lands, treat audio as silence.
         let speech = frame.speech && stages & STAGE_VAD != 0;
-        match endpointer.push(frame.audio, speech, &mut utterance) {
+        let event = if held {
+            endpointer.push_held(frame.audio, speech, &mut utterance)
+        } else {
+            endpointer.push(frame.audio, speech, &mut utterance)
+        };
+        match event {
             Some(Endpoint::SpeechStarted) => agent::send(Request::SpeechStarted),
-            Some(Endpoint::Ended { keep }) => {
-                std::mem::take(&mut utterance).end(keep);
+            Some(Endpoint::Ended { keep, voice }) => {
+                std::mem::take(&mut utterance).end(keep, voice);
                 if keep {
                     last_mode = Capture::Busy;
                 }

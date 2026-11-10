@@ -127,3 +127,34 @@ pub fn data_file(name: &str) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(name))
 }
+
+/// A buffer in DMA-capable internal RAM, freed on drop. Read the card into one: the SD driver then
+/// reads whole runs of sectors per transfer, where into PSRAM it reads one 512-byte sector at a
+/// time (about 4x slower).
+pub struct DmaBuffer {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl DmaBuffer {
+    pub fn new(len: usize) -> Result<Self> {
+        // SAFETY: plain allocation; checked for null.
+        let ptr = unsafe { sys::heap_caps_malloc(len, sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_INTERNAL) }.cast::<u8>();
+        if ptr.is_null() {
+            anyhow::bail!("no internal memory for a {len}-byte card buffer");
+        }
+        Ok(Self { ptr, len })
+    }
+
+    pub fn as_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` points to `len` bytes owned by this buffer.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for DmaBuffer {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `heap_caps_malloc` in `new`.
+        unsafe { sys::heap_caps_free(self.ptr.cast()) };
+    }
+}

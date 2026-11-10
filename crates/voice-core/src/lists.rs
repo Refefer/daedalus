@@ -195,6 +195,7 @@ impl Lists {
     pub fn add_entries(&mut self, name: &str, items: &[NewItem]) -> Result<(String, usize), String> {
         let index = self.create(name)?;
         let list = &mut self.lists[index];
+        let (had, next_id) = (list.items.len(), list.next_id);
         let mut added = 0;
         for item in items {
             let Some(text) = clean(&item.text, MAX_TEXT) else { continue };
@@ -202,7 +203,10 @@ impl Lists {
                 continue;
             }
             if list.items.len() >= MAX_ITEMS {
-                return Err(format!("\"{}\" is full ({MAX_ITEMS} items); {added} added", list.name));
+                // All or none: the caller is told one thing, and it's what was saved.
+                list.items.truncate(had);
+                list.next_id = next_id;
+                return Err(format!("\"{}\" has room for {} more (it holds {MAX_ITEMS}); none were added", list.name, MAX_ITEMS - had));
             }
             list.next_id += 1;
             list.items.push(Item { id: list.next_id, text, done: false, due: item.due, reminder: None });
@@ -428,8 +432,12 @@ mod tests {
             lists.create(&format!("list {i}")).unwrap();
         }
         assert!(lists.create("one more").is_err());
+        // More than fit: none are added, so what was said to be saved is what was saved.
         let many: Vec<String> = (0..MAX_ITEMS + 5).map(|i| format!("item {i}")).collect();
-        assert!(lists.add_items("list 0", &many).unwrap_err().contains("is full"));
+        assert!(lists.add_items("list 0", &many).unwrap_err().contains("none were added"));
+        assert!(lists.get("list 0").unwrap().items.is_empty());
+        lists.add_items("list 0", &many[..MAX_ITEMS]).unwrap();
+        assert!(lists.add_items("list 0", &many[MAX_ITEMS..]).is_err());
         assert_eq!(lists.get("list 0").unwrap().items.len(), MAX_ITEMS);
         assert!(lists.rename_list("list 1", "List 2").is_err(), "a name that's taken");
         assert_eq!(lists.rename_list("list 1", "Errands").unwrap(), "Errands");

@@ -2,7 +2,7 @@
 //! monologue) without needing a block of memory its size.
 //!
 //! The speech thread hands an utterance's samples to a [`SpoolSink`], which copies them into one
-//! of a few preallocated one-second blocks and never waits (as `crate::capture::tap` does): if
+//! of a few one-second blocks and never waits (as `crate::capture::tap` does): if
 //! the card falls behind and no block is free, the samples are counted as lost. The `spool`
 //! thread writes the blocks to [`PATH`] and cuts the utterance into pieces at pauses
 //! (`voice_core::audio::PieceCutter`): each piece goes to the agent as soon as the card has it,
@@ -32,7 +32,9 @@ use crate::task::{Stack, spawn};
 pub const PATH: &str = "/sdcard/w7c/utterance.wav";
 /// The longest utterance: then it ends, and is answered.
 pub const MAX_MS: u32 = 10 * 60 * 1000;
-/// Blocks in flight: the card may stall this many seconds before samples are lost.
+/// Blocks in flight: the card may stall this many seconds before samples are lost. Their memory
+/// (about 34 KB each) is taken when an utterance first needs them and given back when the
+/// conversation closes ([`release`]).
 const POOL: usize = 4;
 
 enum Msg {
@@ -75,6 +77,25 @@ pub fn init() -> Result<()> {
 /// Whether utterances go to the card.
 pub fn ready() -> bool {
     READY.load(Ordering::Relaxed) && sdcard::mounted()
+}
+
+/// Gives back the memory of the blocks waiting in the pool (called when a conversation closes;
+/// the next utterance takes it again). Only the speech thread takes blocks, so it calls this.
+pub fn release() {
+    let Some(channels) = CHANNELS.get() else { return };
+    let Ok(free) = channels.free.lock() else { return };
+    let mut released = 0;
+    while let Ok(mut block) = free.try_recv() {
+        block.samples = Vec::new();
+        block.frames = Vec::new();
+        // Back by way of the writer, which owns the pool's sending side.
+        if channels.writer.try_send(Msg::Block(u32::MAX, block)).is_ok() {
+            released += 1;
+        }
+    }
+    if released > 0 {
+        log::info!("spool: gave back {released} blocks' memory");
+    }
 }
 
 /// Empties the file of utterance `generation`: the agent has its transcript (or gave up on it).
@@ -133,6 +154,15 @@ impl Sink for SpoolSink {
         let Some(channels) = CHANNELS.get() else { return false };
         if self.current.is_none() {
             self.current = channels.free.lock().ok().and_then(|free| free.try_recv().ok());
+            // A block given back while idle gets its memory again; without it, the samples are
+            // lost and the empty block goes back to the pool by way of the writer.
+            if let Some(block) = self.current.as_mut()
+                && block.samples.capacity() < BLOCK_SAMPLES
+                && (block.samples.try_reserve_exact(BLOCK_SAMPLES + 1024).is_err() || block.frames.try_reserve_exact(64).is_err())
+                && let Some(empty) = self.current.take()
+            {
+                channels.writer.try_send(Msg::Block(self.generation, empty)).ok();
+            }
         }
         let Some(block) = self.current.as_mut() else {
             self.lost += samples.len();
@@ -183,8 +213,9 @@ struct Utterance {
 
 fn run(messages: &Receiver<Msg>, free: &SyncSender<Block>) {
     crate::alloc::prefer_psram();
+    // Without memory until an utterance needs it (`SpoolSink::take`).
     for _ in 0..POOL {
-        free.send(Block::new()).ok();
+        free.send(Block { samples: Vec::new(), frames: Vec::new() }).ok();
     }
     let mut file = match open() {
         Ok(file) => file,

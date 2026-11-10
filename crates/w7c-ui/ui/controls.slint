@@ -33,6 +33,45 @@ export component IconButton inherits Rectangle {
     }
 }
 
+// The microphone: press and hold to talk, or tap. It reports only the press and its release
+// (a release off the button too, since the touch area keeps the press); the controller tells
+// taps from holds. While held it turns red and grows a little.
+export component TalkButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> filled;
+    in property <bool> holding;
+    in property <length> size: 44px;
+    callback down();
+    callback up();
+
+    width: 52px;
+    height: 52px;
+    Rectangle {
+        width: root.holding ? root.size + 4px : root.size;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.holding ? Theme.danger : root.filled ? Theme.accent : (touch.pressed ? Theme.surface-high : transparent);
+        Image {
+            source: root.icon;
+            colorize: root.holding || root.filled ? Theme.on-accent : Theme.text;
+            width: 24px;
+            height: 24px;
+        }
+    }
+
+    touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.down();
+            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                root.up();
+            } else if event.kind == PointerEventKind.cancel {
+                root.up();
+            }
+        }
+    }
+}
+
 export component Button inherits Rectangle {
     in property <string> text;
     in property <bool> primary: true;

@@ -7,6 +7,13 @@ use super::style::Color;
 use super::{MAX_CHART_POINTS, WidgetId};
 
 pub const MAX_SERIES: usize = 5;
+/// The largest value (either sign) a chart plots: far past anything shown, and small enough that
+/// the axis arithmetic stays finite.
+const MAX_VALUE: f32 = 1e15;
+
+fn plottable(v: f32) -> bool {
+    v.is_finite() && v.abs() <= MAX_VALUE
+}
 /// Bytes per x label and per series name.
 pub const MAX_LABEL: usize = 24;
 
@@ -136,8 +143,8 @@ impl TryFrom<RawChart> for Chart {
             if s.points.len() != count {
                 return Err(format!("{at}: every series needs the same number of points ({count})"));
             }
-            if s.points.iter().any(|p| !p.is_finite()) {
-                return Err(format!("{at}: must all be numbers"));
+            if s.points.iter().any(|&p| !plottable(p)) {
+                return Err(format!("{at}: must all be numbers (within ±{MAX_VALUE:e})"));
             }
             if s.name.as_ref().is_some_and(|n| n.len() > MAX_LABEL) {
                 return Err(format!("series[{i}].name: at most {MAX_LABEL} bytes"));
@@ -150,8 +157,8 @@ impl TryFrom<RawChart> for Chart {
             return Err(format!("labels[{i}]: at most {MAX_LABEL} bytes"));
         }
         for (name, v) in [("y_min", raw.y_min), ("y_max", raw.y_max)] {
-            if v.is_some_and(|v| !v.is_finite()) {
-                return Err(format!("{name}: must be a number"));
+            if v.is_some_and(|v| !plottable(v)) {
+                return Err(format!("{name}: must be a number (within ±{MAX_VALUE:e})"));
             }
         }
         if let (Some(lo), Some(hi)) = (raw.y_min, raw.y_max)
@@ -344,12 +351,19 @@ fn nice_range_in(lo: f32, hi: f32, include_zero: bool, y_min: Option<f32>, y_max
         hi = m;
     }
     if hi <= lo {
-        let pad = if lo == 0.0 { 1.0 } else { lo.abs() * 0.1 };
-        (lo, hi) = (lo - pad, lo + pad);
+        // Flat data, or a limit on the wrong side of it: a range around the limit that was given
+        // (it's the axis's end, whatever the data), else around the data.
+        let pad = |v: f32| if v == 0.0 { 1.0 } else { v.abs() * 0.1 };
+        (lo, hi) = match (y_min, y_max) {
+            (Some(m), _) => (m, m + pad(m)),
+            (None, Some(m)) => (m - pad(m), m),
+            (None, None) => (lo - pad(lo), lo + pad(lo)),
+        };
     }
     let step = nice_step((hi - lo) / steps);
     let min = y_min.unwrap_or((lo / step).floor() * step);
-    let max = y_max.unwrap_or((hi / step).ceil() * step);
+    // (A top limit at or under the bottom one can't be the top.)
+    let max = y_max.filter(|&m| m > min).unwrap_or((hi / step).ceil() * step);
     (min, max, step)
 }
 
@@ -419,7 +433,9 @@ impl Chart {
             .map(|(i, text)| {
                 // The box is the label's whole slot (so it never elides needlessly); only the text
                 // in its middle must stay on the card.
-                let centre = xs[i].clamp(widest / 2.0 - axis_width as f32, w + CARD_PADDING - widest / 2.0);
+                // (Not `clamp`: a label wider than a narrow card has no such range, and stays
+                // inside the right edge.)
+                let centre = xs[i].max(widest / 2.0 - axis_width as f32).min(w + CARD_PADDING - widest / 2.0);
                 (centre - box_width / 2.0, box_width, text.clone())
             })
             .collect();
@@ -474,6 +490,12 @@ mod tests {
         assert_eq!(nice_range(-3.0, 2.0, true, None, None), (-4.0, 2.0, 2.0));
         assert_eq!(nice_range(5.0, 5.0, false, None, None), (4.5, 5.5, 0.5));
         assert_eq!(nice_range(46.0, 75.0, false, Some(30.0), Some(90.0)), (30.0, 90.0, 20.0));
+        // A limit on the far side of the data still gives a range with some height.
+        for (y_min, y_max) in [(None, Some(30.0)), (Some(90.0), None), (Some(50.0), Some(50.0))] {
+            let (lo, hi, step) = nice_range(46.0, 75.0, false, y_min, y_max);
+            assert!(lo < hi && step > 0.0, "{y_min:?} {y_max:?}: {lo} {hi} {step}");
+        }
+        assert!(plottable(1e15) && !plottable(1e16) && !plottable(f32::NAN) && !plottable(f32::INFINITY));
         assert_eq!(number_text(-0.0, 0, "°"), "0°");
         assert_eq!(number_text(2.5, 1, "%"), "2.5%");
     }

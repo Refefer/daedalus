@@ -91,6 +91,7 @@ C interface (`firmware/components/w7c_js`, wrapped by `firmware/src/live/js.rs`)
   the standard JavaScript library is there, but no files, timers, sockets or modules;
 - its memory comes from PSRAM, with a limit (1 MB), and its stack is limited;
 - it is stopped once its time budget is spent; time spent waiting in host calls doesn't count;
+- a run makes at most 40 calls out (pages, JSON, tools, the model): the next one is an error;
 - errors come back with the line and column (`ReferenceError: x is not defined\n    at render
   (<program>:3:12)`), so the assistant can fix its own program.
 

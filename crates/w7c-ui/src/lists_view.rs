@@ -4,6 +4,7 @@
 use voice_core::display_text::sanitize;
 use voice_core::lists::{Item, Lists};
 use voice_core::reminders::LocalDate;
+use voice_core::settings::WakeWord;
 
 use crate::events::{LiveRow, ReminderRow};
 use crate::{ListRow, ListSection, LiveEntry, ReminderEntry};
@@ -59,6 +60,21 @@ fn item_row(it: &Item, today: Option<LocalDate>) -> ListRow {
     ListRow { id: it.id as i32, text: text(&it.text), done: it.done, due: due.into(), overdue }
 }
 
+/// How to ask the assistant for `request`, mid-sentence: by the wake word, or with the button.
+fn ask(wake: WakeWord, request: &str) -> String {
+    match wake {
+        WakeWord::On => format!("say \"Computer, {request}\""),
+        WakeWord::Off => format!("hold the microphone and say \"{request}\""),
+    }
+}
+
+/// [`ask`] starting a sentence.
+fn ask_first(wake: WakeWord, request: &str) -> String {
+    let ask = ask(wake, request);
+    let mut chars = ask.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
 pub fn render(
     lists: &Lists,
     reminders: &[ReminderRow],
@@ -66,6 +82,7 @@ pub fn render(
     shown: &mut Section,
     available: bool,
     today: Option<LocalDate>,
+    wake: WakeWord,
 ) -> Rendered {
     let mut sections: Vec<ListSection> = lists
         .iter()
@@ -122,12 +139,12 @@ pub fn render(
         .collect();
     let message = match &*shown {
         _ if !available => "Lists, reminders and live programs are kept on the memory card, and there isn't one.".to_owned(),
-        Section::Reminders if rows.is_empty() => "No reminders. Say \"Computer, remind me Monday at 9 to call Jessie\".".to_owned(),
+        Section::Reminders if rows.is_empty() => format!("No reminders. {}.", ask_first(wake, "remind me Monday at 9 to call Jessie")),
         Section::Live if programs.is_empty() => {
-            "No live programs. Say \"Computer, keep today's calendar on the screen\".".to_owned()
+            format!("No live programs. {}.", ask_first(wake, "keep today's calendar on the screen"))
         }
         Section::Reminders | Section::Live => String::new(),
-        _ if lists.is_empty() => "No lists yet. Tap New list, or say \"Computer, add milk to my groceries list\".".to_owned(),
+        _ if lists.is_empty() => format!("No lists yet. Tap New list, or {}.", ask(wake, "add milk to my groceries list")),
         _ if items.is_empty() => "This list is empty. Tap Add item to say one, or hold it to type.".to_owned(),
         _ => String::new(),
     };
@@ -153,10 +170,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_hints_follow_the_wake_word() {
+        let lists = Lists::default();
+        let on = render(&lists, &[], &[], &mut Section::Reminders, true, None, WakeWord::On).message;
+        assert_eq!(on, "No reminders. Say \"Computer, remind me Monday at 9 to call Jessie\".");
+        let off = render(&lists, &[], &[], &mut Section::Reminders, true, None, WakeWord::Off).message;
+        assert_eq!(off, "No reminders. Hold the microphone and say \"remind me Monday at 9 to call Jessie\".");
+    }
+
+    #[test]
     fn picks_a_list_the_reminders_or_the_live_programs() {
         let mut lists = Lists::default();
         let mut shown = Section::First;
-        let r = render(&lists, &[], &[], &mut shown, true, None);
+        let r = render(&lists, &[], &[], &mut shown, true, None, WakeWord::On);
         assert_eq!((r.kind, &shown), (1, &Section::Reminders), "no lists: the reminders");
         assert_eq!(r.sections.len(), 2);
         assert!(r.message.starts_with("No reminders"));
@@ -165,35 +191,35 @@ mod tests {
         lists.add_items("To-do", &["call Jessie".into()]).unwrap();
         lists.set_done("groceries", "eggs", true).unwrap();
         let mut shown = Section::List("todo".into());
-        let r = render(&lists, &[], &[], &mut shown, true, None);
+        let r = render(&lists, &[], &[], &mut shown, true, None, WakeWord::On);
         assert_eq!((r.selected, &shown), (1, &Section::List("To-do".into())));
         assert_eq!(r.items.len(), 1);
         assert_eq!(r.sections[0].detail, "1 to do");
         lists.delete_list("to-do").unwrap();
-        let r = render(&lists, &[], &[], &mut shown, true, None);
+        let r = render(&lists, &[], &[], &mut shown, true, None, WakeWord::On);
         assert_eq!((r.selected, &shown), (0, &Section::List("Groceries".into())), "gone: the first list");
         assert!(r.items[1].done);
 
         let row = ReminderRow { id: 7, label: "Call Jessie".into(), when: "Monday".into() };
         let mut shown = section_at(&lists, 1);
-        let r = render(&lists, &[row], &[], &mut shown, true, None);
+        let r = render(&lists, &[row], &[], &mut shown, true, None, WakeWord::On);
         assert_eq!((r.kind, r.selected, r.reminders[0].id), (1, 1, 7));
         assert!(r.message.is_empty());
 
         let live = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: true };
         let mut shown = section_at(&lists, 2);
-        let r = render(&lists, &[], &[live], &mut shown, true, None);
+        let r = render(&lists, &[], &[live], &mut shown, true, None, WakeWord::On);
         assert_eq!((r.kind, r.selected, r.live.len()), (2, 2, 1));
         assert_eq!(r.sections[2].detail, "1 need attention");
         let paused = LiveRow { id: "clock".into(), name: "Clock".into(), detail: "Every 1 min".into(), enabled: false, failing: false };
         let fine = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: false };
-        let r = render(&lists, &[], &[paused.clone()], &mut Section::Live, true, None);
+        let r = render(&lists, &[], &[paused.clone()], &mut Section::Live, true, None, WakeWord::On);
         assert_eq!(r.sections[2].detail, "1 paused");
-        let r = render(&lists, &[], &[paused, fine], &mut Section::Live, true, None);
+        let r = render(&lists, &[], &[paused, fine], &mut Section::Live, true, None, WakeWord::On);
         assert_eq!(r.sections[2].detail, "1 running, 1 paused");
-        let r = render(&lists, &[], &[], &mut Section::Live, true, None);
+        let r = render(&lists, &[], &[], &mut Section::Live, true, None, WakeWord::On);
         assert!(r.message.starts_with("No live programs"));
-        assert!(render(&lists, &[], &[], &mut Section::First, false, None).message.contains("memory card"));
+        assert!(render(&lists, &[], &[], &mut Section::First, false, None, WakeWord::On).message.contains("memory card"));
     }
 
     #[test]
@@ -207,10 +233,10 @@ mod tests {
         ];
         lists.add_entries("To-do", &items).unwrap();
         let mut shown = Section::First;
-        let r = render(&lists, &[], &[], &mut shown, true, day("2026-11-02"));
+        let r = render(&lists, &[], &[], &mut shown, true, day("2026-11-02"), WakeWord::On);
         let due: Vec<(String, bool)> = r.items.iter().map(|i| (i.due.to_string(), i.overdue)).collect();
         assert_eq!(due, vec![("due Fri Nov 6".into(), false), ("due Fri Oct 30".into(), true), (String::new(), false)]);
-        let r = render(&lists, &[], &[], &mut shown, true, None);
+        let r = render(&lists, &[], &[], &mut shown, true, None, WakeWord::On);
         assert_eq!(r.items[0].due, "due 2026-11-06", "before the clock is set");
     }
 }

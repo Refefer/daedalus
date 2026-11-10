@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use slint::{Color as SlintColor, ModelRc, SharedString, VecModel};
+use slint::{Color as SlintColor, Model, ModelRc, SharedString, VecModel};
 use voice_core::display_text::sanitize;
 use voice_core::scene::layout::{self, WidgetBox};
 use voice_core::scene::{
@@ -22,6 +22,8 @@ pub struct Shown {
     pub model: Rc<VecModel<WidgetData>>,
     pub card: usize,
     pub widget: usize,
+    /// A chart's content width and plot height, for drawing its plot ([`plot_charts`]).
+    pub plot: Option<(u32, u32)>,
 }
 
 /// How colours are drawn: whether custom colours are allowed, and the theme's colours for
@@ -70,7 +72,8 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 
 /// Builds the cards for `scene`, at their slots on the grid, and the grid's height. `now_s` is
 /// the canvas clock (for countdown deadlines); every widget is appended to `shown` in scene
-/// order, so its position is its callback index.
+/// order, so its position is its callback index. Charts come without their plots, which
+/// [`plot_charts`] draws once these cards are on screen (and the previous scene's plots freed).
 pub fn cards(scene: &Scene, now_s: i32, shown: &mut Vec<Shown>, style: &Style) -> (ModelRc<CardData>, f32) {
     shown.clear();
     let layout = scene.layout();
@@ -84,7 +87,11 @@ pub fn cards(scene: &Scene, now_s: i32, shown: &mut Vec<Shown>, style: &Style) -
                 let mut data = widget_data(widget, now_s, placed.span, size, style);
                 data.index = shown.len() as i32;
                 model.push(data);
-                shown.push(Shown { model: model.clone(), card: placed.card, widget: w });
+                let plot = match widget {
+                    Widget::Chart(c) => Some((content_width(placed.span), size.plot.unwrap_or_else(|| c.height.pixels()))),
+                    _ => None,
+                };
+                shown.push(Shown { model: model.clone(), card: placed.card, widget: w, plot });
             }
             let rect = placed.rect();
             CardData {
@@ -109,14 +116,14 @@ pub fn probe_data(widget: &Widget, span: u8) -> WidgetData {
         Widget::Chart(c) => Some(c.height.pixels()),
         _ => None,
     };
-    widget_data(widget, 0, span, &WidgetBox { height: 0, plot, big_clock: span >= 2 }, &Style::default())
+    widget_data(widget, 0, span, &WidgetBox { height: 0, plot }, &Style::default())
 }
 
 use layout::figure_size;
 
 fn widget_data(widget: &Widget, now_s: i32, span: u8, size: &WidgetBox, style: &Style) -> WidgetData {
     let width = content_width(span);
-    let mut d = WidgetData { wide: size.big_clock, height: size.height as f32, tone: -2, ..WidgetData::default() };
+    let mut d = WidgetData { height: size.height as f32, tone: -2, ..WidgetData::default() };
     match widget {
         Widget::Clock { date, .. } => {
             d.kind = WidgetKind::Clock;
@@ -148,7 +155,7 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, size: &WidgetBox, style: &
             d.align = align(*a);
             (d.tone, d.custom) = style.tone(*color);
             if let Some(points) = points {
-                d.spark = chart::sparkline(points, width, 28, style.rgb(*color, Tone::Accent));
+                d.spark = chart::sparkline(points, width, 28, style.rgb(*color, Tone::Accent), style.palette.surface);
                 d.has_spark = true;
             }
         }
@@ -274,7 +281,7 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, size: &WidgetBox, style: &
             d.value_text = voice_core::scene::number_text(*value, usize::from(value.fract() != 0.0), "").into();
             d.part_size = figure_size(&d.value_text, size as f32 - 2.0 * 22.0).min(32.0);
             let fraction = (value - min) / (max - min);
-            d.image = chart::gauge(fraction, size, style.rgb(*color, Tone::Accent), style.palette.track);
+            d.image = chart::gauge(fraction, size, style.rgb(*color, Tone::Accent), style.palette.track, style.palette.surface);
         }
         Widget::Chips { chips, .. } => {
             d.kind = WidgetKind::Chips;
@@ -307,16 +314,116 @@ fn icon_index(name: IconName) -> i32 {
     IconName::ALL.iter().position(|&n| n == name).unwrap_or(0) as i32
 }
 
-/// The plot's images and the text around it.
+/// Each series' colour.
+fn series_colors(c: &Chart, style: &Style) -> Vec<[u8; 3]> {
+    c.series.iter().enumerate().map(|(i, s)| style.palette.series(i, s.color.map(|c| c.resolve(style.custom_colors)))).collect()
+}
+
+/// Draws the plots of the charts in `shown` (from [`cards`] for `scene`) that aren't drawn yet.
+/// A plot is an image of up to half a megabyte, so it's drawn after the cards are on screen: by
+/// then the plots of the scene they replaced are freed. One there isn't the memory for says so
+/// instead, and is tried again by the next call. Whether every plot is drawn.
+pub fn plot_charts(scene: &Scene, shown: &[Shown], style: &Style) -> bool {
+    let mut all = true;
+    for s in shown {
+        let (Some((width, plot)), Some(Widget::Chart(c))) = (s.plot, scene.cards().get(s.card).and_then(|card| card.widgets.get(s.widget)))
+        else {
+            continue;
+        };
+        let Some(mut data) = s.model.row_data(s.widget) else { continue };
+        if data.chart.strips.row_count() > 0 {
+            continue;
+        }
+        let geometry = c.geometry_sized(width, plot);
+        match chart::plot(c, &geometry, &series_colors(c, style), &style.palette) {
+            Some(strips) => {
+                data.chart.strips = model(strips);
+                data.chart.note = Default::default();
+            }
+            None if data.chart.note.is_empty() => {
+                log::warn!("not enough memory for a {} x {} chart; trying again each second", geometry.plot_width, geometry.height);
+                data.chart.note = "Not enough memory to draw this chart".into();
+            }
+            None => {
+                all = false;
+                continue;
+            }
+        }
+        all &= data.chart.note.is_empty();
+        s.model.set_row_data(s.widget, data);
+    }
+    all
+}
+
+/// When a countdown on the canvas ends. Kept across redraws (a live card refreshing, the theme
+/// changing), so a countdown runs from when its scene arrived, not from the latest redraw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountdownEnd {
+    label: Option<String>,
+    seconds: u32,
+    end_s: i32,
+}
+
+/// Ends remembered at most (the oldest are forgotten, and such a countdown starts again).
+const MAX_COUNTDOWN_ENDS: usize = 32;
+
+fn countdowns(scene: &Scene) -> impl Iterator<Item = (&Option<String>, u32)> {
+    scene.cards().iter().flat_map(|c| &c.widgets).filter_map(|w| match w {
+        Widget::Countdown { label, seconds, .. } => Some((label, *seconds)),
+        _ => None,
+    })
+}
+
+/// A scene arrived: its countdowns start now, whatever ran before under the same label.
+pub fn restart_countdowns(arrived: &Scene, ends: &mut Vec<CountdownEnd>) {
+    ends.retain(|e| !countdowns(arrived).any(|(label, seconds)| *label == e.label && seconds == e.seconds));
+}
+
+/// Gives the countdowns in `shown` (just built by [`cards`] to end `seconds` from `now_s`) the
+/// ends they already had, and remembers the new ones'.
+pub fn anchor_countdowns(scene: &Scene, shown: &[Shown], now_s: i32, ends: &mut Vec<CountdownEnd>) {
+    for s in shown {
+        let Some(Widget::Countdown { label, seconds, .. }) = scene.cards().get(s.card).and_then(|c| c.widgets.get(s.widget)) else {
+            continue;
+        };
+        match ends.iter().find(|e| e.label == *label && e.seconds == *seconds) {
+            Some(known) => {
+                if let Some(mut data) = s.model.row_data(s.widget) {
+                    data.end_s = known.end_s;
+                    s.model.set_row_data(s.widget, data);
+                }
+            }
+            None => {
+                let seconds_i = i32::try_from(*seconds).unwrap_or(i32::MAX);
+                ends.push(CountdownEnd { label: label.clone(), seconds: *seconds, end_s: now_s.saturating_add(seconds_i) });
+            }
+        }
+    }
+    if ends.len() > MAX_COUNTDOWN_ENDS {
+        ends.drain(..ends.len() - MAX_COUNTDOWN_ENDS);
+    }
+}
+
+/// Frees the plots of the charts in `shown` (half a megabyte each, at most) while they can't be
+/// seen: [`plot_charts`] draws them again. Whether there were any.
+pub fn drop_plots(shown: &[Shown]) -> bool {
+    let mut dropped = false;
+    for s in shown.iter().filter(|s| s.plot.is_some()) {
+        if let Some(mut data) = s.model.row_data(s.widget)
+            && data.chart.strips.row_count() > 0
+        {
+            data.chart.strips = model(Vec::new());
+            s.model.set_row_data(s.widget, data);
+            dropped = true;
+        }
+    }
+    dropped
+}
+
+/// The text around the plot; the plot itself is drawn by [`plot_charts`].
 fn chart_data(c: &Chart, width: u32, plot: u32, style: &Style) -> ChartData {
     let geometry = c.geometry_sized(width, plot);
-    let colors: Vec<[u8; 3]> = c
-        .series
-        .iter()
-        .enumerate()
-        .map(|(i, s)| style.palette.series(i, s.color.map(|c| c.resolve(style.custom_colors))))
-        .collect();
-    let strips = chart::plot(c, &geometry, &colors, &style.palette);
+    let colors = series_colors(c, style);
     let legend = layout::legend_rows(c, width)
         .into_iter()
         .map(|row| {
@@ -337,8 +444,9 @@ fn chart_data(c: &Chart, width: u32, plot: u32, style: &Style) -> ChartData {
         labels: model(geometry.labels.iter().map(|(x, w, t)| XLabelData { x: *x, width: *w, text: text(t) }).collect()),
         values: model(geometry.values.iter().map(|(x, y, t)| ValueLabelData { x: *x, y: *y, text: t.as_str().into() }).collect()),
         legend: model(legend),
-        strips: model(strips),
+        strips: model(Vec::new()),
         strip_height: chart::plot_rows(geometry.plot_width) as f32,
+        note: Default::default(),
     };
     data
 }
@@ -381,8 +489,6 @@ fn table_data(table: &Table, width: u32) -> TableData {
 
 #[cfg(test)]
 mod tests {
-    use slint::Model;
-
     use super::*;
 
     #[test]
@@ -413,5 +519,22 @@ mod tests {
         let table = shown[1].model.row_data(1).unwrap().table;
         assert_eq!(table.columns.row_data(1).unwrap().align, 2, "figures align to the end");
         assert!(table.header);
+    }
+
+    #[test]
+    fn a_countdown_keeps_its_end_across_redraws() {
+        let scene = Scene::parse(r#"{"cards":[{"widgets":[{"type":"countdown","label":"Tea","seconds":300}]}]}"#).unwrap();
+        let end_shown = |now_s: i32, ends: &mut Vec<CountdownEnd>| {
+            let mut shown = Vec::new();
+            cards(&scene, now_s, &mut shown, &Style::default());
+            anchor_countdowns(&scene, &shown, now_s, ends);
+            shown[0].model.row_data(0).unwrap().end_s
+        };
+        let mut ends = Vec::new();
+        assert_eq!(end_shown(100, &mut ends), 400);
+        assert_eq!(end_shown(160, &mut ends), 400, "redrawn a minute later: the same end");
+        // The scene is sent again: the countdown starts again.
+        restart_countdowns(&scene, &mut ends);
+        assert_eq!(end_shown(160, &mut ends), 460);
     }
 }

@@ -3,7 +3,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Clock } from "canvas.slint";
-import { IconButton } from "controls.slint";
+import { IconButton, TalkButton } from "controls.slint";
 import { ListView } from "std-widgets.slint";
 
 export enum AssistantState { idle, listening, thinking, speaking, error }
@@ -58,7 +58,14 @@ export global Status {
     in property <bool> scene-shown;
     callback go-home();
     callback open-settings();
-    callback talk();
+    // The microphone pressed (`active`: the assistant is listening, thinking or speaking, so a tap
+    // stops it) and let go; the controller tells taps from holds.
+    callback talk-down(bool);
+    callback talk-up();
+    // The talk button is held: everything heard is the question until it's let go.
+    in property <bool> holding;
+    // What to say or do to ask something (depends on the wake word setting).
+    in property <string> idle-hint: "Say \"Computer\" or hold the microphone";
     callback interrupt();
 }
 
@@ -398,19 +405,15 @@ export component ConversationLine inherits Rectangle {
 
         VerticalLayout {
             alignment: center;
-            IconButton {
-                icon: root.active ? Icons.stop : Icons.mic;
+            TalkButton {
+                icon: root.active && !Status.holding ? Icons.stop : Icons.mic;
                 filled: !root.active;
-                tint: Theme.text;
-                size: 44px;
-                width: 52px;
-                height: 52px;
-                clicked => {
-                    if root.active {
-                        Status.interrupt();
-                    } else {
-                        Status.talk();
-                    }
+                holding: Status.holding;
+                down => {
+                    Status.talk-down(root.active);
+                }
+                up => {
+                    Status.talk-up();
                 }
             }
         }
@@ -473,7 +476,7 @@ export component TranscriptSheet inherits Rectangle {
         }
 
         if root.entries.length == 0: Text {
-            text: "Nothing said yet. Say \"Computer\" or tap the microphone.";
+            text: "Nothing said yet. " + Status.idle-hint + ".";
             font-size: 18px;
             color: Theme.text-dim;
             horizontal-alignment: center;

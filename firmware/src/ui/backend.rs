@@ -8,7 +8,7 @@ use voice_core::capture::SessionKind;
 use voice_core::web::RecordingId;
 use esp_idf_svc::hal::cpu::Core;
 use w7c_ui::{
-    Backend, CaptureKind, Change, Dictation, ListAction, LocalTime, NotesAction, ScreenPower, Speaker, UiEvent, UiHandle, WidgetInput,
+    Backend, CaptureKind, Change, Dictation, ListAction, LocalTime, NotesAction, ScreenPower, Speaker, Talk, UiEvent, UiHandle, WidgetInput,
 };
 
 use crate::agent::{self, Request};
@@ -75,6 +75,8 @@ impl Backend for FirmwareBackend {
             | Change::SleepAfter
             | Change::NightMode
             | Change::NightScreen
+            | Change::WakeWord
+            | Change::AfterAnswer
             | Change::HourFormat
             | Change::ForgetNetwork(_)
             | Change::WebEnabled => {}
@@ -88,6 +90,8 @@ impl Backend for FirmwareBackend {
             Change::SleepAfter => stored.display.sleep_after = settings.display.sleep_after,
             Change::NightMode => stored.display.night.enabled = settings.display.night.enabled,
             Change::NightScreen => stored.display.night.screen = settings.display.night.screen,
+            Change::WakeWord => stored.assistant.wake_word = settings.assistant.wake_word,
+            Change::AfterAnswer => stored.assistant.after_answer = settings.assistant.after_answer,
             Change::TimeZone => stored.time.tz = settings.time.tz.clone(),
             Change::HourFormat => stored.time.clock_24h = settings.time.clock_24h,
             Change::ForgetNetwork(ssid) => {
@@ -230,8 +234,8 @@ impl Backend for FirmwareBackend {
         crate::net::cancel_setup();
     }
 
-    fn talk(&self) {
-        agent::send(Request::Talk);
+    fn talk(&self, talk: Talk) {
+        agent::send(Request::Talk(talk));
     }
 
     fn interrupt(&self) {

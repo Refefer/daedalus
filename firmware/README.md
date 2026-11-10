@@ -13,7 +13,7 @@ firmware in `../xiaozhi-esp32` stays as a fallback.
 | Path | What |
 |---|---|
 | `src/board/` | I2C bus, CH32V003 IO expander (backlight PWM, resets, SD chip select), RGB panel with triple buffering, GT911 touch, ES7210/ES8389 codecs, microSD, bq27220 battery gauge |
-| `src/audio/` | Capture (×3 mic gain, 24→16 kHz) → esp-sr AFE (WakeNet "Computer", VAD, AEC) → endpointing (`speech.rs`), requests buffered on the card (`spool.rs`); the `Player` (bounded queue, sentence markers, flush) |
+| `src/audio/` | Capture (×3 mic gain, 24→16 kHz) → esp-sr AFE (WakeNet "Computer", VAD, AEC) → endpointing (`speech.rs`; `Capture::Held` while the microphone button is held), requests buffered on the card (`spool.rs`); the `Player` (bounded queue, sentence markers, flush) |
 | `src/agent/` | The conversation agent: session, turns (transcribe → streamed chat with tools → sentence-by-sentence speech), native tools (`tools.rs`), the OpenAI-compatible API (`api.rs`) over a small HTTP/1.1 client (`http.rs`) |
 | `src/timers.rs` | Countdown timers set by the agent |
 | `src/capture/` | Recording to the memory card (the audio tap, the recorder thread, the recordings folder) and the note taker (`notes.rs`) |
@@ -112,7 +112,8 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Canvas:** the home scene (a clock until the agent pins something else) or whatever the agent
   shows.
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the
-  microphone, then talk; the assistant answers out loud, sentence by sentence, and listens for a
+  microphone, then talk, or hold the microphone while you talk and let go to send (pauses don't
+  end a held question; it turns red while held). The assistant answers out loud, sentence by sentence, and listens for a
   follow-up (30 s). Say "Computer" again or tap the stop button to interrupt; "goodbye" ends the
   conversation. Swipe up for the whole transcript. A follow-up comes without the wake word, so a
   quick yes/no request (about 0.2 s) first asks the model whether it was meant for the assistant;
@@ -227,12 +228,24 @@ speak the text for its own microphone to hear, which tests recordings and the no
   model chooses can never skip that. Settings stored by older firmware
   (version 2) become provider `default` and models `chat`, `checks`, `speech-to-text` and
   `text-to-speech`, sending the same requests as before.
+- **Wake word and button:** `assistant.wake_word` (Settings → Sound, or the web page) turns
+  "Computer" off, so only the microphone button starts a question; `assistant.after_answer` set to
+  `wait` stops hands-free follow-ups, so after an answer the microphone stays closed until the wake
+  word or button (the conversation is still remembered for 10 minutes). Both off, the device only
+  hears a question while the button is held or after it's tapped. The button: pressed while idle,
+  listening starts at once (`Capture::Held`, no chime) and letting go sends it; let go within
+  0.4 s it was a tap, which listens until a pause as before. While the assistant listens, thinks
+  or speaks, a tap stops it and a press held past 0.4 s stops it and takes the new question
+  (`w7c_ui::Talk`; the UI tells taps from holds, the agent and speech thread act on them).
 - **Conversations:** after an answer the device listens for a follow-up without the wake word
   until `assistant.listen_for` seconds pass without speech (default 20; it then says so on screen,
   and out loud with `say_idle`), the user says goodbye, or a check finds the speech wasn't meant
   for it. `follow_ups` can also cap the questions in a row (unset: no cap). What you say ends
   after a pause of `assistant.end_pause_ms` (300–5000, default 1500; it was a fixed 600, which
-  cut people off while they thought mid-sentence), read each time listening starts. The quiet
+  cut people off while they thought mid-sentence), read each time listening starts. Speech more
+  than 18 dB below the speaker's voice (which falls off slowly from its peaks) counts as pause, so
+  sound from across the room doesn't hold the microphone open; the log's `utterance:` line says
+  how much speech was heard at the voice's level and how much was quieter. The quiet
   wait doesn't run while someone is speaking (it used to count from the start of speech, so talking
   for 20 s ended the conversation and lost what was said).
 - **Long requests:** what you say goes to the memory card as you say it
@@ -242,6 +255,9 @@ speak the text for its own microphone to hear, which tests recordings and the no
   stop. A piece that fails is tried again at the end; if some never transcribe, the rest is
   answered and the screen says part couldn't be heard. The file is emptied once the transcript is
   made. Without a card (or after writing to it failed) a request is held in memory, up to 30 s.
+  Pieces are read back from a sector boundary into internal RAM (`sdcard::DmaBuffer`), where the
+  SD driver reads runs of sectors at once; the log's `speech to text:` line times the read, the
+  upload and the answer.
 - **Settings page** (web, Settings tab): Assistant (the models it uses, then the conversation
   settings), Providers, Language models, Speech-to-text models, Text-to-speech models, then the
   rest. The page draws it from the schema (`settings_web.rs`: `Kind::Group` is a heading over
@@ -382,12 +398,20 @@ Carried over from the xiaozhi board code and confirmed here:
 - Internal RAM: the UI, agent and network tasks allocate from PSRAM (`alloc.rs`). Before that,
   one card of widgets cost ~14 KB of internal RAM and 100 transcript entries ~28 KB; now about
   80 KB stays free during conversations, with no change in render speed.
-- Code and read-only data execute from PSRAM, so the embedded fonts (six sizes, Latin-1) cost
-  about 2 MB of PSRAM as well as flash.
+- Code and read-only data execute from PSRAM: the whole firmware image is copied there at boot,
+  so of the 16 MiB, what the image doesn't take is the heap (an 11.4 MB image left 5.4 MB). Every
+  byte of firmware is a byte of PSRAM. The embedded fonts are most of the read-only data: every
+  character at every size, in both weights. A 112 px size for the home screen's big clock took
+  1.7 MB of it (more than was free after a day); the clock is now 48 px, the largest size there
+  is. `GET /api/memory` shows what Rust holds (by allocation size, and each task's allocations
+  less its frees) and the heap in use in each region; the rest is C's (speech models, frame
+  buffers, TLS, Wi-Fi).
 - Recording: the speech thread copies each AFE frame into one of ten preallocated one-second
   blocks and never waits; if the card stalls longer than that, audio is dropped and counted
   (`dropped_ms`). The WAV header and `meta.json` are rewritten and synced every 10 s. Requests to
-  the assistant go to the card the same way, through four blocks of their own (`spool.rs`).
+  the assistant go to the card the same way, through four blocks of their own (`spool.rs`), whose
+  memory (about 134 KB) is taken when an utterance starts and given back when the conversation
+  closes.
 - Memory for one-off work: PSRAM fragments over a day (with charts and a live program's test round
   showing, the largest free block has been 200–600 KB). Work that used to need one big block now
   goes in pieces: a request's audio is streamed to speech to text rather than copied (it needed
@@ -396,6 +420,20 @@ Carried over from the xiaozhi board code and confirmed here:
   nothing). A screenshot still needs one 256 KB block for the deflater, and refuses if there isn't
   one. A chart is drawn in strips of 64 KB rather than as one image of up to 500 KB (going back to
   the home screen redrew the weather chart, found no block that big, and crashed the board).
+  The strips are reserved fallibly first: without the memory the chart shows "Not enough memory
+  to draw this chart" (gauges and trend lines are left blank) instead of the board crashing, as it
+  did after 21 hours when a live program's preview redrew a 515 x 237 chart. Plots are drawn 50 ms
+  after their scene, once a frame has dropped the previous scene's, so two are never held at once.
+  They are RGB on their card's colour (3 bytes a pixel, not 4), drawn a strip at a time through
+  one 64 KB scratch strip; one that couldn't be drawn is tried again every second; and they are
+  freed after the canvas has been out of sight for 30 s (the screen off, settings or lists open)
+  and drawn again when it's back.
+- A turn's memory: the conversation history (up to 20 exchanges, tens of KB each while a live
+  program is written) is read in place for each request rather than copied, and the request is
+  written straight to text, one message at a time, rather than built as a JSON tree first (a
+  92 KB request had needed several hundred KB at once, which left 169 KB free mid-turn). The
+  history is dropped 10 minutes after the last exchange even when no one speaks again, and the
+  timer alarm's clip (about 80 KB) is made when it sounds rather than kept.
 - Downloads run at about 540 KB/s (an hour of audio in under 4 minutes). Two things limited them:
   lwIP's 5.7 KB TCP send buffer (now 16 KB, in PSRAM) and reading the card into a PSRAM buffer,
   which makes the SD driver fetch one 512-byte sector per transfer (downloads read through an

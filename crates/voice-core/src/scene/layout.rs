@@ -52,9 +52,9 @@ const HUGE: f32 = 32.0;
 pub const FIGURE_SIZES: [f32; 4] = [32.0, 24.0, 18.0, 14.0];
 /// A stat's figure sizes, largest first.
 const STAT_SIZES: [f32; 4] = [48.0, 32.0, 24.0, 18.0];
-/// The clock's digits: on a wide card with room, and otherwise.
-const CLOCK_BIG: f32 = 112.0;
-const CLOCK_SMALL: f32 = 48.0;
+/// The clock's digits (the largest text there is: a bigger size would cost every character's
+/// glyphs at that size, both weights, in the firmware and so in PSRAM; 112 px took 1.7 MB).
+const CLOCK_DIGITS: f32 = 48.0;
 
 // Widget parts (`canvas.slint`).
 const LIST_ITEM_PADDING: u32 = 20;
@@ -277,10 +277,9 @@ pub fn table_heights(table: &super::Table, width: u32) -> (u32, Vec<u32>) {
     (header, rows)
 }
 
-/// The clock's height: digits `big` or not, with the date under them.
-fn clock_height(big: bool, date: bool) -> u32 {
-    let (digits, date_size) = if big { (CLOCK_BIG, LARGE) } else { (CLOCK_SMALL, BODY) };
-    line_height(digits) + if date { line_height(date_size) } else { 0 }
+/// The clock's height: its digits, with the date under them.
+fn clock_height(date: bool) -> u32 {
+    line_height(CLOCK_DIGITS) + if date { line_height(BODY) } else { 0 }
 }
 
 /// What a widget needs: a fixed height, or one that grows to fill its card.
@@ -290,8 +289,8 @@ enum Need {
     /// A chart: `base` for its label, x labels and legend, plus a plot of at least `min`;
     /// `preferred` when the card's rows are left out.
     Chart { base: u32, min: u32, preferred: u32 },
-    /// The clock: small digits at least, big ones when `wide` and there's room.
-    Clock { date: bool, wide: bool },
+    /// The clock: centred in whatever room its card has.
+    Clock { date: bool },
 }
 
 impl Need {
@@ -299,7 +298,7 @@ impl Need {
         match self {
             Self::Fixed(h) => h,
             Self::Chart { base, min, .. } => base + min,
-            Self::Clock { date, .. } => clock_height(false, date),
+            Self::Clock { date } => clock_height(date),
         }
     }
 
@@ -307,7 +306,7 @@ impl Need {
         match self {
             Self::Fixed(h) => h,
             Self::Chart { base, preferred, .. } => base + preferred,
-            Self::Clock { date, wide } => clock_height(wide, date),
+            Self::Clock { date } => clock_height(date),
         }
     }
 }
@@ -316,7 +315,7 @@ fn need(widget: &Widget, span: u8) -> Need {
     let width = content_width(span);
     let label = |l: &Option<String>| l.as_deref().is_some_and(|l| !l.is_empty());
     Need::Fixed(match widget {
-        Widget::Clock { date, .. } => return Need::Clock { date: *date, wide: span >= 2 },
+        Widget::Clock { date, .. } => return Need::Clock { date: *date },
         Widget::Text { text, size, .. } => text_height(text, font(*size), width),
         Widget::Stat { value, unit, trend, points, .. } => {
             let size = stat_size(value, unit.as_deref(), trend.is_some(), width);
@@ -341,7 +340,7 @@ fn need(widget: &Widget, span: u8) -> Need {
             return Need::Chart { base, min: MIN_PLOT, preferred: chart.height.pixels() };
         }
         Widget::Countdown { label: l, .. } => {
-            (if label(l) { line_height(SMALL) + COUNTDOWN_GAP } else { 0 }) + line_height(CLOCK_SMALL) + COUNTDOWN_GAP + COUNTDOWN_BAR
+            (if label(l) { line_height(SMALL) + COUNTDOWN_GAP } else { 0 }) + line_height(CLOCK_DIGITS) + COUNTDOWN_GAP + COUNTDOWN_BAR
         }
         Widget::Icon { .. } => ICON,
         Widget::Qr { label: l, .. } => {
@@ -387,7 +386,7 @@ fn need(widget: &Widget, span: u8) -> Need {
 }
 
 /// A widget's height in a card `span` columns wide whose rows are worked out for it (a chart at
-/// its own height, the clock big when the card is wide). The simulator's tests compare it with
+/// its own height). The simulator's tests compare it with
 /// Slint's layout.
 pub fn preferred_height(widget: &Widget, span: u8) -> u32 {
     need(widget, span).preferred()
@@ -426,12 +425,11 @@ pub fn describe(widget: &Widget) -> String {
     name + &id
 }
 
-/// A widget as laid out: its height, a chart's plot height, and whether the clock is big.
+/// A widget as laid out: its height, and a chart's plot height.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WidgetBox {
     pub height: u32,
     pub plot: Option<u32>,
-    pub big_clock: bool,
 }
 
 /// A card as laid out: its slot, and its widgets' heights.
@@ -489,30 +487,22 @@ fn fit(card: &Card, span: u8, rows: u8, fill: bool) -> Result<(Vec<WidgetBox>, u
     let needs: Vec<Need> = card.widgets.iter().map(|w| need(w, span)).collect();
     let available = content_height(rows, titled(card));
     let spacing = SPACING * (needs.len() as u32).saturating_sub(1);
-    let fixed: u32 = spacing
-        + needs
-            .iter()
-            .map(|n| match *n {
-                Need::Fixed(h) => h,
-                Need::Chart { base, .. } => base,
-                Need::Clock { .. } => 0,
-            })
-            .sum::<u32>();
     let min = spacing + needs.iter().map(|n| n.min()).sum::<u32>();
     if min > available {
         return Err((min, available));
     }
     let growing = needs.iter().filter(|n| !matches!(n, Need::Fixed(_))).count() as u32;
-    let share = if growing > 0 { (available - fixed) / growing } else { 0 };
+    // Each growing widget has its least height, and an equal share of what's left over.
+    let extra = if growing > 0 { (available - min) / growing } else { 0 };
     let boxes: Vec<WidgetBox> = needs
         .iter()
         .map(|n| match *n {
             Need::Fixed(height) => WidgetBox { height, ..WidgetBox::default() },
-            Need::Chart { base, preferred, .. } => {
-                let plot = if fill { share } else { preferred.min(share) };
-                WidgetBox { height: base + plot, plot: Some(plot), big_clock: false }
+            Need::Chart { base, min, preferred } => {
+                let plot = if fill { min + extra } else { preferred.min(min + extra) };
+                WidgetBox { height: base + plot, plot: Some(plot) }
             }
-            Need::Clock { date, wide } => WidgetBox { height: share, plot: None, big_clock: wide && share >= clock_height(true, date) },
+            Need::Clock { date } => WidgetBox { height: clock_height(date) + extra, plot: None },
         })
         .collect();
     let used = spacing + boxes.iter().map(|b| b.height).sum::<u32>();
@@ -935,10 +925,18 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_is_big_on_a_wide_card_with_room() {
+    fn the_clock_fills_its_card() {
         let clock = |json: &str| lay_out(&[card(json)]).unwrap().cards[0].widgets[0];
-        assert!(clock(r#"{"span":4,"rows":6,"widgets":[{"type":"clock"}]}"#).big_clock);
-        assert!(!clock(r#"{"span":4,"rows":2,"widgets":[{"type":"clock","date":false}]}"#).big_clock);
-        assert!(!clock(r#"{"span":1,"rows":6,"widgets":[{"type":"clock"}]}"#).big_clock);
+        let tall = clock(r#"{"span":4,"rows":6,"widgets":[{"type":"clock"}]}"#);
+        let short = clock(r#"{"span":4,"rows":2,"widgets":[{"type":"clock","date":false}]}"#);
+        assert!(tall.height > short.height && short.height >= clock_height(false));
+        // Sharing a card with a chart, the two fill it between them and no more.
+        let both = lay_out(&[card(r#"{"span":4,"rows":6,"widgets":[{"type":"clock"},{"type":"chart","points":[1,2]}]}"#)]).unwrap();
+        let alone = lay_out(&[card(r#"{"span":4,"rows":6,"widgets":[{"type":"clock"}]}"#)]).unwrap();
+        let (both, alone) = (&both.cards[0], &alone.cards[0]);
+        // (Shared evenly, so up to a pixel is left over.)
+        assert!(alone.used - both.used < 2, "{} {}", both.used, alone.used);
+        assert!(both.widgets.iter().map(|w| w.height).sum::<u32>() < both.used);
+        assert!(both.widgets[0].height > clock_height(true) && both.widgets[1].plot > Some(120));
     }
 }

@@ -13,7 +13,7 @@ use tracing::debug;
 
 use super::ApiError;
 use crate::audio::STT_RATE;
-use crate::audio::container::decode_upload;
+use crate::audio::container::{TooLong, decode_upload_within};
 use crate::audio::resample::resample;
 use crate::state::AppState;
 use crate::stt::TranscribeOptions;
@@ -82,19 +82,17 @@ pub async fn handler(State(state): State<Arc<AppState>>, mut form: Multipart) ->
 
     let max_audio = gw.cfg.max_audio;
     let (pcm, duration) = tokio::task::spawn_blocking(move || {
-        let decoded = decode_upload(&bytes, filename.as_deref())?;
+        // The limit applies while decoding: nothing longer is decoded in full, or resampled.
+        let decoded = decode_upload_within(&bytes, filename.as_deref(), max_audio)?;
         let duration = decoded.duration_secs();
         anyhow::Ok((resample(&decoded.samples, decoded.sample_rate, STT_RATE), duration))
     })
     .await
     .map_err(|e| ApiError::internal(format!("decoder task failed: {e}")))?
-    .map_err(|e| ApiError::invalid_param("file", format!("{e:#}")))?;
-    if duration > max_audio.as_secs_f32() {
-        return Err(ApiError::too_large(format!(
-            "audio is {duration:.0}s long; the limit is {}s",
-            max_audio.as_secs()
-        )));
-    }
+    .map_err(|e| match e.downcast_ref::<TooLong>() {
+        Some(too_long) => ApiError::too_large(format!("{too_long}")),
+        None => ApiError::invalid_param("file", format!("{e:#}")),
+    })?;
 
     let options = TranscribeOptions { language: language.clone() };
     let text = state

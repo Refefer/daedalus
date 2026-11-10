@@ -17,6 +17,7 @@ use voice_core::web::{RangeRequest, RecordingId, parse_range};
 
 use super::httpd::{Method, Request, Server};
 use super::authed;
+use crate::board::sdcard;
 use crate::capture::{self, RecordingFile};
 
 /// How long a download ticket works (long enough to resume a stalled download).
@@ -158,7 +159,7 @@ fn download(req: &mut Request) -> Result<()> {
     let mut left = end - start + 1;
     // DMA-capable internal RAM: the SD driver reads whole runs of sectors into it, where a PSRAM
     // buffer would make it read one 512-byte sector per transfer (about 4x slower).
-    let mut buf = DmaBuffer::new(CHUNK)?;
+    let mut buf = sdcard::DmaBuffer::new(CHUNK)?;
     while left > 0 {
         let want = (left as usize).min(CHUNK);
         let n = f.read(&mut buf.as_mut()[..want])?;
@@ -169,33 +170,4 @@ fn download(req: &mut Request) -> Result<()> {
         left -= n as u64;
     }
     Ok(())
-}
-
-/// A buffer in DMA-capable internal RAM, freed on drop.
-struct DmaBuffer {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl DmaBuffer {
-    fn new(len: usize) -> Result<Self> {
-        // SAFETY: plain allocation; checked for null.
-        let ptr = unsafe { sys::heap_caps_malloc(len, sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_INTERNAL) }.cast::<u8>();
-        if ptr.is_null() {
-            anyhow::bail!("no memory for a download buffer");
-        }
-        Ok(Self { ptr, len })
-    }
-
-    fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` points to `len` bytes owned by this buffer.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-    }
-}
-
-impl Drop for DmaBuffer {
-    fn drop(&mut self) {
-        // SAFETY: allocated by `heap_caps_malloc` in `new`.
-        unsafe { sys::heap_caps_free(self.ptr.cast()) };
-    }
 }

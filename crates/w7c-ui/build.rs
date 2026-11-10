@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 /// Pixel sizes glyphs are pre-rendered at; must match the sizes used in ui/*.slint (see
 /// theme.slint). Text at any other size would render at the nearest of these.
-const FONT_SIZES: &str = "14,18,24,32,48,112";
+const FONT_SIZES: &str = "14,18,24,32,48";
 
 fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));

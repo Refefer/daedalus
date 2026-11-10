@@ -75,6 +75,16 @@ async fn speech(addr: SocketAddr, body: Value) -> reqwest::Response {
     client().post(format!("http://{addr}/v1/audio/speech")).json(&body).send().await.unwrap()
 }
 
+/// The status of a request sent as written: a client library would tidy the path first.
+async fn raw_status(addr: SocketAddr, request: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
 async fn error_of(resp: reqwest::Response) -> (u16, Value) {
     let status = resp.status().as_u16();
     (status, resp.json::<Value>().await.unwrap()["error"].clone())
@@ -216,6 +226,12 @@ async fn proxies_chat_and_other_endpoints_with_the_upstream_key() {
         .await
         .unwrap();
     assert_eq!(v["echo"], "hello");
+
+    // A path that would leave the upstream's base (and take its key along) is refused.
+    for path in ["/v1/../admin", "/v1/http://other.example/v1/chat/completions"] {
+        let status = raw_status(addr, &format!("GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer client-key\r\nConnection: close\r\n\r\n")).await;
+        assert_eq!(status, 400, "{path}");
+    }
 
     // The upstream saw its own key, never the client's.
     let seen = seen.0.lock().unwrap().clone();

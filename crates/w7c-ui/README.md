@@ -3,7 +3,10 @@
 The 7C's user interface: Slint components (`ui/*.slint`) and the controller that fills them
 (`App`). The firmware and the desktop simulator (`../../sim`) both run it; they differ only in
 the Slint platform and the `Backend` (what the UI asks of the device: backlight, volume,
-settings storage, Wi-Fi setup, the web page's access code, talk/stop).
+settings storage, Wi-Fi setup, the web page's access code, talk/stop). The microphone is a
+`TalkButton` that reports only press and release; `app.rs` turns them into `Talk::Hold`,
+`Tapped` or `Send` (a pure state machine with `TAP_MAX` = 0.4 s, tested), or a stop when it was
+tapped while the assistant was active.
 
 - Other threads send `UiEvent`s with `UiHandle::send`; everything else runs on the UI thread.
 - `ui/theme.slint` holds the colour tokens (dark and light) and the type scale. Glyphs are
@@ -15,11 +18,16 @@ settings storage, Wi-Fi setup, the web page's access code, talk/stop).
   past it), and every widget is drawn at the height the layout measured, so a scene the layout
   accepts fits as drawn. `WidgetProbe` (`ui/canvas.slint`) lays one widget out by itself: the
   simulator's test compares its height with the layout's for every guide example.
-- Charts, sparklines and gauges are RGBA images drawn in Rust (`src/chart.rs`): Slint 1.18.1's
-  no-std `Path` doesn't compile. A chart's plot (grid, lines, area fill, bars, markers in the
+- Charts, sparklines and gauges are images drawn in Rust (`src/chart.rs`): Slint 1.18.1's
+  no-std `Path` doesn't compile, and Slint's runtime images are 3 or 4 bytes a pixel (no 16-bit
+  format), so they're drawn as straight-alpha RGBA one strip at a time and flattened onto their
+  card's colour as RGB. A chart's plot (grid, lines, area fill, bars, markers in the
   theme's colours, so the scene is redrawn when the theme changes) is drawn as strips of at most
   64 KB stacked top to bottom: a full-width plot is about 500 KB, more than the largest free block
-  of PSRAM after a day, and Slint aborts when an image can't be allocated. Its text (axis numbers,
+  of PSRAM after a day, and Slint aborts when an image can't be allocated. So the strips are
+  reserved as plain vectors first (`Canvas::try_striped`, which can fail; the chart then shows a
+  note), and plots are drawn by `scene_view::plot_charts` 50 ms after their scene's cards
+  (`PLOT_AFTER`), when the frame in between has freed the previous scene's plots. Its text (axis numbers,
   x labels under their points, values, legend) is Slint `Text` at the positions
   `voice_core::scene::Chart::geometry` computes, so labels line up with what they label.
 - Tables get their column widths from Rust (`Table::column_widths`: each column as wide as its
@@ -74,5 +82,5 @@ cargo run -p w7c-sim --features window -- demo     # interactive window (needs l
 
 Screenshots go through the device's configuration (no-std Slint, software renderer, embedded
 fonts, RGB565), so they match the panel pixel for pixel. In the window, the mouse is the touch
-screen and the microphone button plays a scripted conversation. `cargo test -p w7c-sim` renders
+screen and the microphone button plays a scripted conversation (on release, when held). `cargo test -p w7c-sim` renders
 every state.

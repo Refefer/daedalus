@@ -349,6 +349,10 @@ pub struct Assistant {
     pub end_pause_ms: EndPause,
     /// Also say out loud that it stopped listening (it's always shown).
     pub say_idle: bool,
+    /// Whether saying "Computer" starts a question (off: only the microphone button does).
+    pub wake_word: WakeWord,
+    /// What happens after an answer: listen for a follow-up, or wait for the wake word or button.
+    pub after_answer: AfterAnswer,
     /// The assistant gives only each card's size and the device places the cards in order;
     /// off, the assistant gives positions too (`scene::layout::Placing`).
     pub auto_place_cards: bool,
@@ -426,12 +430,19 @@ impl From<JsonObject> for serde_json::Map<String, serde_json::Value> {
 /// request (`Host`, `Content-Type`, `Content-Length`, `Transfer-Encoding`, `Connection`,
 /// `Accept-Encoding`) can't be set; any other replaces the device's own, so an `Authorization`
 /// here replaces the API key's bearer token. Written as a JSON object; empty is `null`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     try_from = "Option<serde_json::Map<String, serde_json::Value>>",
     into = "Option<serde_json::Map<String, serde_json::Value>>"
 )]
 pub struct Headers(Vec<(String, String)>);
+
+/// `Debug` shows the names only: a value may be a gateway's key.
+impl fmt::Debug for Headers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.0.iter().map(|(name, _)| (name, "***"))).finish()
+    }
+}
 
 impl Headers {
     pub const MAX: usize = 8;
@@ -830,6 +841,27 @@ impl ClockTime {
         let (h, m) = self.0.split_once(':').expect("validated");
         u16::from(h.parse::<u8>().unwrap_or(0)) * 60 + u16::from(m.parse::<u8>().unwrap_or(0))
     }
+}
+
+/// Whether the wake word starts a question.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeWord {
+    #[default]
+    On,
+    /// Only the microphone button starts a question (held, or tapped).
+    Off,
+}
+
+/// After an answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterAnswer {
+    /// Listen for a follow-up without the wake word or button (for `listen_for` seconds).
+    #[default]
+    Listen,
+    /// Stop listening until the wake word or the button; the conversation is still remembered.
+    Wait,
 }
 
 /// What an idle screen does at night.
@@ -1763,10 +1795,11 @@ mod tests {
             ssid: "home".try_into().unwrap(),
             password,
         });
-        settings.providers = serde_json::from_str(r#"[{"name":"lan","base_url":"http://h/v1","api_key":"sk-secret"}]"#).unwrap();
+        settings.providers = serde_json::from_str(r#"[{"name":"lan","base_url":"http://h/v1","api_key":"sk-secret","headers":{"X-Gateway-Key":"gw-secret"}}]"#).unwrap();
         let debug = format!("{settings:?}");
+        assert!(debug.contains("X-Gateway-Key"), "{debug}");
         assert!(
-            !debug.contains("hunter2") && !debug.contains("sk-secret"),
+            !debug.contains("hunter2") && !debug.contains("sk-secret") && !debug.contains("gw-secret"),
             "{debug}"
         );
     }
@@ -2061,5 +2094,16 @@ mod tests {
         let off: NightMode = serde_json::from_str(r#"{"enabled":true,"screen":"off"}"#).unwrap();
         assert_eq!(off.screen, NightScreen::Off);
         assert!(serde_json::from_str::<NightMode>(r#"{"screen":"dark"}"#).is_err());
+    }
+
+    #[test]
+    fn the_wake_word_and_follow_ups_are_on_unless_turned_off() {
+        let old: Assistant = serde_json::from_str(r#"{"listen_for":20}"#).unwrap();
+        assert_eq!((old.wake_word, old.after_answer), (WakeWord::On, AfterAnswer::Listen), "settings saved before the choices existed");
+        let quiet: Assistant = serde_json::from_str(r#"{"wake_word":"off","after_answer":"wait"}"#).unwrap();
+        assert_eq!((quiet.wake_word, quiet.after_answer), (WakeWord::Off, AfterAnswer::Wait));
+        let json = serde_json::to_value(&quiet).unwrap();
+        assert_eq!((json["wake_word"].as_str(), json["after_answer"].as_str()), (Some("off"), Some("wait")));
+        assert!(serde_json::from_str::<Assistant>(r#"{"wake_word":"maybe"}"#).is_err());
     }
 }

@@ -33,6 +33,9 @@ const MEMORY: usize = 1024 * 1024;
 const STACK: usize = 40 * 1024;
 /// Longest log kept from a run.
 const MAX_LOGS: usize = 40;
+/// Calls out of the script (pages, tools, the model) in one run: each can take seconds and its
+/// result's start is kept for the report, so a loop of them would run for hours and fill memory.
+const MAX_CALLS: u32 = 40;
 /// Bytes of each call's result shown to the assistant in a test round.
 const SAMPLE: usize = 1500;
 const MAX_AGENT_STEPS: u64 = 6;
@@ -68,6 +71,7 @@ struct RunCtx {
     program: Program,
     mode: Mode,
     llm_left: u8,
+    calls_left: u32,
     report: Report,
     /// Text read from private sources (MCP tools), for the outgoing-data checks.
     private: Vec<String>,
@@ -81,6 +85,7 @@ pub fn run(program: &Program, mode: Mode, state: &str, llm_left: u8, cancel: fn(
         program: program.clone(),
         mode,
         llm_left,
+        calls_left: MAX_CALLS,
         report: Report { grants: program.grants.clone(), ..Report::default() },
         private: Vec::new(),
         cancel,
@@ -133,6 +138,10 @@ fn context(first_run: bool) -> Value {
 fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, String> {
     let cancel = ctx.borrow().cancel;
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_owned);
+    if matches!(name, "page" | "json" | "tool" | "ask" | "grounded" | "agent") {
+        let mut c = ctx.borrow_mut();
+        c.calls_left = c.calls_left.checked_sub(1).ok_or_else(|| format!("a run can make at most {MAX_CALLS} calls"))?;
+    }
     match name {
         "page" => {
             let url = text("url").ok_or("page(url) needs a URL")?;

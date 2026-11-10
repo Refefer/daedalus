@@ -5,10 +5,15 @@
 //! block of 1 KB or less there. The agent's conversation history, JSON and HTTP buffers are
 //! mostly small blocks that don't need fast memory, so those tasks allocate from PSRAM.
 //! Freeing works the same for both (ESP-IDF's `free` accepts either region).
+//!
+//! It also counts what Rust holds ([`report`], `GET /api/memory`): the live bytes, by allocation
+//! size and by task (each task's allocations less its frees, so memory handed to another task
+//! shows as the giver's plus and the taker's minus; one that only grows holds on to something).
+//! The rest of the heap in use is C's (the speech models, QuickJS, TLS, lwIP, Slint's renderer).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use esp_idf_svc::sys;
 
@@ -55,6 +60,93 @@ fn in_psram_task() -> bool {
     !me.is_null() && PSRAM_TASKS.iter().any(|slot| slot.load(Ordering::Relaxed) == me)
 }
 
+/// Tasks counted separately; the rest add up as "other".
+const COUNTED_TASKS: usize = 28;
+const NAME_LEN: usize = 16;
+static COUNTED: [AtomicPtr<c_void>; COUNTED_TASKS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; COUNTED_TASKS];
+static NAMES: [[AtomicU8; NAME_LEN]; COUNTED_TASKS] = [const { [const { AtomicU8::new(0) }; NAME_LEN] }; COUNTED_TASKS];
+/// Each counted task's allocations less its frees, in bytes.
+static NET: [AtomicIsize; COUNTED_TASKS] = [const { AtomicIsize::new(0) }; COUNTED_TASKS];
+static OTHER_NET: AtomicIsize = AtomicIsize::new(0);
+/// Live allocations by size: bucket `b` holds sizes below 2^(b+4) (16 B, 32 B, …, 4 MB and up).
+const BUCKETS: usize = 19;
+static LIVE_COUNT: [AtomicIsize; BUCKETS] = [const { AtomicIsize::new(0) }; BUCKETS];
+static LIVE_BYTES: [AtomicIsize; BUCKETS] = [const { AtomicIsize::new(0) }; BUCKETS];
+static LIVE_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+fn bucket(size: usize) -> usize {
+    ((usize::BITS - (size >> 4).leading_zeros()) as usize).min(BUCKETS - 1)
+}
+
+/// The calling task's counter (claimed on its first allocation).
+fn task_net() -> &'static AtomicIsize {
+    // SAFETY: plain query of the running task.
+    let me = unsafe { sys::xTaskGetCurrentTaskHandle() } as *mut c_void;
+    if me.is_null() {
+        return &OTHER_NET;
+    }
+    for (i, slot) in COUNTED.iter().enumerate() {
+        let task = slot.load(Ordering::Acquire);
+        if task == me {
+            return &NET[i];
+        }
+        if task.is_null() && slot.compare_exchange(std::ptr::null_mut(), me, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            // SAFETY: the running task's own name, NUL-terminated in its control block.
+            let name = unsafe { std::ffi::CStr::from_ptr(sys::pcTaskGetName(std::ptr::null_mut())) }.to_bytes();
+            for (byte, c) in NAMES[i].iter().zip(name.iter().chain(std::iter::repeat(&0))) {
+                byte.store(*c, Ordering::Relaxed);
+            }
+            return &NET[i];
+        }
+    }
+    &OTHER_NET
+}
+
+fn counted(size: usize, live: isize) {
+    let b = bucket(size);
+    LIVE_COUNT[b].fetch_add(live.signum(), Ordering::Relaxed);
+    LIVE_BYTES[b].fetch_add(live, Ordering::Relaxed);
+    if live >= 0 {
+        LIVE_TOTAL.fetch_add(size, Ordering::Relaxed);
+    } else {
+        LIVE_TOTAL.fetch_sub(size, Ordering::Relaxed);
+    }
+    task_net().fetch_add(live, Ordering::Relaxed);
+}
+
+/// What Rust holds: live bytes in all, by allocation size, and each task's allocations less its
+/// frees; and the heap in use (Rust's and C's) in each region.
+pub fn report() -> serde_json::Value {
+    let tasks: serde_json::Map<String, serde_json::Value> = COUNTED
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| !slot.load(Ordering::Relaxed).is_null())
+        .map(|(i, _)| {
+            let name: Vec<u8> = NAMES[i].iter().map(|b| b.load(Ordering::Relaxed)).take_while(|&b| b != 0).collect();
+            (format!("{} #{i}", String::from_utf8_lossy(&name)), NET[i].load(Ordering::Relaxed).into())
+        })
+        .chain([("other".to_owned(), OTHER_NET.load(Ordering::Relaxed).into())])
+        .collect();
+    let sizes: Vec<serde_json::Value> = (0..BUCKETS)
+        .filter(|&b| LIVE_COUNT[b].load(Ordering::Relaxed) != 0)
+        .map(|b| {
+            serde_json::json!({
+                "below": 16usize << b,
+                "count": LIVE_COUNT[b].load(Ordering::Relaxed),
+                "bytes": LIVE_BYTES[b].load(Ordering::Relaxed),
+            })
+        })
+        .collect();
+    // SAFETY: plain heap queries.
+    let used = |caps: u32| unsafe { sys::heap_caps_get_total_size(caps) - sys::heap_caps_get_free_size(caps) };
+    serde_json::json!({
+        "rust_live": LIVE_TOTAL.load(Ordering::Relaxed),
+        "heap_used": { "internal": used(sys::MALLOC_CAP_INTERNAL), "psram": used(sys::MALLOC_CAP_SPIRAM) },
+        "by_task": tasks,
+        "by_size": sizes,
+    })
+}
+
 const PSRAM: u32 = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT;
 /// Alignment `heap_caps_malloc` guarantees.
 const HEAP_ALIGN: usize = 4;
@@ -73,6 +165,7 @@ unsafe impl GlobalAlloc for RoutingAlloc {
                 }
             };
             if !p.is_null() {
+                counted(layout.size(), layout.size() as isize);
                 return p.cast();
             }
         }
@@ -80,11 +173,14 @@ unsafe impl GlobalAlloc for RoutingAlloc {
         let p = unsafe { System.alloc(layout) };
         if p.is_null() {
             crate::logbook::keep_alloc_failure(layout.size());
+        } else {
+            counted(layout.size(), layout.size() as isize);
         }
         p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        counted(layout.size(), -(layout.size() as isize));
         // SAFETY: `free` (used by System) releases blocks from either heap region.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -94,6 +190,8 @@ unsafe impl GlobalAlloc for RoutingAlloc {
             // SAFETY: `ptr` came from this allocator with this layout.
             let p = unsafe { sys::heap_caps_realloc(ptr.cast(), new_size, PSRAM) };
             if !p.is_null() {
+                counted(layout.size(), -(layout.size() as isize));
+                counted(new_size, new_size as isize);
                 return p.cast();
             }
         }
@@ -101,6 +199,9 @@ unsafe impl GlobalAlloc for RoutingAlloc {
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if p.is_null() {
             crate::logbook::keep_alloc_failure(new_size);
+        } else {
+            counted(layout.size(), -(layout.size() as isize));
+            counted(new_size, new_size as isize);
         }
         p
     }

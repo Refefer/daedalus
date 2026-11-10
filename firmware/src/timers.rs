@@ -142,8 +142,8 @@ fn changed(silenced: bool) {
 
 fn run() {
     crate::alloc::prefer_psram();
-    let alarm = clips::alarm();
-    let alarm_length = Duration::from_millis(alarm.len() as u64 * 1000 / u64::from(SAMPLE_RATE));
+    // The clip (about 80 KB) is made each time it sounds rather than kept: it rarely does.
+    let alarm_length = Duration::from_millis(clips::alarm().len() as u64 * 1000 / u64::from(SAMPLE_RATE));
     let mut state = state();
     loop {
         let now = Instant::now();
@@ -194,7 +194,7 @@ fn run() {
                 UiHandle.send(UiEvent::Ringing(ringing()));
             }
             if sound && let Some(player) = PLAYER.get() {
-                player.play(alarm.clone());
+                player.play(clips::alarm());
             }
             state = self::state();
             continue;

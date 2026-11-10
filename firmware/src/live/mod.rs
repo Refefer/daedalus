@@ -255,7 +255,8 @@ fn append_log(id: &ProgramId, report: &Report, summary: &str) {
         text.push_str(&format!("  {}\n", line.chars().take(200).collect::<String>().replace('\n', " ")));
     }
     if text.len() > MAX_LOG {
-        let cut = text.len() - MAX_LOG / 2;
+        // From a character's start: the log has whatever the pages and tools said.
+        let cut = (text.len() - MAX_LOG / 2..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
         let cut = text[cut..].find('\n').map_or(cut, |n| cut + n + 1);
         text = text[cut..].to_owned();
     }

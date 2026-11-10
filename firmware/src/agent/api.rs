@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use esp_idf_svc::sys;
@@ -18,6 +18,7 @@ use voice_core::sse::SseParser;
 use voice_core::text::ThinkFilter;
 
 use super::http::{self, BodySource, Response};
+use crate::board::sdcard;
 use crate::chatlog::ChatLog;
 
 /// Upload rate of the microphone audio.
@@ -226,18 +227,27 @@ impl Api {
     /// capture's audio, which may still be growing): streamed from the file as it is sent, so a
     /// long piece costs a few KB of memory rather than three copies of itself.
     pub fn transcribe_file(&self, file: &Path, start: u64, samples: usize) -> Result<String> {
-        let mut audio = File::open(file).with_context(|| format!("opening {}", file.display()))?;
+        let audio = File::open(file).with_context(|| format!("opening {}", file.display()))?;
         let from = WAV_HEADER_BYTES as u64 + start * 2;
         let bytes = samples * 2;
         let on_card = audio.metadata()?.len();
         if on_card < from + bytes as u64 {
             anyhow::bail!("{} has {on_card} bytes, short of this piece's end ({})", file.display(), from + bytes as u64);
         }
-        audio.seek(SeekFrom::Start(from))?;
         let fields: Vec<FormPart<'_>> = transcription_fields(self.speech_to_text_model()?).collect();
         let boundary = boundary();
         let (head, tail) = multipart_around_wav("file", "utterance.wav", samples, STT_RATE, &fields, &boundary);
-        self.transcription(&boundary, &mut FileBody { head, audio, bytes, tail })
+        let started = Instant::now();
+        let mut body = FileBody { head, audio, from, bytes, tail, reading: Duration::ZERO, sending: Duration::ZERO };
+        let text = self.transcription(&boundary, &mut body);
+        log::info!(
+            "speech to text: {} KB from the card read in {} ms, sent in {} ms, answered after {} ms",
+            bytes / 1024,
+            body.reading.as_millis(),
+            body.sending.as_millis(),
+            started.elapsed().as_millis()
+        );
+        text
     }
 
     fn speech_to_text_model(&self) -> Result<&Role<SpeechToTextModel>> {
@@ -365,8 +375,8 @@ fn transcription_fields(role: &Role<SpeechToTextModel>) -> impl Iterator<Item = 
     std::iter::once(FormPart { name: "response_format", value: b"json", file: None }).chain(model)
 }
 
-/// Bytes of audio sent per piece (read from the card, or made from samples in memory).
-const FILE_CHUNK: usize = 4 * 1024;
+/// Bytes of audio sent per piece, made from samples in memory.
+const SEND_CHUNK: usize = 4 * 1024;
 
 /// A multipart body around samples in memory, made little-endian a piece at a time as it is sent.
 struct SamplesBody<'a> {
@@ -382,8 +392,8 @@ impl BodySource for SamplesBody<'_> {
 
     fn send(&mut self, send: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         send(&self.head)?;
-        let mut chunk = Vec::with_capacity(FILE_CHUNK);
-        for piece in self.samples.chunks(FILE_CHUNK / 2) {
+        let mut chunk = Vec::with_capacity(SEND_CHUNK);
+        for piece in self.samples.chunks(SEND_CHUNK / 2) {
             chunk.clear();
             chunk.extend(piece.iter().flat_map(|s| s.to_le_bytes()));
             send(&chunk)?;
@@ -392,13 +402,22 @@ impl BodySource for SamplesBody<'_> {
     }
 }
 
+/// Bytes of audio read from the card at a time, into internal RAM.
+const CARD_CHUNK: usize = 8 * 1024;
+/// The card's sector size: reads start on a sector so the SD driver reads straight into the buffer.
+const SECTOR: u64 = 512;
+
 /// A multipart body around audio read from a file as it is sent.
 struct FileBody {
     head: Vec<u8>,
-    /// Positioned at the first sample.
     audio: File,
+    /// Where the audio starts in the file, and its length.
+    from: u64,
     bytes: usize,
     tail: Vec<u8>,
+    /// Time spent reading the card, and sending the whole body (reading included).
+    reading: Duration,
+    sending: Duration,
 }
 
 impl BodySource for FileBody {
@@ -407,15 +426,24 @@ impl BodySource for FileBody {
     }
 
     fn send(&mut self, send: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let started = Instant::now();
         send(&self.head)?;
-        let mut chunk = vec![0u8; FILE_CHUNK];
-        let mut left = self.bytes;
-        while left > 0 {
-            let piece = &mut chunk[..left.min(FILE_CHUNK)];
-            self.audio.read_exact(piece).context("reading the audio from the card")?;
-            send(piece)?;
-            left -= piece.len();
+        let mut buf = sdcard::DmaBuffer::new(CARD_CHUNK)?;
+        let end = self.from + self.bytes as u64;
+        let mut at = self.from / SECTOR * SECTOR;
+        self.audio.seek(SeekFrom::Start(at))?;
+        while at < end {
+            let len = (end - at).min(CARD_CHUNK as u64) as usize;
+            let read = Instant::now();
+            self.audio.read_exact(&mut buf.as_mut()[..len]).context("reading the audio from the card")?;
+            self.reading += read.elapsed();
+            // The first read starts up to a sector before the audio.
+            let skip = self.from.saturating_sub(at) as usize;
+            send(&buf.as_mut()[skip..len])?;
+            at += len as u64;
         }
-        send(&self.tail)
+        send(&self.tail)?;
+        self.sending = started.elapsed();
+        Ok(())
     }
 }

@@ -1,5 +1,5 @@
 //! Audio helpers for the speech API: WAV for uploads, multipart bodies, and endpointing (finding
-//! where an utterance starts and ends from per-frame voice activity).
+//! where an utterance starts and ends from per-frame voice activity and loudness).
 
 use std::collections::VecDeque;
 
@@ -77,13 +77,19 @@ pub struct EndpointConfig {
     pub min_speech_ms: u32,
     /// Longer utterances are cut here.
     pub max_ms: u32,
+    /// Speech this many dB quieter than the speaker's voice counts as a pause: sound from across
+    /// the room shouldn't keep the microphone open after the speaker stops.
+    pub quiet_db: f32,
 }
 
 impl Default for EndpointConfig {
     fn default() -> Self {
-        Self { preroll_ms: 300, end_silence_ms: 600, min_speech_ms: 300, max_ms: 30_000 }
+        Self { preroll_ms: 300, end_silence_ms: 600, min_speech_ms: 300, max_ms: 30_000, quiet_db: 18.0 }
     }
 }
+
+/// How fast the speaker's voice level follows a quieter voice: it halves in this long.
+const VOICE_HALF_LIFE_MS: f32 = 3000.0;
 
 /// Where an utterance's samples go, as the endpointer finds them: memory ([`MemorySink`]) or,
 /// on the device, the memory card.
@@ -122,13 +128,38 @@ pub enum Endpoint {
     SpeechStarted,
     /// The utterance is over, its last frame in the sink. `keep` is false for a blip (too little
     /// speech), which is discarded.
-    Ended { keep: bool },
+    Ended { keep: bool, voice: VoiceStats },
+}
+
+/// What the endpointer heard in an utterance, for the log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoiceStats {
+    /// Speech at the speaker's level.
+    pub voice_ms: u32,
+    /// Speech too far below it, counted as pause.
+    pub quiet_ms: u32,
+    /// The speaker's loudest frame (RMS).
+    pub level: u16,
+    /// The loudest of the too-quiet speech frames (RMS).
+    pub loudest_quiet: u16,
 }
 
 #[derive(Debug)]
 enum Phase {
     Waiting { preroll: VecDeque<i16> },
-    InSpeech { samples: usize, speech_ms: u32, silence_ms: u32 },
+    InSpeech {
+        samples: usize,
+        silence_ms: u32,
+        /// The speaker's voice level (frame RMS), falling slowly from its peaks.
+        level: f32,
+        voice: VoiceStats,
+    },
+}
+
+/// A frame's RMS.
+fn rms(frame: &[i16]) -> f32 {
+    let sum: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum / frame.len().max(1) as f64).sqrt() as f32
 }
 
 /// Finds utterances in a stream of frames with voice-activity flags, handing their samples
@@ -157,11 +188,31 @@ impl Endpointer {
     /// Feeds one frame; `speech` is the voice-activity decision for it. Frames of an utterance
     /// go to `sink`.
     pub fn push(&mut self, frame: &[i16], speech: bool, sink: &mut dyn Sink) -> Option<Endpoint> {
+        self.step(frame, speech, sink, false)
+    }
+
+    /// Feeds one frame while the talk button is held: the utterance starts at once, speech or
+    /// not, and a pause doesn't end it; only [`release`](Self::release), a full sink or `max_ms`
+    /// do. The voice is measured as usual.
+    pub fn push_held(&mut self, frame: &[i16], speech: bool, sink: &mut dyn Sink) -> Option<Endpoint> {
+        self.step(frame, speech, sink, true)
+    }
+
+    /// The talk button was let go: ends the utterance in progress (kept if it had
+    /// `min_speech_ms` of voice).
+    pub fn release(&mut self) -> Option<Endpoint> {
+        match self.phase {
+            Phase::InSpeech { .. } => Some(self.end()),
+            Phase::Waiting { .. } => None,
+        }
+    }
+
+    fn step(&mut self, frame: &[i16], speech: bool, sink: &mut dyn Sink, held: bool) -> Option<Endpoint> {
         let frame_ms = self.ms(frame.len());
         let preroll_samples = (u64::from(self.config.preroll_ms) * u64::from(self.sample_rate) / 1000) as usize;
         match &mut self.phase {
             Phase::Waiting { preroll } => {
-                if !speech {
+                if !speech && !held {
                     // Keep the pre-roll window.
                     preroll.extend(frame.iter().copied());
                     let excess = preroll.len().saturating_sub(preroll_samples);
@@ -170,24 +221,37 @@ impl Endpointer {
                 }
                 let (a, b) = preroll.as_slices();
                 let samples = a.len() + b.len() + frame.len();
-                let room = sink.take(a, false) && sink.take(b, false) && sink.take(frame, true);
-                self.phase = Phase::InSpeech { samples, speech_ms: frame_ms, silence_ms: 0 };
+                let room = sink.take(a, false) && sink.take(b, false) && sink.take(frame, speech);
+                // A hold may start before the speaker does: then the first voice sets the level.
+                let level = if speech { rms(frame) } else { 0.0 };
+                let voice_ms = if speech { frame_ms } else { 0 };
+                let voice = VoiceStats { voice_ms, level: level as u16, ..VoiceStats::default() };
+                self.phase = Phase::InSpeech { samples, silence_ms: 0, level, voice };
                 if !room {
                     return Some(self.end());
                 }
                 Some(Endpoint::SpeechStarted)
             }
-            Phase::InSpeech { samples, speech_ms, silence_ms } => {
+            Phase::InSpeech { samples, silence_ms, level, voice } => {
                 let room = sink.take(frame, speech);
                 *samples += frame.len();
-                if speech {
-                    *speech_ms += frame_ms;
+                *level *= 0.5f32.powf(frame_ms as f32 / VOICE_HALF_LIFE_MS);
+                let loudness = if speech { rms(frame) } else { 0.0 };
+                if speech && loudness >= *level * 10f32.powf(-self.config.quiet_db / 20.0) {
+                    *level = level.max(loudness);
+                    voice.level = voice.level.max(loudness as u16);
+                    voice.voice_ms += frame_ms;
                     *silence_ms = 0;
                 } else {
+                    if speech {
+                        voice.quiet_ms += frame_ms;
+                        voice.loudest_quiet = voice.loudest_quiet.max(loudness as u16);
+                    }
                     *silence_ms += frame_ms;
                 }
                 let total_ms = (*samples as u64 * 1000 / u64::from(self.sample_rate)) as u32;
-                if room && *silence_ms < self.config.end_silence_ms && total_ms < self.config.max_ms {
+                let paused = !held && *silence_ms >= self.config.end_silence_ms;
+                if room && !paused && total_ms < self.config.max_ms {
                     return None;
                 }
                 Some(self.end())
@@ -197,12 +261,12 @@ impl Endpointer {
 
     /// Ends the utterance in progress.
     fn end(&mut self) -> Endpoint {
-        let keep = match self.phase {
-            Phase::InSpeech { speech_ms, .. } => speech_ms >= self.config.min_speech_ms,
-            Phase::Waiting { .. } => false,
+        let voice = match self.phase {
+            Phase::InSpeech { voice, .. } => voice,
+            Phase::Waiting { .. } => VoiceStats::default(),
         };
         self.reset();
-        Endpoint::Ended { keep }
+        Endpoint::Ended { keep: voice.voice_ms >= self.config.min_speech_ms, voice }
     }
 }
 
@@ -327,28 +391,40 @@ mod tests {
         assert_eq!(streamed, whole);
     }
 
+    /// An endpoint event in short: "start", "kept" or "dropped".
+    fn short(event: &Endpoint) -> &'static str {
+        match event {
+            Endpoint::SpeechStarted => "start",
+            Endpoint::Ended { keep: true, .. } => "kept",
+            Endpoint::Ended { keep: false, .. } => "dropped",
+        }
+    }
+
     /// 20 ms frames at 1 kHz (20 samples), each filled with its index: the events, and what
     /// went to the sink.
-    fn run(e: &mut Endpointer, pattern: &str) -> (Vec<Endpoint>, Vec<i16>) {
+    fn run(e: &mut Endpointer, pattern: &str) -> (Vec<&'static str>, Vec<i16>) {
         let mut sink = MemorySink::default();
         let mut out = Vec::new();
         for (i, c) in pattern.chars().enumerate() {
             if let Some(ev) = e.push(&[i as i16; 20], c == 'S', &mut sink) {
-                out.push(ev);
+                out.push(short(&ev));
             }
         }
         (out, sink.into_samples())
     }
 
     fn endpointer() -> Endpointer {
-        Endpointer::new(EndpointConfig { preroll_ms: 40, end_silence_ms: 60, min_speech_ms: 60, max_ms: 400 }, 1000)
+        Endpointer::new(
+            EndpointConfig { preroll_ms: 40, end_silence_ms: 60, min_speech_ms: 60, max_ms: 400, quiet_db: 18.0 },
+            1000,
+        )
     }
 
     #[test]
     fn finds_an_utterance_with_preroll() {
         let mut e = endpointer();
         let (events, samples) = run(&mut e, "...SSSS...");
-        assert_eq!(events, [Endpoint::SpeechStarted, Endpoint::Ended { keep: true }]);
+        assert_eq!(events, ["start", "kept"]);
         // Two pre-roll frames (1, 2) with the first speech frame (3), four speech, three silence.
         assert_eq!(samples.len(), (2 + 4 + 3) * 20);
         assert_eq!(samples[0], 1);
@@ -359,10 +435,10 @@ mod tests {
     fn drops_blips_and_cuts_long_speech() {
         let mut e = endpointer();
         let (events, _) = run(&mut e, "S...");
-        assert_eq!(events, [Endpoint::SpeechStarted, Endpoint::Ended { keep: false }]);
+        assert_eq!(events, ["start", "dropped"]);
         let mut e = endpointer();
         let (events, samples) = run(&mut e, &"S".repeat(20));
-        assert_eq!(events, [Endpoint::SpeechStarted, Endpoint::Ended { keep: true }]);
+        assert_eq!(events, ["start", "kept"]);
         assert_eq!(samples.len(), 20 * 20);
     }
 
@@ -385,10 +461,90 @@ mod tests {
         let mut sink = Small { room: 100, took: 0 };
         assert_eq!(e.push(&[0; 20], true, &mut sink), Some(Endpoint::SpeechStarted));
         let ended = (0..20).find_map(|_| e.push(&[0; 20], true, &mut sink));
-        assert_eq!(ended, Some(Endpoint::Ended { keep: true }));
+        assert_eq!(ended.as_ref().map(short), Some("kept"));
         assert_eq!(sink.took, 120);
         // And it listens again: the next speech starts a new utterance.
         assert_eq!(e.push(&[0; 20], true, &mut Small { room: 100, took: 0 }), Some(Endpoint::SpeechStarted));
+    }
+
+    /// Speech frames at `amplitude` (20 ms at 1 kHz): the event at the last one, if any.
+    fn speak(e: &mut Endpointer, frames: usize, amplitude: i16) -> Option<Endpoint> {
+        (0..frames).filter_map(|_| e.push(&[amplitude; 20], true, &mut MemorySink::default())).last()
+    }
+
+    #[test]
+    fn far_quieter_speech_is_a_pause() {
+        // A voice at 4000, then speech 20 dB down (from across the room): over after 60 ms of it.
+        let mut e = endpointer();
+        assert_eq!(speak(&mut e, 5, 4000), Some(Endpoint::SpeechStarted));
+        let ended = speak(&mut e, 3, 400);
+        let voice = VoiceStats { voice_ms: 100, quiet_ms: 60, level: 4000, loudest_quiet: 400 };
+        assert_eq!(ended, Some(Endpoint::Ended { keep: true, voice }));
+    }
+
+    #[test]
+    fn a_softer_voice_still_counts() {
+        // 12 dB down is within the margin: it keeps the utterance going until a real pause.
+        let mut e = endpointer();
+        assert_eq!(speak(&mut e, 5, 4000), Some(Endpoint::SpeechStarted));
+        assert_eq!(speak(&mut e, 10, 1000), None);
+        let ended = (0..3).find_map(|_| e.push(&[0; 20], false, &mut MemorySink::default()));
+        let voice = VoiceStats { voice_ms: 300, quiet_ms: 0, level: 4000, loudest_quiet: 0 };
+        assert_eq!(ended, Some(Endpoint::Ended { keep: true, voice }));
+    }
+
+    /// Frames held (`S` speech at 4000, `.` silence; 20 ms at 1 kHz): the events, and what went
+    /// to the sink.
+    fn hold(e: &mut Endpointer, pattern: &str) -> (Vec<&'static str>, usize) {
+        let mut sink = MemorySink::default();
+        let events = pattern
+            .chars()
+            .filter_map(|c| e.push_held(&[if c == 'S' { 4000 } else { 0 }; 20], c == 'S', &mut sink))
+            .map(|event| short(&event))
+            .collect();
+        (events, sink.into_samples().len())
+    }
+
+    #[test]
+    fn a_held_utterance_ignores_pauses() {
+        let mut e = endpointer();
+        let (events, samples) = hold(&mut e, "SSS.........SSS");
+        assert_eq!(events, ["start"], "a pause five times end_silence_ms didn't end it");
+        assert_eq!(samples, 15 * 20, "every frame went to the sink");
+        assert_eq!(e.release().as_ref().map(short), Some("kept"));
+        assert_eq!(e.release(), None, "nothing left to release");
+    }
+
+    #[test]
+    fn a_hold_starts_without_speech() {
+        let mut e = endpointer();
+        let (events, _) = hold(&mut e, "....SSSS");
+        assert_eq!(events, ["start"]);
+        let voice = VoiceStats { voice_ms: 80, quiet_ms: 0, level: 4000, loudest_quiet: 0 };
+        assert_eq!(e.release(), Some(Endpoint::Ended { keep: true, voice }));
+    }
+
+    #[test]
+    fn releasing_with_nothing_said_drops_it() {
+        let mut e = endpointer();
+        assert_eq!(hold(&mut e, "......").0, ["start"]);
+        assert_eq!(e.release().as_ref().map(short), Some("dropped"));
+    }
+
+    #[test]
+    fn a_hold_still_ends_at_max() {
+        // max_ms is 400: the 20th frame ends it (the device then stops listening: half duplex).
+        let mut e = endpointer();
+        let (events, _) = hold(&mut e, &"S".repeat(20));
+        assert_eq!(events, ["start", "kept"]);
+    }
+
+    #[test]
+    fn release_while_waiting_is_nothing() {
+        let mut e = endpointer();
+        assert_eq!(e.release(), None);
+        run(&mut e, "...");
+        assert_eq!(e.release(), None);
     }
 
     /// Feeds the cutter frames of 100 samples at 1 kHz (100 ms) from a pattern ('S' speech,

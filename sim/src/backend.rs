@@ -9,7 +9,7 @@ use voice_core::scene::{Scene, Widget};
 use voice_core::settings::{Percent, Settings};
 use w7c_ui::slint::{Timer, TimerMode};
 use w7c_ui::{
-    App, AssistantState, Backend, CaptureKind, CaptureStatus, Change, Dictation, ListAction, LocalTime, ScreenPower, SetupStatus, Speaker,
+    App, AssistantState, Backend, CaptureKind, CaptureStatus, Change, Dictation, ListAction, LocalTime, ScreenPower, SetupStatus, Speaker, Talk,
     UiEvent, WidgetInput,
 };
 
@@ -135,9 +135,15 @@ impl Backend for FakeBackend {
         self.later(Duration::ZERO, || UiEvent::Setup(SetupStatus::Closed));
     }
 
-    fn talk(&self) {
-        println!("talk");
+    fn talk(&self, talk: Talk) {
+        println!("talk: {talk:?}");
         self.script.borrow_mut().clear();
+        if talk == Talk::Hold {
+            // Listening until let go; the demo answer plays on release.
+            self.later(Duration::ZERO, || UiEvent::Assistant(AssistantState::Listening));
+            self.later(Duration::ZERO, || UiEvent::Line { speaker: Speaker::Notice, text: "Listening… let go to send".into() });
+            return;
+        }
         let ms = Duration::from_millis;
         self.later(ms(0), || UiEvent::Assistant(AssistantState::Listening));
         for (i, level) in [0.2, 0.7, 0.9, 0.5, 0.8, 0.3, 0.1].into_iter().enumerate() {

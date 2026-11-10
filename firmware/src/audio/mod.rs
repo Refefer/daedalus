@@ -12,7 +12,7 @@ mod speech;
 pub mod spool;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -42,6 +42,9 @@ pub enum Capture {
     Listening = 1,
     /// The agent is transcribing, thinking or speaking.
     Busy = 2,
+    /// The microphone button is held: everything heard is the question, pauses and all, until
+    /// it's let go ([`send_held`]).
+    Held = 3,
 }
 
 static CAPTURE: AtomicU8 = AtomicU8::new(Capture::Off as u8);
@@ -54,8 +57,26 @@ pub fn capture_mode() -> Capture {
     match CAPTURE.load(Ordering::Acquire) {
         1 => Capture::Listening,
         2 => Capture::Busy,
+        3 => Capture::Held,
         _ => Capture::Off,
     }
+}
+
+/// The microphone button was let go: what was said while it was held goes to the agent. This is
+/// the one change of capture mode that keeps the utterance in progress (Held to Busy: the speech
+/// thread ends and sends it); any other change drops it.
+pub fn send_held() {
+    SENT_HELD.store(true, Ordering::Release);
+    set_capture(Capture::Busy);
+}
+
+/// [`send_held`] was called since the last time this was: the speech thread owes the agent an
+/// answer (an utterance, or that nothing was said), even if it never saw the hold itself, because
+/// the button was pressed and let go between two of its frames.
+static SENT_HELD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_sent_held() -> bool {
+    SENT_HELD.swap(false, Ordering::AcqRel)
 }
 
 /// AFE stages forced by the scroll benchmark (bit 0: VAD, bit 1: AEC); `NOT_FORCED` lets the

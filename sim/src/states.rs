@@ -25,6 +25,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("live-card", "a live program's card after the home screen's clock"),
     ("live-narrow", "a live home screen of four narrow cards: values shrink to fit"),
     ("listening", "after the wake word"),
+    ("holding", "the microphone held: listening until it's let go"),
     ("working", "thinking, with the tool that's running in the top bar"),
     ("speaking", "an answer with a scene"),
     ("transcript", "the transcript sheet, swiped up"),
@@ -47,6 +48,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("offline", "no network, low battery"),
     ("settings-display", "settings: display"),
     ("settings-night", "settings: display, night mode on: the screen turns off when idle at night"),
+    ("settings-sound", "settings: sound, the wake word off"),
     ("settings-time", "settings: time"),
     ("settings-wifi", "settings: Wi-Fi"),
     ("settings-assistant", "settings: assistant"),
@@ -259,6 +261,12 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.handle(UiEvent::Assistant(AssistantState::Listening));
             app.handle(UiEvent::MicLevel(0.7));
         }
+        "holding" => {
+            app.handle(UiEvent::Assistant(AssistantState::Listening));
+            app.handle(UiEvent::Line { speaker: Speaker::Notice, text: "Listening… let go to send".into() });
+            app.handle(UiEvent::MicLevel(0.7));
+            app.window().global::<Status>().set_holding(true);
+        }
         "speaking" => {
             say(app, Speaker::User, "What's the weather this afternoon?");
             app.handle(UiEvent::Scene(scene(WEATHER)));
@@ -296,6 +304,10 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             model.set_night_enabled(true);
             model.set_night_screen(1);
             settings_section(app, 0);
+        }
+        "settings-sound" => {
+            app.window().global::<SettingsModel>().set_wake_word(false);
+            settings_section(app, 1);
         }
         "settings-time" => settings_section(app, 2),
         "settings-wifi" => settings_section(app, 3),

@@ -226,7 +226,7 @@ fn widget_heights() -> String {
          a line more); chart: its plot, plus {} for a label, {} for x labels and {} a legend row (names wrap onto more rows); progress {}; countdown {}; \
          icon {}; qr {} ({} with a label); button {}; toggle {}; slider {}; tiles {} with icons and details; agenda {} an \
          event ({} with a detail) and {} between; gauge {} ({} at span 1); chips {} a row; divider {}; clock {} (with the \
-         date; big digits at span 2 or more: {})",
+         date)",
         line(18.0),
         line(14.0),
         line(24.0),
@@ -261,7 +261,6 @@ fn widget_heights() -> String {
         h(r#"{"type":"chips","chips":["a"]}"#, 2),
         h(r#"{"type":"divider"}"#, 2),
         h(r#"{"type":"clock"}"#, 1),
-        h(r#"{"type":"clock"}"#, 2),
     )
 }
 
@@ -293,7 +292,7 @@ pub fn layout_guide(placing: Placing) -> String {
          \n\
          Where widgets go: charts, tables, tiles and agendas need span 2 or more (span 4 for more than 8 chart labels or \
          5 or more tiles). A one-row card holds one line: body or small text, chips or a divider. A stat needs rows 2 \
-         (3 with a title); a chart rows 3; a gauge rows 3 at span 1 and 4 wider; the clock rows 3 (4 for its big digits).",
+         (3 with a title); a chart rows 3; a gauge rows 3 at span 1 and 4 wider; the clock rows 3.",
         heights.join(", "),
         inside.join(", "),
         TITLE + SPACING,

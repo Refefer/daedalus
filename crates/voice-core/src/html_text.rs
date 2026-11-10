@@ -299,7 +299,11 @@ impl HtmlText {
                 _ => *dashes = 0,
             },
             State::Tag { quote } => match (*quote, b) {
-                (Some(q), _) if b == q => *quote = None,
+                (Some(q), _) if b == q => {
+                    *quote = None;
+                    // Kept, like the opening one: it's where the attribute's value ends.
+                    self.push_tag_byte(b);
+                }
                 (Some(_), _) => self.push_tag_byte(b),
                 (None, b'"' | b'\'') => {
                     *quote = Some(b);
@@ -947,7 +951,8 @@ mod tests {
         let long = "a sentence that is clearly long enough to count as article text";
         let html = format!(
             "<div role=navigation><div><p>{long}</p></div><p>{long}</p></div><div hidden><p>{long}</p></div>\
-             <section aria-hidden=\"true\"><p>{long}</p></section><p>kept: {long}</p><!-- <p>{long}</p> -->"
+             <section aria-hidden=\"true\"><p>{long}</p></section><p>kept: {long}</p><!-- <p>{long}</p> -->\
+             <div class=\"a\"hidden><p>{long}</p></div><nav class=\"b\" id=\"c\"><p>{long}</p></nav>"
         );
         assert_eq!(extract(&html).text, format!("kept: {long}"));
     }

@@ -66,8 +66,9 @@ fn decode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'%' if i + 2 < bytes.len() => {
-                if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(b);
+                let hex = |b: u8| (b as char).to_digit(16);
+                if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((high * 16 + low) as u8);
                     i += 3;
                     continue;
                 }
@@ -288,6 +289,8 @@ mod tests {
         assert!(parse_redirect("http://localhost:8765/?state=other&code=x", "st").unwrap_err().contains("different"));
         assert!(parse_redirect("http://localhost:8765/?error=access_denied&state=st", "st").unwrap_err().contains("access_denied"));
         assert!(parse_redirect("hello", "st").is_err());
+        // A "%" before something that isn't two hex digits stays as it is.
+        assert_eq!(parse_redirect("http://localhost:8765/?state=st&code=a%a\u{e9}", "st").unwrap(), "a%a\u{e9}");
         let body = code_request("4/0Ab", "v", "cid", Some("sec"), "http://localhost:8765");
         assert_eq!(body, "grant_type=authorization_code&code=4%2F0Ab&code_verifier=v&client_id=cid&redirect_uri=http%3A%2F%2Flocalhost%3A8765&client_secret=sec");
         assert_eq!(refresh_request("r", "cid", None, &["a", "b"]), "grant_type=refresh_token&refresh_token=r&client_id=cid&scope=a%20b");

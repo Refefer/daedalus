@@ -33,11 +33,11 @@ use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, add_narrati
 use voice_core::checks::{Check, asks_question};
 use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, NARRATION_GUIDE, time_line};
 use voice_core::scene::{Scene, ToolAction};
-use voice_core::settings::Settings;
+use voice_core::settings::{AfterAnswer, Settings, WakeWord};
 use voice_core::sse::SseParser;
 use voice_core::text::{SentenceSplitter, ThinkFilter, clean_for_speech, is_noise};
 use voice_core::tool_markup::{MarkupFilter, RETRY_NUDGE, recover};
-use w7c_ui::{AssistantState, Dictation, Speaker, UiEvent, UiHandle};
+use w7c_ui::{AssistantState, Dictation, Speaker, Talk, UiEvent, UiHandle};
 
 use crate::audio::{Audio, Capture, Player, clips, set_capture, spool};
 use crate::checker::Checker;
@@ -48,8 +48,9 @@ use api::Api;
 pub enum Request {
     /// The wake word: open a session, or interrupt and listen again.
     Wake,
-    /// The microphone button.
-    Talk,
+    /// The microphone button: held (listen until let go), tapped (listen until a pause), or let
+    /// go (send what was said).
+    Talk(Talk),
     /// The stop button: end the turn and the session.
     Stop,
     SpeechStarted,
@@ -136,8 +137,9 @@ fn cancelled() -> bool {
 pub fn send(request: Request) {
     if BUSY.load(Ordering::Acquire) {
         match request {
-            Request::Wake => interrupt(true),
-            Request::Stop => interrupt(false),
+            Request::Wake => interrupt(Capture::Listening),
+            Request::Talk(Talk::Hold) => interrupt(Capture::Held),
+            Request::Stop => interrupt(Capture::Off),
             _ => {}
         }
     }
@@ -151,19 +153,29 @@ pub fn send(request: Request) {
 
 /// Stops the running turn: silence now, then listen again or close. A stop after a wake-word
 /// interrupt still closes the conversation.
-fn interrupt(listen: bool) {
-    if cancelled() && listen {
+/// Stops the running turn, then listens (`Listening`: the wake word, with the chime; `Held`: the
+/// microphone button, held) or stops (`Off`).
+fn interrupt(to: Capture) {
+    if cancelled() && to != Capture::Off {
         return;
     }
-    log::info!("interrupted ({})", if listen { "wake word" } else { "stop" });
+    log::info!(
+        "interrupted ({})",
+        match to {
+            Capture::Listening => "wake word",
+            Capture::Held => "microphone held",
+            Capture::Off | Capture::Busy => "stop",
+        }
+    );
     CANCEL.store(true, Ordering::Release);
     if let Some(player) = PLAYER.get() {
         player.flush();
-        if listen {
+        if to == Capture::Listening {
             player.play(clips::chime());
         }
     }
-    set_capture(if listen { Capture::Listening } else { Capture::Off });
+    let listen = matches!(to, Capture::Listening | Capture::Held);
+    set_capture(if listen { to } else { Capture::Off });
     UiHandle.send(UiEvent::Assistant(if listen { AssistantState::Listening } else { AssistantState::Idle }));
 }
 
@@ -307,13 +319,15 @@ impl Agent {
                 (Some(since), _) => SPEAKING_LIMIT.saturating_sub(since.elapsed()),
                 (None, Some((_, since))) => DICTATE_WAIT.saturating_sub(since.elapsed()),
                 (None, None) if listening => listen_for().saturating_sub(self.last_activity.elapsed()),
-                (None, None) => Duration::from_secs(3600),
+                // Idle: wake now and then to forget an expired conversation.
+                (None, None) => HISTORY_TTL,
             };
             match requests.recv_timeout(timeout) {
-                Ok(Request::Wake | Request::Talk) => {
+                Ok(Request::Wake) => {
                     self.end_dictation(None);
                     self.open_session();
                 }
+                Ok(Request::Talk(talk)) => self.talk(talk),
                 Ok(Request::Stop) => {
                     self.end_dictation(None);
                     self.close_session();
@@ -323,6 +337,12 @@ impl Agent {
                     self.speaking = Some(Instant::now());
                 }
                 Ok(Request::SpeechPiece { generation, piece }) => self.hear_piece(generation, piece),
+                // The button was let go with nothing said (Held to Busy dropped it).
+                Ok(Request::SpeechDiscarded) if crate::audio::capture_mode() == Capture::Busy => {
+                    self.speaking = None;
+                    self.listen_or_wait();
+                    self.ui.send(UiEvent::Line { speaker: Speaker::Notice, text: "Didn't hear anything.".into() });
+                }
                 Ok(Request::SpeechDiscarded) => {
                     // The quiet wait starts again from here.
                     self.speaking = None;
@@ -371,13 +391,21 @@ impl Agent {
                     self.end_dictation(Some("Didn't hear anything.".into()));
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    self.history.expire(Instant::now());
                     let waited = listen_for();
                     if listening && self.last_activity.elapsed() >= waited {
                         log::info!("no speech for {} s; closing the conversation", waited.as_secs());
                         self.close_session();
                         self.ui.send(UiEvent::Said {
                             speaker: Speaker::Notice,
-                            text: format!("Stopped listening after {} s of quiet. Say \"Computer\" to start again.", waited.as_secs()),
+                            text: format!(
+                                "Stopped listening after {} s of quiet. {} to start again.",
+                                waited.as_secs(),
+                                match crate::settings::current().assistant.wake_word {
+                                    WakeWord::On => "Say \"Computer\" or hold the microphone",
+                                    WakeWord::Off => "Hold the microphone",
+                                }
+                            ),
                         });
                         let settings = crate::settings::current();
                         if settings.assistant.say_idle
@@ -471,6 +499,50 @@ impl Agent {
         self.player().play(clips::chime());
         set_capture(Capture::Listening);
         self.ui.send(UiEvent::Assistant(AssistantState::Listening));
+    }
+
+    /// The microphone button (`w7c_ui::Talk`).
+    fn talk(&mut self, talk: Talk) {
+        match talk {
+            // Listen until let go: like the wake word, but no chime (the button turning red is the
+            // cue, and the chime would be in the recording). Mid-answer, `send` already stopped
+            // the answer and set Held.
+            Talk::Hold => {
+                self.end_dictation(None);
+                self.last_activity = Instant::now();
+                self.addressed = true;
+                self.follow_ups = 0;
+                self.session = true;
+                set_capture(Capture::Held);
+                self.ui.send(UiEvent::Assistant(AssistantState::Listening));
+                self.ui.send(UiEvent::Line { speaker: Speaker::Notice, text: "Listening… let go to send".into() });
+            }
+            // A tap: listen until a pause, as before; the moment held is dropped.
+            Talk::Tapped => {
+                self.speaking = None;
+                self.end_dictation(None);
+                self.open_session();
+            }
+            Talk::Send if crate::audio::capture_mode() == Capture::Held => crate::audio::send_held(),
+            // It already ended (the longest utterance, or memory ran out) and was sent.
+            Talk::Send => {}
+        }
+    }
+
+    /// After an answer (or a hold with nothing said): listen for a follow-up, or wait for the wake
+    /// word or button (`assistant.after_answer`; the conversation is remembered either way).
+    fn listen_or_wait(&mut self) {
+        match crate::settings::current().assistant.after_answer {
+            AfterAnswer::Listen => {
+                set_capture(Capture::Listening);
+                self.ui.send(UiEvent::Assistant(AssistantState::Listening));
+                self.last_activity = Instant::now();
+            }
+            AfterAnswer::Wait => {
+                log::info!("waiting for the wake word or button");
+                self.close_session();
+            }
+        }
     }
 
     /// Whether someone is still speaking (an utterance is being heard). Past [`SPEAKING_LIMIT`]
@@ -613,12 +685,17 @@ impl Agent {
         let follow_up = matches!(input, Input::Speech(_)) && !self.addressed;
         let outcome = self.converse(input, follow_up);
 
-        let cancelled = cancelled();
-        if !cancelled {
+        if !cancelled() {
             self.player().wait_idle(Duration::from_secs(120));
-            std::thread::sleep(GUARD);
+            // An interrupt while the answer played flushed the player: no guard then.
+            if !cancelled() {
+                std::thread::sleep(GUARD);
+            }
         }
         BUSY.store(false, Ordering::Release);
+        // Read once the answer has played (that's when interrupts come), and cleared with the
+        // turn: what runs between turns (dictation, a goodbye, a widget's tool) isn't cancelled.
+        let cancelled = CANCEL.swap(false, Ordering::AcqRel);
         log::info!(
             "turn done in {} ms (agent stack left {} B)",
             self.turn_started.elapsed().as_millis(),
@@ -658,9 +735,7 @@ impl Agent {
             log::info!("{} follow-ups without the wake word; closing the conversation", self.follow_ups);
             self.close_session();
         } else {
-            set_capture(Capture::Listening);
-            self.ui.send(UiEvent::Assistant(AssistantState::Listening));
-            self.last_activity = Instant::now();
+            self.listen_or_wait();
         }
     }
 
@@ -725,8 +800,8 @@ impl Agent {
             prompt.push_str("\n\n");
             prompt.push_str(voice_core::live::AUTHORING_GUIDE);
         }
-        let mut messages = vec![Message::new(Role::System, prompt)];
-        messages.extend(self.history.snapshot(Instant::now()));
+        let system = Message::new(Role::System, prompt);
+        self.history.expire(Instant::now());
         let mut exchange = vec![Message::new(Role::User, user)];
         self.offered = crate::mcp::offered(&cancelled);
         let mut tool_definitions = tools::definitions(&self.offered, self.authoring);
@@ -752,10 +827,9 @@ impl Agent {
             }
             // The last round offers no tools, so the model has to answer.
             let tools: &[serde_json::Value] = if round == tool_rounds { &[] } else { &tool_definitions };
-            let mut request = messages.clone();
-            request.extend(exchange.iter().cloned());
-            let body = build_request(api.model_id(), &request, tools, api.options());
-            drop(request);
+            // The history is read in place: a long conversation's is tens of kilobytes.
+            let messages = std::iter::once(&system).chain(self.history.messages()).chain(&exchange);
+            let body = build_request(api.model_id(), messages, tools, api.options());
             let (round_text, calls, markup) = match self.stream_reply(&api, &body) {
                 Ok(result) => result,
                 Err(e) if !cancelled() && self.spoken.is_empty() && exchange.iter().any(|m| m.image.is_some()) => {

@@ -107,38 +107,61 @@ impl Message {
 
 /// The body of `POST /chat/completions` (streamed). `tools` is an array of OpenAI tool
 /// definitions; an empty array sends none. Unset options are left out.
-pub fn build_request(model: &str, messages: &[Message], tools: &[Value], options: &RequestOptions) -> String {
-    let mut body = json!({
-        "model": model,
-        "stream": true,
-        "messages": messages.iter().map(Message::to_json).collect::<Vec<_>>(),
-    });
-    if model.is_empty() {
+pub fn build_request<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>, tools: &[Value], options: &RequestOptions) -> String {
+    request_text(model, messages, tools, options, true)
+}
+
+/// A request's text. The options (with the extra parameters merged in) are a small JSON object;
+/// the messages and tools, nearly all of a long conversation's request, are written straight
+/// after them, one message's JSON at a time, rather than built as a JSON tree of their own (on
+/// the device that tree was several times the size of the text).
+fn request_text<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>, tools: &[Value], options: &RequestOptions, stream: bool) -> String {
+    let mut head = json!({ "stream": stream });
+    if !model.is_empty() {
         // No model id set: the server's default.
-        body.as_object_mut().expect("an object").remove("model");
-    }
-    if !tools.is_empty() {
-        body["tools"] = Value::Array(tools.to_vec());
+        head["model"] = model.into();
     }
     if let Some(t) = options.temperature {
-        body["temperature"] = t.get().into();
+        head["temperature"] = t.get().into();
     }
     if let Some(p) = options.top_p {
-        body["top_p"] = p.get().into();
+        head["top_p"] = p.get().into();
     }
     if let Some(n) = options.max_tokens {
-        body["max_tokens"] = n.get().into();
+        head["max_tokens"] = n.get().into();
     }
     if !options.stop.get().is_empty() {
-        body["stop"] = options.stop.get().into();
+        head["stop"] = options.stop.get().into();
     }
     if let Some(kwargs) = &options.chat_template_kwargs {
-        body["chat_template_kwargs"] = Value::Object(kwargs.get().clone());
+        head["chat_template_kwargs"] = Value::Object(kwargs.get().clone());
     }
     if let Some(extra) = &options.extra_params {
-        merge(&mut body, extra.get());
+        merge(&mut head, extra.get());
     }
-    body.to_string()
+    if let Value::Object(fields) = &mut head {
+        // These are ours, written below.
+        fields.remove("messages");
+        fields.remove("tools");
+        // Ours too: the caller reads the answer as a stream, or as one JSON document.
+        fields.insert("stream".into(), stream.into());
+    }
+    let mut out = head.to_string().into_bytes();
+    out.pop(); // the closing brace
+    out.extend_from_slice(b",\"messages\":[");
+    for (i, message) in messages.into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, &message.to_json()).expect("JSON into memory");
+    }
+    out.push(b']');
+    if !tools.is_empty() {
+        out.extend_from_slice(b",\"tools\":");
+        serde_json::to_writer(&mut out, tools).expect("JSON into memory");
+    }
+    out.push(b'}');
+    String::from_utf8(out).expect("JSON is UTF-8")
 }
 
 /// Merges `fields` into `body`: objects merge into objects at any depth (so
@@ -161,16 +184,12 @@ pub fn merge(body: &mut Value, fields: &serde_json::Map<String, Value>) {
 /// A non-streamed request without tools, for background work (the note taker): the whole answer
 /// comes back as one JSON response.
 pub fn build_request_once(model: &str, messages: &[Message], options: &RequestOptions) -> String {
-    let mut body: Value = serde_json::from_str(&build_request(model, messages, &[], options)).expect("our own JSON");
-    body["stream"] = false.into();
-    body.to_string()
+    request_text(model, messages, &[], options, false)
 }
 
 /// A non-streamed request that offers tools (a live program's `agent()`).
 pub fn build_request_once_with_tools(model: &str, messages: &[Message], tools: &[Value], options: &RequestOptions) -> String {
-    let mut body: Value = serde_json::from_str(&build_request(model, messages, tools, options)).expect("our own JSON");
-    body["stream"] = false.into();
-    body.to_string()
+    request_text(model, messages, tools, options, false)
 }
 
 /// The text (without any `<think>` block) and tool calls of a non-streamed chat completion.
@@ -400,7 +419,10 @@ impl History {
         Self { max_exchanges, ttl, exchanges: VecDeque::new(), last_used: None }
     }
 
-    fn expire(&mut self, now: Instant) {
+    /// Forgets the exchanges once the conversation has been idle longer than the TTL (also
+    /// done by [`snapshot`](Self::snapshot) and [`record`](Self::record)): call it while idle so
+    /// an old conversation doesn't stay in memory until the next one.
+    pub fn expire(&mut self, now: Instant) {
         if self.last_used.is_some_and(|t| now.saturating_duration_since(t) > self.ttl) {
             self.exchanges.clear();
         }
@@ -437,6 +459,12 @@ impl History {
 
     pub fn len(&self) -> usize {
         self.exchanges.len()
+    }
+
+    /// The remembered messages, oldest first, without copying them (call [`expire`](Self::expire)
+    /// first).
+    pub fn messages(&self) -> impl Iterator<Item = &Message> {
+        self.exchanges.iter().flatten()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -585,6 +613,25 @@ mod tests {
             serde_json::from_str(&build_request("m", &[], &[], &RequestOptions::default())).unwrap();
         assert!(default.get("chat_template_kwargs").is_none() && default.get("temperature").is_none());
         assert!(default.get("reasoning_effort").is_none(), "nothing model-specific by default");
+    }
+
+    #[test]
+    fn extra_parameters_cant_replace_the_messages_or_tools() {
+        let options: RequestOptions = serde_json::from_str(r#"{"extra_params":{"messages":[],"tools":[1],"top_k":20}}"#).unwrap();
+        let messages = [Message::new(Role::User, "hi \"there\"")];
+        let tools = [json!({"type": "function", "function": {"name": "f"}})];
+        let text = build_request("m", &messages, &tools, &options);
+        assert_eq!(text.matches("\"messages\"").count(), 1, "{text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["messages"][0]["content"], "hi \"there\"");
+        assert_eq!(body["tools"], json!(tools));
+        assert_eq!((body["top_k"].as_i64(), body["stream"].as_bool()), (Some(20), Some(true)));
+        let once: Value = serde_json::from_str(&build_request_once("m", &messages, &options)).unwrap();
+        assert_eq!((once["stream"].as_bool(), once.get("tools")), (Some(false), None));
+        // Nor whether the answer is streamed: the reader of the response depends on it.
+        let options: RequestOptions = serde_json::from_str(r#"{"extra_params":{"stream":false}}"#).unwrap();
+        let body: Value = serde_json::from_str(&build_request("m", &messages, &tools, &options)).unwrap();
+        assert_eq!(body["stream"].as_bool(), Some(true));
     }
 
     #[test]

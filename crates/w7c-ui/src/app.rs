@@ -11,11 +11,11 @@ use voice_core::display_text::sanitize;
 use voice_core::live::Placement;
 use voice_core::reminders::LocalDate;
 use voice_core::scene::{Keep, Scene, Widget};
-use voice_core::settings::{NightScreen, Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString};
+use voice_core::settings::{AfterAnswer, NightScreen, Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString, WakeWord};
 
 use crate::events::{
-    CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesAction, NotesShown, NotesState, ReminderRow, SetupStatus, UiEvent, WebStatus,
-    WifiStatus,
+    CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesAction, NotesShown, NotesState, ReminderRow, SetupStatus, Talk, UiEvent,
+    WebStatus, WifiStatus,
 };
 use crate::lists_view::Section;
 use crate::lists_view;
@@ -52,6 +52,8 @@ pub enum Change {
     WebEnabled,
     NightMode,
     NightScreen,
+    WakeWord,
+    AfterAnswer,
 }
 
 /// The backlight: on, dimmed (night mode; the pinned home scene stays readable), or off (night
@@ -108,8 +110,8 @@ pub trait Backend {
     fn live_action(&self, action: LiveAction);
     /// The user tapped Home over the assistant's scene: it's gone.
     fn scene_dismissed(&self);
-    /// The microphone button: start listening.
-    fn talk(&self);
+    /// The microphone button: held, tapped, or let go (see [`Talk`]).
+    fn talk(&self, talk: Talk);
     /// Stop speaking or listening.
     fn interrupt(&self);
     /// Turns the backlight on or off (screen sleep).
@@ -123,7 +125,65 @@ pub trait Backend {
 const TRANSCRIPT_MAX: usize = 50;
 
 /// The hint on the conversation line when nothing has been said.
-const IDLE_HINT: &str = "Say \"Computer\" or tap the microphone";
+fn idle_hint(wake: WakeWord) -> &'static str {
+    match wake {
+        WakeWord::On => "Say \"Computer\" or hold the microphone",
+        WakeWord::Off => "Hold the microphone and speak",
+    }
+}
+
+/// Charts' plots are drawn this long after their scene: the frame drawn meanwhile drops the
+/// previous scene's plots, so the two are never held at once (each can be half a megabyte).
+const PLOT_AFTER: Duration = Duration::from_millis(50);
+
+/// Charts' plots are freed once the canvas has been out of sight this long (settings open, the
+/// screen off), and drawn again when it's back.
+const PLOTS_KEPT_HIDDEN: Duration = Duration::from_secs(30);
+
+/// A press shorter than this is a tap.
+const TAP_MAX: Duration = Duration::from_millis(400);
+
+/// The microphone button's press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TalkPress {
+    Up,
+    /// Pressed while the assistant was active: let go before `TAP_MAX` it stops, held on it talks.
+    Pending { since: Instant },
+    /// Listening while held (`since`: when the hold began, to tell a tap from a hold).
+    Holding { since: Instant },
+}
+
+/// What a press or release asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressStep {
+    Talk(Talk),
+    /// Stop the assistant (a tap while it was active).
+    Stop,
+    Nothing,
+}
+
+/// The button went down (`active`: the assistant is listening, thinking or speaking).
+fn talk_down(active: bool, now: Instant) -> (TalkPress, PressStep) {
+    if active { (TalkPress::Pending { since: now }, PressStep::Nothing) } else { (TalkPress::Holding { since: now }, PressStep::Talk(Talk::Hold)) }
+}
+
+/// A pending press is still down after `TAP_MAX`: it's a hold, so it talks.
+fn talk_held_on(press: TalkPress) -> (TalkPress, PressStep) {
+    match press {
+        TalkPress::Pending { since } => (TalkPress::Holding { since }, PressStep::Talk(Talk::Hold)),
+        press => (press, PressStep::Nothing),
+    }
+}
+
+/// The button came up at `now`.
+fn talk_up(press: TalkPress, now: Instant) -> PressStep {
+    match press {
+        TalkPress::Up => PressStep::Nothing,
+        TalkPress::Pending { .. } => PressStep::Stop,
+        TalkPress::Holding { since } if now - since < TAP_MAX => PressStep::Talk(Talk::Tapped),
+        TalkPress::Holding { .. } => PressStep::Talk(Talk::Send),
+    }
+}
 
 pub struct App {
     window: AppWindow,
@@ -136,6 +196,8 @@ pub struct App {
     live: RefCell<Vec<(String, Placement, Scene)>>,
     /// What the canvas shows: the agent's scene, a live program's home, or home with live cards.
     canvas: RefCell<Scene>,
+    /// When the countdowns on the canvas end (kept across redraws).
+    countdowns: RefCell<Vec<scene_view::CountdownEnd>>,
     /// The notes on the notes screen, and whether the screen is open.
     notes: RefCell<Option<NotesShown>>,
     notes_open: Cell<bool>,
@@ -168,6 +230,16 @@ pub struct App {
     /// The agent turned the screen off: it stays off until touched, night or not.
     off_by_agent: Cell<bool>,
     ticker: slint::Timer,
+    talk_press: Cell<TalkPress>,
+    /// Draws the charts' plots once the scene's cards are on screen (see [`PLOT_AFTER`]).
+    plot_timer: slint::Timer,
+    /// A chart's plot isn't drawn: there was no memory for it, or it was freed while the canvas
+    /// couldn't be seen. The tick draws it once it can be seen.
+    plots_missing: Cell<bool>,
+    /// Since when the canvas can't be seen (see [`App::canvas_seen`]).
+    hidden_since: Cell<Option<Instant>>,
+    /// Turns a pending press (while the assistant was active) into a hold.
+    talk_timer: slint::Timer,
     /// Bumped whenever the controller changes what the canvas shows (see [`CanvasView`]).
     canvas_generation: Cell<u32>,
     /// The (dark theme, custom colours) the scene was last drawn with.
@@ -213,6 +285,7 @@ impl App {
             overlay: RefCell::new(None),
             live: RefCell::new(Vec::new()),
             canvas: RefCell::new(Scene::default_home()),
+            countdowns: RefCell::default(),
             notes: RefCell::new(None),
             notes_open: Cell::new(false),
             lists: RefCell::default(),
@@ -236,6 +309,11 @@ impl App {
             power: Cell::new(ScreenPower::On),
             off_by_agent: Cell::new(false),
             ticker: slint::Timer::default(),
+            talk_press: Cell::new(TalkPress::Up),
+            plot_timer: slint::Timer::default(),
+            plots_missing: Cell::new(false),
+            hidden_since: Cell::new(None),
+            talk_timer: slint::Timer::default(),
             canvas_generation: Cell::new(0),
             drawn_style: Cell::new(None),
         });
@@ -243,7 +321,7 @@ impl App {
         app.connect();
         app.apply_settings();
         app.render_scene();
-        app.set_line(Speaker::Notice, IDLE_HINT);
+        app.set_line(Speaker::Notice, app.idle_hint());
         app.tick();
         let weak = Rc::downgrade(&app);
         app.ticker.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
@@ -291,7 +369,7 @@ impl App {
                 if state == AssistantState::Listening {
                     self.set_line(Speaker::Notice, "Listening…");
                 } else if state == AssistantState::Idle && status.get_line_speaker() == Speaker::Notice {
-                    self.set_line(Speaker::Notice, IDLE_HINT);
+                    self.set_line(Speaker::Notice, self.idle_hint());
                 }
             }
             UiEvent::MicLevel(level) => status.set_mic_level(level.clamp(0.0, 1.0)),
@@ -374,10 +452,14 @@ impl App {
                 self.shown_minute.set(None);
                 self.apply_settings();
                 self.restyle();
+                // The wake word may have been turned on or off (from the web page).
+                self.show_idle_hint();
+                self.render_lists();
                 self.tick();
             }
             UiEvent::Setup(setup) => self.apply_setup(setup),
             UiEvent::Scene(scene) => {
+                scene_view::restart_countdowns(&scene, &mut self.countdowns.borrow_mut());
                 if scene.keep() == Keep::Home {
                     *self.home.borrow_mut() = *scene;
                     *self.overlay.borrow_mut() = None;
@@ -392,6 +474,7 @@ impl App {
                 }
             }
             UiEvent::LiveScene { id, placement, scene } => {
+                scene_view::restart_countdowns(&scene, &mut self.countdowns.borrow_mut());
                 {
                     let mut live = self.live.borrow_mut();
                     match live.iter_mut().find(|(i, _, _)| *i == id) {
@@ -495,6 +578,18 @@ impl App {
     /// Once a second: the clocks, and screen sleep. The clocks keep going while the screen is
     /// dimmed (it's still readable) or off.
     fn tick(&self) {
+        if self.canvas_seen() {
+            self.hidden_since.set(None);
+            if self.plots_missing.get() {
+                self.plot_charts();
+            }
+        } else {
+            let since = self.hidden_since.get().unwrap_or_else(Instant::now);
+            self.hidden_since.set(Some(since));
+            if since.elapsed() >= PLOTS_KEPT_HIDDEN && scene_view::drop_plots(&self.shown.borrow()) {
+                self.plots_missing.set(true);
+            }
+        }
         let asleep = self.asleep.get();
         self.window.global::<Clock>().set_now_s(self.now_s());
         let clock_24h = self.settings.borrow().time.clock_24h;
@@ -568,10 +663,33 @@ impl App {
         *self.canvas.borrow_mut() = self.compose_canvas();
         let style = self.scene_style();
         self.drawn_style.set(Some((self.window.global::<Theme>().get_dark(), style.custom_colors)));
-        let (cards, height) = self.with_scene(|scene| scene_view::cards(scene, self.now_s(), &mut self.shown.borrow_mut(), &style));
+        let now_s = self.now_s();
+        let (cards, height) = self.with_scene(|scene| scene_view::cards(scene, now_s, &mut self.shown.borrow_mut(), &style));
+        self.with_scene(|scene| scene_view::anchor_countdowns(scene, &self.shown.borrow(), now_s, &mut self.countdowns.borrow_mut()));
         self.window.set_cards(cards);
         self.window.set_cards_height(height);
         self.show_screens();
+        // Restarted by each new scene: only the latest one's charts are drawn.
+        self.plot_timer.start(slint::TimerMode::SingleShot, PLOT_AFTER, || with_app(App::plot_charts));
+    }
+
+    fn plot_charts(&self) {
+        if !self.canvas_seen() {
+            self.plots_missing.set(true);
+            return;
+        }
+        let style = self.scene_style();
+        let all = self.with_scene(|scene| scene_view::plot_charts(scene, &self.shown.borrow(), &style));
+        self.plots_missing.set(!all);
+    }
+
+    /// Whether the canvas can be seen: the screen is on (dimmed counts) and no other screen
+    /// covers it. Charts' plots are only kept while it can.
+    fn canvas_seen(&self) -> bool {
+        self.power.get() != ScreenPower::Off
+            && self.window.get_screen() == Screen::Home
+            && !self.window.get_notes_visible()
+            && !self.window.get_lists_visible()
     }
 
     /// Colours for the scene: the setting, and the theme's colours for images.
@@ -591,6 +709,7 @@ impl App {
                 ],
                 line: rgb(theme.get_line()),
                 track: rgb(theme.get_surface_high()),
+                surface: rgb(theme.get_surface()),
             },
         }
     }
@@ -670,6 +789,7 @@ impl App {
                 &mut self.lists_section.borrow_mut(),
                 self.lists_loaded.get(),
                 self.today(),
+                self.settings.borrow().assistant.wake_word,
             );
             model.set_sections(ModelRc::new(VecModel::from(r.sections)));
             model.set_selected(r.selected);
@@ -910,7 +1030,13 @@ impl App {
             app.window.set_transcript_open(false);
             app.window.set_screen(Screen::Settings);
         }));
-        status.on_talk(on(|app| app.backend.talk()));
+        let weak = Rc::downgrade(self);
+        status.on_talk_down(move |active| {
+            if let Some(app) = weak.upgrade() {
+                app.talk_down(active);
+            }
+        });
+        status.on_talk_up(on(|app| app.talk_up()));
         status.on_interrupt(on(|app| app.backend.interrupt()));
 
         let actions = self.window.global::<CanvasActions>();
@@ -1039,7 +1165,72 @@ impl App {
                 app.change(Change::NightScreen, |s| s.display.night.screen = screen);
             }
         });
+        let weak = Rc::downgrade(self);
+        model.on_wake_word_changed(move |on| {
+            if let Some(app) = weak.upgrade() {
+                let wake = if on { WakeWord::On } else { WakeWord::Off };
+                app.change(Change::WakeWord, |s| s.assistant.wake_word = wake);
+                app.show_idle_hint();
+                app.render_lists();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        model.on_hands_free_changed(move |on| {
+            if let Some(app) = weak.upgrade() {
+                let after = if on { AfterAnswer::Listen } else { AfterAnswer::Wait };
+                app.change(Change::AfterAnswer, |s| s.assistant.after_answer = after);
+            }
+        });
         self.window.global::<Setup>().on_cancel(on(|app| app.backend.cancel_setup()));
+    }
+
+    fn idle_hint(&self) -> &'static str {
+        idle_hint(self.settings.borrow().assistant.wake_word)
+    }
+
+    /// Puts the idle hint (for the wake word setting) where it shows.
+    fn show_idle_hint(&self) {
+        let status = self.window.global::<Status>();
+        status.set_idle_hint(self.idle_hint().into());
+        if status.get_assistant() == AssistantState::Idle && status.get_line_speaker() == Speaker::Notice {
+            self.set_line(Speaker::Notice, self.idle_hint());
+        }
+    }
+
+    /// The microphone went down: a hold listens at once, unless the assistant is active, when it
+    /// waits to see whether this is a tap (stop) or a hold (talk).
+    fn talk_down(self: &Rc<Self>, active: bool) {
+        let (press, step) = talk_down(active, Instant::now());
+        self.talk_press.set(press);
+        self.press_step(step);
+        if matches!(press, TalkPress::Pending { .. }) {
+            let weak = Rc::downgrade(self);
+            self.talk_timer.start(slint::TimerMode::SingleShot, TAP_MAX, move || {
+                if let Some(app) = weak.upgrade() {
+                    let (press, step) = talk_held_on(app.talk_press.get());
+                    app.talk_press.set(press);
+                    app.press_step(step);
+                }
+            });
+        }
+    }
+
+    fn talk_up(&self) {
+        self.talk_timer.stop();
+        let step = talk_up(self.talk_press.replace(TalkPress::Up), Instant::now());
+        self.window.global::<Status>().set_holding(false);
+        self.press_step(step);
+    }
+
+    fn press_step(&self, step: PressStep) {
+        match step {
+            PressStep::Talk(talk) => {
+                self.window.global::<Status>().set_holding(talk == Talk::Hold);
+                self.backend.talk(talk);
+            }
+            PressStep::Stop => self.backend.interrupt(),
+            PressStep::Nothing => {}
+        }
     }
 
     fn apply_web(&self, status: WebStatus) {
@@ -1099,6 +1290,9 @@ impl App {
         model.set_web_enabled(settings.web.enabled);
         model.set_night_enabled(settings.display.night.enabled);
         model.set_night_screen(i32::from(settings.display.night.screen == NightScreen::Off));
+        model.set_wake_word(settings.assistant.wake_word == WakeWord::On);
+        model.set_hands_free(settings.assistant.after_answer == AfterAnswer::Listen);
+        self.window.global::<Status>().set_idle_hint(idle_hint(settings.assistant.wake_word).into());
         model.set_night_hours(format!("{} to {}", settings.display.night.from.as_str(), settings.display.night.to.as_str()).into());
 
         // Each role: its model, the id it asks for, and the provider it's on.
@@ -1299,6 +1493,28 @@ mod tests {
         assert_eq!(format_time(&T, false), "12:05 AM");
         assert_eq!(format_time(&LocalTime { hour: 14, ..T }, false), "2:05 PM");
         assert_eq!(format_date(&T), "Thu 29 Oct");
+    }
+
+    #[test]
+    fn the_talk_button_taps_and_holds() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        // Idle: listening starts at the press; a quick release is a tap, a long one sends.
+        let (press, step) = talk_down(false, t0);
+        assert_eq!(step, PressStep::Talk(Talk::Hold));
+        assert_eq!(talk_up(press, ms(100)), PressStep::Talk(Talk::Tapped));
+        assert_eq!(talk_up(press, ms(2000)), PressStep::Talk(Talk::Send));
+        // Active: nothing until it's known; a tap stops.
+        let (press, step) = talk_down(true, t0);
+        assert_eq!(step, PressStep::Nothing);
+        assert_eq!(talk_up(press, ms(150)), PressStep::Stop);
+        // Held past a tap: it talks, and letting go soon after still sends (the hold began at the press).
+        let (held, step) = talk_held_on(press);
+        assert_eq!(step, PressStep::Talk(Talk::Hold));
+        assert_eq!(talk_up(held, ms(450)), PressStep::Talk(Talk::Send));
+        // The timer after a release, or a stray release, does nothing.
+        assert_eq!(talk_held_on(TalkPress::Up), (TalkPress::Up, PressStep::Nothing));
+        assert_eq!(talk_up(TalkPress::Up, ms(10)), PressStep::Nothing);
     }
 
     #[test]

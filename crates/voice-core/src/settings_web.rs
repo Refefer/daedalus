@@ -224,13 +224,25 @@ pub const SCHEMA: &[Field] = &[
                         "listen_for",
                         "Stop listening after",
                         int(ListenSecs::MIN as i64, ListenSecs::MAX as i64, "s"),
-                        "Seconds without speech before the device stops listening and says so on screen",
+                        "Seconds without speech before the device stops listening and says so on screen (when it listens after an answer)",
                     ),
                     helped(
                         "end_pause_ms",
                         "Pause that ends your turn",
                         int(EndPause::MIN as i64, EndPause::MAX as i64, "ms"),
                         "How long you can pause mid-sentence before the device takes what you said and answers. Longer leaves time to think; shorter answers sooner",
+                    ),
+                    helped(
+                        "wake_word",
+                        "Wake word",
+                        Kind::Choice(&[("on", "Say \"Computer\""), ("off", "Button only")]),
+                        "Off: hold (or tap) the microphone on the screen to ask something",
+                    ),
+                    helped(
+                        "after_answer",
+                        "After an answer",
+                        Kind::Choice(&[("listen", "Listens for a follow-up"), ("wait", "Waits for the wake word or button")]),
+                        "Listens: for the seconds above, no wake word needed",
                     ),
                     helped("say_idle", "Say when it stops listening", Kind::Bool, "Also say it out loud"),
                     helped(
@@ -398,7 +410,7 @@ pub const SCHEMA: &[Field] = &[
         "recording",
         "Recording and notes",
         Kind::Object(&[
-            field(
+            helped(
                 "wake_word",
                 "Wake word while recording",
                 Kind::Choice(&[
@@ -406,6 +418,7 @@ pub const SCHEMA: &[Field] = &[
                     ("answer_unnoted", "Answer, leave it out of the notes"),
                     ("ignore", "Ignore"),
                 ]),
+                "When the wake word is on (Assistant)",
             ),
             field(
                 "max_hours",

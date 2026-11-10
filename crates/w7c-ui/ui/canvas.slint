@@ -34,6 +34,8 @@ export struct ChartData {
     legend: [LegendRowData],
     strips: [image],
     strip-height: length,
+    // Instead of the plot when there wasn't the memory to draw it.
+    note: string,
 }
 
 // Tables: column widths from Rust, so every row lines up; cells wrap, and a row is as tall as
@@ -94,8 +96,6 @@ export struct WidgetData {
     image: image,
     // clock: show the date.
     date: bool,
-    // clock: the big digits (a wide card with room for them).
-    wide: bool,
     // The height the scene layout gave it (voice-core scene/layout.rs), which it's drawn at.
     height: length,
     // text, stat, icon: 0 start, 1 center, 2 end.
@@ -190,14 +190,14 @@ component WidgetView inherits Rectangle {
             spacing: 0;
             Text {
                 text: Clock.time;
-                font-size: w.wide ? 112px : 48px;
+                font-size: 48px;
                 color: Theme.text;
                 horizontal-alignment: center;
             }
 
             if w.date: Text {
                 text: Clock.date;
-                font-size: w.wide ? 24px : 18px;
+                font-size: 18px;
                 color: Theme.text-dim;
                 horizontal-alignment: center;
             }
@@ -387,6 +387,14 @@ component WidgetView inherits Rectangle {
                         source: strip;
                         width: parent.width;
                         height: min(w.chart.strip-height, parent.height - self.y);
+                    }
+                    if w.chart.note != "": Text {
+                        text: w.chart.note;
+                        font-size: 14px;
+                        color: Theme.text-dim;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
                     }
                     for value in w.chart.values: Text {
                         x: value.x - 30px;

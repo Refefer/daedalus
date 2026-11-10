@@ -8,7 +8,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use w7c_ui::App;
 use w7c_ui::slint::platform::software_renderer::{
     LineBufferProvider, MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel,
@@ -94,7 +94,7 @@ pub fn natural_widths(cases: &[(&str, f32)]) -> Result<Vec<f32>> {
         probe.set_large(match *size {
             14.0 => false,
             18.0 => true,
-            _ => bail!("the text probe has no {size}px"),
+            _ => anyhow::bail!("the text probe has no {size}px"),
         });
         probe.show().map_err(platform)?;
         widths.push(probe.get_natural());

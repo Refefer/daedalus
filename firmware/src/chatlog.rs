@@ -124,16 +124,17 @@ impl ChatLog {
             let body = serde_json::from_str::<Value>(body).unwrap_or_else(|_| body.into());
             return self.write("request", json!({ "to": to, "body": body }));
         }
+        // Written in parts, so the body (tens of kilobytes) isn't copied into the line.
         let head = json!({ "at": now(), "event": "request", "to": to }).to_string();
-        let mut text = String::with_capacity(head.len() + body.len() + 10);
-        text.push_str(&head[..head.len() - 1]);
-        text.push_str(",\"body\":");
-        text.push_str(body);
-        text.push_str("}\n");
-        self.append(text.as_bytes());
+        self.append_parts(&[&head.as_bytes()[..head.len() - 1], b",\"body\":", body.as_bytes(), b"}\n"]);
     }
 
     fn append(&self, bytes: &[u8]) {
+        self.append_parts(&[bytes]);
+    }
+
+    /// Appends `parts` as one line, under the lock so no other line lands between them.
+    fn append_parts(&self, parts: &[&[u8]]) {
         let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         // A new file: make room for it first.
         if !self.path.exists()
@@ -145,7 +146,11 @@ impl ChatLog {
             }
             prune(dir);
         }
-        let result = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).and_then(|mut f| f.write_all(bytes));
+        let result = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut f| parts.iter().try_for_each(|part| f.write_all(part)));
         if let Err(e) = result {
             log::warn!("chat log {}: {e}", self.path.display());
         }

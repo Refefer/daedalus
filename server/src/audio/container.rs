@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::io::Cursor;
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
@@ -25,20 +26,54 @@ impl Decoded {
 
 const SUPPORTED: &str = "supported formats are wav, ogg (opus), mp3, flac and m4a";
 
+/// The audio is longer than the caller allows (an error from [`decode_upload_within`]).
+#[derive(Debug)]
+pub struct TooLong {
+    pub limit: Duration,
+}
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the audio is longer than the limit of {}s", self.limit.as_secs())
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// Stops decoding as soon as the audio is known to be too long: a small file can hold hours of
+/// it (silence compresses to nearly nothing), which would otherwise be decoded in full first.
+#[derive(Clone, Copy)]
+struct Limit(Duration);
+
+impl Limit {
+    fn check(self, samples: usize, sample_rate: u32) -> anyhow::Result<()> {
+        if sample_rate > 0 && samples as f64 / sample_rate as f64 > self.0.as_secs_f64() {
+            return Err(TooLong { limit: self.0 }.into());
+        }
+        Ok(())
+    }
+}
+
 /// Decode an uploaded audio file of any supported format to mono samples. Errors describe what
 /// is wrong with the file, so they can be returned to the client as-is.
 pub fn decode_upload(bytes: &[u8], filename: Option<&str>) -> anyhow::Result<Decoded> {
+    decode_upload_within(bytes, filename, Duration::MAX)
+}
+
+/// [`decode_upload`], failing with [`TooLong`] (without decoding the rest) past `max` of audio.
+pub fn decode_upload_within(bytes: &[u8], filename: Option<&str>, max: Duration) -> anyhow::Result<Decoded> {
     if bytes.is_empty() {
         bail!("the audio file is empty");
     }
+    let limit = Limit(max);
     let decoded = if bytes.starts_with(b"RIFF") {
-        decode_wav(bytes)?
+        decode_wav(bytes, limit)?
     } else if bytes.starts_with(b"OggS") {
-        decode_ogg_opus(bytes)?
+        decode_ogg_opus(bytes, limit)?
     } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         bail!("WebM/Matroska audio is not supported; {SUPPORTED}");
     } else {
-        decode_with_symphonia(bytes, filename)?
+        decode_with_symphonia(bytes, filename, limit)?
     };
     if decoded.samples.is_empty() {
         bail!("the audio file contains no samples");
@@ -53,9 +88,14 @@ fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
     interleaved.chunks_exact(channels).map(|c| c.iter().sum::<f32>() / channels as f32).collect()
 }
 
-fn decode_wav(bytes: &[u8]) -> anyhow::Result<Decoded> {
+fn decode_wav(bytes: &[u8], limit: Limit) -> anyhow::Result<Decoded> {
     let mut reader = hound::WavReader::new(Cursor::new(bytes)).context("invalid WAV file")?;
     let spec = reader.spec();
+    if spec.sample_rate == 0 {
+        bail!("invalid WAV file: a sample rate of 0");
+    }
+    // From the header, before reading a sample.
+    limit.check(reader.duration() as usize, spec.sample_rate)?;
     let interleaved: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
         hound::SampleFormat::Int => {
@@ -67,7 +107,7 @@ fn decode_wav(bytes: &[u8]) -> anyhow::Result<Decoded> {
 }
 
 /// Ogg/Opus per RFC 7845, decoded at 48 kHz.
-fn decode_ogg_opus(bytes: &[u8]) -> anyhow::Result<Decoded> {
+fn decode_ogg_opus(bytes: &[u8], limit: Limit) -> anyhow::Result<Decoded> {
     const RATE: u32 = 48_000;
     let mut reader = PacketReader::new(Cursor::new(bytes));
     let head = reader.read_packet().context("invalid Ogg file")?.ok_or_else(|| anyhow!("empty Ogg file"))?;
@@ -97,12 +137,13 @@ fn decode_ogg_opus(bytes: &[u8]) -> anyhow::Result<Decoded> {
         }
         let n = decoder.decode_float(&packet.data, &mut buf, false).context("invalid Opus packet")?;
         samples.extend(downmix(&buf[..n * channels], channels));
+        limit.check(samples.len().saturating_sub(pre_skip), RATE)?;
     }
     samples.drain(..pre_skip.min(samples.len()));
     Ok(Decoded { samples, sample_rate: RATE })
 }
 
-fn decode_with_symphonia(bytes: &[u8], filename: Option<&str>) -> anyhow::Result<Decoded> {
+fn decode_with_symphonia(bytes: &[u8], filename: Option<&str>, limit: Limit) -> anyhow::Result<Decoded> {
     use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
@@ -144,6 +185,7 @@ fn decode_with_symphonia(bytes: &[u8], filename: Option<&str>) -> anyhow::Result
         let channels = spec.channels().count();
         buffer.copy_to_vec_interleaved(&mut interleaved);
         samples.extend(downmix(&interleaved, channels));
+        limit.check(samples.len(), sample_rate)?;
     }
     if sample_rate == 0 {
         bail!("could not determine the sample rate");
@@ -397,6 +439,14 @@ mod tests {
     #[test]
     fn rejects_garbage_and_unsupported_containers() {
         assert!(decode_upload(b"", None).is_err());
+        // Two seconds of audio against a one-second limit, and a header claiming a rate of 0.
+        let wav = wav_bytes(&vec![0.0; 32_000], 16_000).unwrap();
+        let err = decode_upload_within(&wav, None, Duration::from_secs(1)).unwrap_err();
+        assert!(err.downcast_ref::<TooLong>().is_some(), "{err:#}");
+        assert!(decode_upload_within(&wav, None, Duration::from_secs(3)).is_ok());
+        let mut no_rate = wav.to_vec();
+        no_rate[24..28].fill(0);
+        assert!(decode_upload(&no_rate, None).is_err());
         assert!(decode_upload(b"definitely not audio at all", Some("x.wav")).is_err());
         let webm = [0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0];
         assert!(decode_upload(&webm, None).unwrap_err().to_string().contains("WebM"));

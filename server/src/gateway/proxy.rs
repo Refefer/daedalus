@@ -42,6 +42,11 @@ pub async fn handler(State(state): State<Arc<AppState>>, req: Request) -> Result
         .upstream
         .join(parts.uri.path().trim_start_matches('/'))
         .map_err(|e| ApiError::invalid(format!("bad path: {e}")))?;
+    // A path can be a whole URL ("/v1/http://other.host/…") or climb out ("/v1/../admin"):
+    // joined, it must still be under the upstream's base, which is where the key may go.
+    if url.origin() != gw.upstream.origin() || !url.path().starts_with(gw.upstream.path()) {
+        return Err(ApiError::invalid("bad path: not under the upstream's base URL"));
+    }
     url.set_query(parts.uri.query());
 
     let mut headers = HeaderMap::new();

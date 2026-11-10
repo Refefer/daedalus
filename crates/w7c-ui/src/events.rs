@@ -140,6 +140,18 @@ pub enum ListAction {
     NewList { name: String },
 }
 
+/// The microphone button, as the controller reads it (`App`'s press handling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Talk {
+    /// Pressed and held (or, while the assistant was active, held past a tap): listen until it's
+    /// let go, pauses and all.
+    Hold,
+    /// A quick tap while idle: listen until a pause, as for the wake word.
+    Tapped,
+    /// Let go after holding: what was said is the question.
+    Send,
+}
+
 /// What a dictated phrase becomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dictation {

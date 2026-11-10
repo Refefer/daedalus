@@ -47,12 +47,19 @@ pub fn read<R>(f: impl FnOnce(&Lists) -> R) -> Result<R, String> {
     LISTS.lock().expect("lists").as_ref().map(f).ok_or_else(|| "lists need the memory card".to_owned())
 }
 
-/// Changes the lists; if `f` succeeds they're saved and the screen updates.
+/// Changes the lists; if `f` succeeds they're saved and the screen updates, and if it fails
+/// they're as they were (whatever it changed before failing).
 pub fn change<R>(f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, String> {
     let mut guard = LISTS.lock().expect("lists");
     let lists = guard.as_mut().ok_or("lists need the memory card")?;
     let before = lists.clone();
-    let result = f(lists)?;
+    let result = match f(lists) {
+        Ok(result) => result,
+        Err(e) => {
+            *lists = before;
+            return Err(e);
+        }
+    };
     if *lists != before {
         let reminders = lists.settle_reminders(&before);
         if let Err(e) = save(lists) {
