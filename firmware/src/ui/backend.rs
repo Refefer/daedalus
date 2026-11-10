@@ -261,6 +261,9 @@ impl Backend for FirmwareBackend {
         if !enabled && let Err(e) = self.expander.borrow_mut().set_backlight_enabled(false) {
             log::warn!("switching the backlight off: {e:#}");
         }
+        if power == ScreenPower::On {
+            crate::live::woke();
+        }
     }
 
     /// Applies settings changed elsewhere (agent tools, the web page).
@@ -298,8 +301,11 @@ impl Backend for FirmwareBackend {
         };
         match action {
             Some(Action::Say(say)) => agent::send(Request::Text(say.say.clone())),
-            Some(Action::Tool(tool)) if crate::confirm::answer(tool) || crate::live::answer(tool) => {}
+            Some(Action::Tool(tool)) if crate::confirm::answer(tool) || crate::live::answer(tool, value.clone()) => {}
             Some(Action::Tool(tool)) => agent::send(Request::WidgetTool(tool.clone(), value)),
+            // Only a live program's scene has these, and there they're bound to the program
+            // (a tool action) before they reach the screen.
+            Some(Action::Event(event)) => log::warn!("event {:?} outside a live program", event.event.as_str()),
             None => {}
         }
     }

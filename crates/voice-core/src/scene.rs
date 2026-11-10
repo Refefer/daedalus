@@ -258,11 +258,50 @@ pub struct ToolAction {
     pub value_arg: Option<String>,
 }
 
+/// Most bytes of JSON an event's `args` may be.
+pub const MAX_EVENT_ARGS: usize = 512;
+
+/// A tap handed back to the live program that drew the widget: it runs again with the event in
+/// `ctx.event`. Only a live program's scene can use it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventAction {
+    pub event: EventName,
+    #[serde(default)]
+    pub args: serde_json::Map<String, serde_json::Value>,
+}
+
+/// An event's name: 1–32 of letters, digits, `_` and `-`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EventName(String);
+
+impl EventName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for EventName {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        let ok = (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if ok { Ok(Self(s)) } else { Err("an event name is 1–32 of letters, digits, _ and -".into()) }
+    }
+}
+
+impl From<EventName> for String {
+    fn from(name: EventName) -> String {
+        name.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Action {
     Say(SayAction),
     Tool(ToolAction),
+    Event(EventAction),
 }
 
 /// A list entry: a plain string, or an object with details.
@@ -492,6 +531,23 @@ impl Widget {
         }
     }
 
+    /// What using it does, for the widgets that do something.
+    pub fn action(&self) -> Option<&Action> {
+        match self {
+            Self::Button { action, .. } => Some(action),
+            Self::Toggle { action, .. } | Self::Slider { action, .. } => action.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn action_mut(&mut self) -> Option<&mut Action> {
+        match self {
+            Self::Button { action, .. } => Some(action),
+            Self::Toggle { action, .. } | Self::Slider { action, .. } => action.as_mut(),
+            _ => None,
+        }
+    }
+
     /// The colours it uses.
     fn colors(&self) -> Vec<Color> {
         match self {
@@ -517,6 +573,11 @@ impl Widget {
                 Err((name, "must be a number".into()))
             }
         };
+        if let Some(Action::Event(event)) = self.action()
+            && serde_json::Value::Object(event.args.clone()).to_string().len() > MAX_EVENT_ARGS
+        {
+            return Err(("action.args", format!("must be at most {MAX_EVENT_ARGS} bytes")));
+        }
         match self {
             Self::List { items, .. } if items.is_empty() || items.len() > MAX_LIST_ITEMS => {
                 Err(("items", format!("must have 1–{MAX_LIST_ITEMS} entries")))
@@ -744,6 +805,25 @@ impl Scene {
 
     pub fn cards(&self) -> &[Card] {
         &self.cards
+    }
+
+    /// What each widget that does something does.
+    pub fn actions(&self) -> impl Iterator<Item = &Action> {
+        self.cards.iter().flat_map(|c| &c.widgets).filter_map(Widget::action)
+    }
+
+    /// Whether a widget hands its taps to a live program (`{"event": …}`): only a live program's
+    /// scene may.
+    pub fn has_events(&self) -> bool {
+        self.actions().any(|a| matches!(a, Action::Event(_)))
+    }
+
+    /// The scene with every action replaced by `change`'s (the layout doesn't depend on them).
+    pub fn map_actions(mut self, change: impl Fn(Action) -> Action) -> Scene {
+        for action in self.cards.iter_mut().flat_map(|c| &mut c.widgets).filter_map(Widget::action_mut) {
+            *action = change(action.clone());
+        }
+        self
     }
 
     /// Where each card is on the grid and how tall its widgets are, in card order.
@@ -1206,6 +1286,20 @@ mod tests {
             panic!()
         };
         assert_eq!(t.value_arg.as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn an_event_action_is_its_own_kind() {
+        let button = |action: &str| format!(r#"{{"cards":[{{"widgets":[{{"type":"button","label":"Go","action":{action}}}]}}]}}"#);
+        let scene = Scene::parse(&button(r#"{"event":"next","args":{"step":1}}"#)).unwrap();
+        assert!(scene.has_events());
+        assert!(matches!(scene.actions().next(), Some(Action::Event(e)) if e.event.as_str() == "next" && e.args["step"] == 1));
+        assert!(!Scene::parse(&button(r#"{"say":"go"}"#)).unwrap().has_events());
+        for bad in [r#"{"event":"next","tool":"x"}"#, r#"{"event":"two words"}"#, r#"{"event":""}"#] {
+            assert!(Scene::parse(&button(bad)).is_err(), "{bad}");
+        }
+        let big = format!(r#"{{"event":"next","args":{{"x":"{}"}}}}"#, "y".repeat(MAX_EVENT_ARGS));
+        assert!(Scene::parse(&button(&big)).unwrap_err().contains("action.args"));
     }
 
     #[test]

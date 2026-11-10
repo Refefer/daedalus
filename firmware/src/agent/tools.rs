@@ -461,13 +461,26 @@ fn live_tools(authoring: bool) -> Vec<Value> {
                 "properties": {
                     "name": { "type": "string", "description": "Short, 1-40 characters" },
                     "purpose": { "type": "string", "description": "One sentence: what it shows and does" },
-                    "every_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+                    "every_minutes": { "type": "integer", "minimum": 1, "maximum": 1440, "description": "Run this often; or give \"at\" instead" },
+                    "at": { "type": "array", "items": { "type": "string" }, "description": "Run at these times of day instead, \"HH:MM\" (24-hour), up to 8" },
+                    "on_wake": { "type": "string", "enum": ["ignore", "run"], "description": "\"run\": also run when the screen comes back on" },
+                    "attention": {
+                        "type": "string",
+                        "enum": ["notice", "chime", "speak"],
+                        "description": "The most notify() may do: a line on screen, also a sound, also speech. The user approves it",
+                    },
                     "level": { "type": "string", "enum": ["restricted", "unrestricted"] },
                     "fetch_hosts": { "type": "array", "items": { "type": "string" }, "description": "Hosts page() and json() may read" },
                     "llm_per_hour": { "type": "integer", "minimum": 0, "maximum": 12 },
                     "script": { "type": "string", "description": "JavaScript defining render(ctx, state)" },
+                    "event": {
+                        "type": "object",
+                        "description": "Try a tap on the draft you just previewed: runs it again with this as ctx.event",
+                        "properties": { "name": { "type": "string" }, "args": { "type": "object" }, "value": {} },
+                        "required": ["name"],
+                    },
                 },
-                "required": ["name", "purpose", "every_minutes", "script"],
+                "required": ["name", "purpose", "script"],
             }),
         ));
     }
@@ -559,6 +572,9 @@ impl Agent {
                 }
                 let json = Value::Object(args.clone()).to_string();
                 match Scene::parse(&json) {
+                    Ok(scene) if scene.has_events() => ToolResult::error(
+                        "only a live program's scene can use an \"event\" action: use {\"say\"} or {\"tool\"}, or write a live program (live_start)",
+                    ),
                     Ok(scene) => {
                         if scene.keep() == Keep::Home {
                             crate::settings::save_home(&scene);
@@ -578,6 +594,9 @@ impl Agent {
             "ui_update" => {
                 let Some(id) = text("id") else { return ToolResult::error("id is required") };
                 let Some(Value::Object(fields)) = args.get("fields") else { return ToolResult::error("fields must be an object") };
+                if fields.get("action").is_some_and(|a| a.get("event").is_some()) {
+                    return ToolResult::error("only a live program's scene can use an \"event\" action");
+                }
                 let in_overlay = self.scene.as_mut().map(|s| s.update(id, fields));
                 match in_overlay {
                     Some(Ok(())) => {
@@ -896,11 +915,23 @@ impl Agent {
                 if !self.authoring {
                     return ToolResult::error("call live_start (a new program) or live_edit (a saved one) first");
                 }
-                let draft = match voice_core::live::Draft::parse(&Value::Object(args.clone())) {
+                let mut args = args.clone();
+                let event = match args.remove("event") {
+                    None | Some(Value::Null) => None,
+                    Some(event) => match event.get("name").and_then(Value::as_str) {
+                        Some(name) => Some(crate::live::Event {
+                            name: name.to_owned(),
+                            args: event.get("args").and_then(Value::as_object).cloned().unwrap_or_default(),
+                            value: event.get("value").filter(|v| !v.is_null()).cloned(),
+                        }),
+                        None => return ToolResult::error("event: name is required"),
+                    },
+                };
+                let draft = match voice_core::live::Draft::parse(&Value::Object(args)) {
                     Ok(draft) => draft,
                     Err(e) => return ToolResult::error(e),
                 };
-                match crate::live::preview(draft, super::cancelled) {
+                match crate::live::preview(draft, event, super::cancelled) {
                     Ok(report) => {
                         // The test round replaced any scene of ours on screen.
                         self.scene = None;
@@ -918,11 +949,11 @@ impl Agent {
                     .iter()
                     .map(|p| {
                         format!(
-                            "{} ({}): {} Every {} min, {}{}{}. Last run: {}.{}",
+                            "{} ({}): {} Runs {}, {}{}{}. Last run: {}.{}",
                             p.name,
                             p.id,
                             p.purpose,
-                            p.every_minutes,
+                            p.schedule,
                             if p.placement == voice_core::live::Placement::Home { "as the home screen" } else { "as a card" },
                             if p.enabled { "" } else { ", paused" },
                             if p.tools.is_empty() { String::new() } else { format!(", tools {}", p.tools.join(", ")) },

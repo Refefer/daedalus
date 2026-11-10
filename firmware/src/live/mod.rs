@@ -2,9 +2,14 @@
 //! up to date (see `docs/live-programs.md`, `voice_core::live` and [`run`]).
 //!
 //! Programs are kept on the memory card (`/sdcard/w7c/live-<id>.json`, with `.state.json` and a
-//! `.log`), and run on the `live` thread on their schedules: never during a conversation turn,
-//! not at night (night mode), backing off when they fail. Their scenes go to the canvas's live
-//! slot, never to the stored home scene. A test round (`preview`) runs a draft the same way, then
+//! `.log`), and run on the `live` thread: on their schedules (an interval, or times of day), when
+//! the screen comes back on if they asked for that, when a run asked for another (`again`), and
+//! when the owner uses one of their widgets. Never during a conversation turn; not at night
+//! (night mode) unless it's one of the program's times of day or the owner is at the screen;
+//! backing off when they fail. Their scenes go to the canvas's live slot, never to the stored
+//! home scene, with every widget's action bound to the program (`voice_core::live::bind`): a tap
+//! comes back here, and a tool it names runs under the program's grants, not the assistant's.
+//! A program gets the owner's attention with `notify`, as far as the owner allowed ([`notify`]). A test round (`preview`) runs a draft the same way, then
 //! shows its result with Approve buttons; only the owner's tap approves (the buttons carry a
 //! reserved action with a random id, answered by the UI, as `crate::confirm` does).
 
@@ -20,20 +25,30 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys;
-use serde_json::json;
-use voice_core::live::{Draft, Grants, Placement, Program, ProgramId, every_text};
-use voice_core::scene::{Scene, ToolAction};
+use serde_json::{Value, json};
+use voice_core::checks::Check;
+use voice_core::live::{
+    Attention, Day, Draft, Grants, NOTIFY_PER_HOUR, OnWake, Placement, Program, ProgramId, Stamp, TAP_ACTION, Tap, TimeOfDay, Trigger, bind, events,
+    next_timer, schedule_text,
+};
+use voice_core::scene::{Action, Scene, ToolAction};
 use w7c_ui::{Speaker, UiEvent, UiHandle};
 
+use crate::audio::{Capture, Player, clips};
 use crate::board::sdcard;
 use crate::task::{Stack, spawn};
-use run::{Mode, Report};
+use run::{Budget, Report};
 
-/// The action the test round's approval buttons carry (no tool has this name).
-pub const APPROVE_ACTION: &str = "w7c_live";
+pub use run::Event;
+
 /// A program that can't run (busy, no clock) tries again after this.
 const RETRY: Duration = Duration::from_secs(30);
-const MAX_BACKOFF_MINUTES: u64 = 60;
+/// A run put off by night mode tries again after this.
+const NIGHT_RETRY: Duration = Duration::from_secs(10 * 60);
+/// The screen coming on doesn't run a program that ran this recently.
+const WAKE_GAP: Duration = Duration::from_secs(5 * 60);
+/// How often the clock is checked for programs that run at times of day.
+const CLOCK_CHECK: Duration = Duration::from_secs(15);
 /// Longest wait for a test round.
 const PREVIEW_WAIT: Duration = Duration::from_secs(180);
 const MAX_LOG: usize = 16 * 1024;
@@ -42,13 +57,51 @@ const MAX_PROGRAMS: usize = 12;
 struct Entry {
     program: Program,
     state: String,
-    next_due: Instant,
+    /// The next run that isn't one of the program's times of day.
+    next: Option<Next>,
+    /// For a program with times of day: the minute up to which they've been seen.
+    armed: Option<Stamp>,
+    last_run: Option<Instant>,
     failures: u32,
     last: Option<String>,
     needs_permission: Option<String>,
     llm_uses: VecDeque<Instant>,
+    notifies: VecDeque<Instant>,
     /// What it last put on screen, while it's shown (for the agent's map of the screen).
     scene: Option<Scene>,
+}
+
+#[derive(Clone, Copy)]
+struct Next {
+    at: Instant,
+    trigger: Trigger,
+    /// Runs in night mode too: a time of day the owner approved, or the owner is at the screen.
+    any_hour: bool,
+}
+
+impl Next {
+    fn after(wait: Duration, trigger: Trigger, any_hour: bool) -> Option<Next> {
+        Some(Next { at: Instant::now() + wait, trigger, any_hour })
+    }
+}
+
+impl Entry {
+    /// `program`, first run after `wait`.
+    fn new(program: Program, state: String, wait: Duration) -> Entry {
+        Entry {
+            program,
+            state,
+            next: Next::after(wait, Trigger::Schedule, false),
+            armed: None,
+            last_run: None,
+            failures: 0,
+            last: None,
+            needs_permission: None,
+            llm_uses: VecDeque::new(),
+            notifies: VecDeque::new(),
+            scene: None,
+        }
+    }
 }
 
 /// A test round's draft, waiting for the owner's tap.
@@ -62,12 +115,19 @@ struct Pending {
 }
 
 enum Job {
-    Preview { draft: Draft, reply: Sender<String> },
+    Preview { draft: Draft, event: Option<Event>, reply: Sender<String> },
     Approve { id: u32, placement: Option<Placement> },
     RunNow(ProgramId),
+    /// The owner used a program's widget. `turn`: which tap this is (see [`LATEST_TAP`]).
+    Tap { tap: Tap, value: Option<Value>, turn: u32 },
+    /// The screen came back on.
+    Woke,
     Changed,
 }
 
+/// The latest tap for each program: an older one still waiting is dropped when its turn comes.
+static LATEST_TAP: Mutex<Vec<(ProgramId, u32)>> = Mutex::new(Vec::new());
+static PLAYER: OnceLock<Player> = OnceLock::new();
 static PROGRAMS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
@@ -83,8 +143,12 @@ fn file(id: &ProgramId, suffix: &str) -> std::io::Result<std::path::PathBuf> {
     sdcard::data_file(&format!("live-{}{suffix}", id.as_str()))
 }
 
-/// Loads the programs from the card and starts the `live` thread.
-pub fn start() -> Result<()> {
+/// Loads the programs from the card and starts the `live` thread. `player`: for the sound of a
+/// notification, if there is audio.
+pub fn start(player: Option<Player>) -> Result<()> {
+    if let Some(player) = player {
+        PLAYER.set(player).ok();
+    }
     let mut loaded = Vec::new();
     if let Ok(dir) = sdcard::data_file("").and_then(std::fs::read_dir) {
         for entry in dir.flatten() {
@@ -96,16 +160,7 @@ pub fn start() -> Result<()> {
             match std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Program>(&b).map_err(|e| e.to_string())) {
                 Ok(program) => {
                     let state = file(&program.id, ".state.json").and_then(std::fs::read_to_string).unwrap_or_else(|_| "{}".into());
-                    loaded.push(Entry {
-                        program,
-                        state,
-                        next_due: Instant::now() + Duration::from_secs(20),
-                        failures: 0,
-                        last: None,
-                        needs_permission: None,
-                        llm_uses: VecDeque::new(),
-                        scene: None,
-                    });
+                    loaded.push(Entry::new(program, state, Duration::from_secs(20)));
                 }
                 Err(e) => log::warn!("live program {name}: {e}; skipped"),
             }
@@ -136,36 +191,66 @@ fn thread(jobs: Receiver<Job>) {
     loop {
         let wait = {
             let programs = PROGRAMS.lock().expect("live lock");
-            programs
-                .iter()
-                .filter(|e| e.program.enabled)
-                .map(|e| e.next_due.saturating_duration_since(Instant::now()))
-                .min()
-                .unwrap_or(Duration::from_secs(3600))
-                .min(Duration::from_secs(60))
+            let enabled = || programs.iter().filter(|e| e.program.enabled);
+            let timer = enabled().filter_map(|e| e.next).map(|n| n.at.saturating_duration_since(Instant::now())).min();
+            let clock = enabled().any(|e| e.program.schedule.times().is_some()).then_some(CLOCK_CHECK);
+            timer.into_iter().chain(clock).min().unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(60))
         };
         match jobs.recv_timeout(wait) {
-            Ok(Job::Preview { draft, reply }) => {
-                reply.send(preview_now(draft)).ok();
+            Ok(Job::Preview { draft, event, reply }) => {
+                reply.send(preview_now(draft, event)).ok();
             }
             Ok(Job::Approve { id, placement }) => approve_now(id, placement),
-            Ok(Job::RunNow(id)) => run_scheduled(&id),
-            Ok(Job::Changed) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                let due: Vec<ProgramId> = PROGRAMS
+            Ok(Job::RunNow(id)) => run_program(&id, Trigger::Manual, true, None),
+            Ok(Job::Tap { tap, value, turn }) => tap_now(tap, value, turn),
+            Ok(Job::Woke) => {
+                let woken: Vec<ProgramId> = PROGRAMS
                     .lock()
                     .expect("live lock")
                     .iter()
-                    .filter(|e| e.program.enabled && e.next_due <= Instant::now())
+                    // One that hasn't run yet is about to anyway.
+                    .filter(|e| e.program.enabled && e.program.on_wake == OnWake::Run && e.last_run.is_some_and(|t| t.elapsed() >= WAKE_GAP))
                     .map(|e| e.program.id.clone())
                     .collect();
-                for id in due {
-                    run_scheduled(&id);
+                for id in woken {
+                    run_program(&id, Trigger::Wake, true, None);
                 }
             }
+            Ok(Job::Changed) => {}
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        for (id, trigger, any_hour) in due() {
+            run_program(&id, trigger, any_hour, None);
+        }
     }
+}
+
+/// The programs to run now: a timer ran out, or one of its times of day came up.
+fn due() -> Vec<(ProgramId, Trigger, bool)> {
+    let now = stamp_now();
+    let mut due = Vec::new();
+    for e in PROGRAMS.lock().expect("live lock").iter_mut().filter(|e| e.program.enabled) {
+        if let Some(next) = e.next.filter(|n| n.at <= Instant::now()) {
+            due.push((e.program.id.clone(), next.trigger, next.any_hour));
+        } else if let (Some(times), Some(now)) = (e.program.schedule.times(), now) {
+            match e.armed {
+                Some(since) if times.crossed(since, now) => {
+                    e.armed = Some(now);
+                    due.push((e.program.id.clone(), Trigger::Schedule, true));
+                }
+                // The clock was set back: start again from here.
+                Some(since) if since <= now => {}
+                _ => e.armed = Some(now),
+            }
+        }
+    }
+    due
+}
+
+fn stamp_now() -> Option<Stamp> {
+    let t = crate::clock::local_time()?;
+    Some(Stamp { date: Day { year: u16::try_from(t.year).ok()?, month: t.month, day: t.day }, time: TimeOfDay::new(t.hour, t.minute)? })
 }
 
 fn never() -> bool {
@@ -177,36 +262,43 @@ fn night_now() -> bool {
     crate::clock::local_time().is_some_and(|t| night.covers(t.hour, t.minute))
 }
 
-fn run_scheduled(id: &ProgramId) {
-    let Some((program, state, llm_left)) = ({
+/// Runs a program, or puts the run off: while the assistant is in a turn or the clock isn't set,
+/// and at night unless `any_hour`. A tap (`event`) isn't put off: the owner is waiting.
+fn run_program(id: &ProgramId, trigger: Trigger, any_hour: bool, event: Option<Event>) {
+    let Some((program, state, budget)) = ({
         let mut programs = PROGRAMS.lock().expect("live lock");
         programs.iter_mut().find(|e| e.program.id == *id).map(|e| {
             e.llm_uses.retain(|t| t.elapsed() < Duration::from_secs(3600));
-            let left = e.program.llm_per_hour.get().saturating_sub(e.llm_uses.len() as u8);
-            (e.program.clone(), e.state.clone(), left)
+            e.notifies.retain(|t| t.elapsed() < Duration::from_secs(3600));
+            let llm = e.program.llm_per_hour.get().saturating_sub(e.llm_uses.len() as u8);
+            let notify = NOTIFY_PER_HOUR.saturating_sub(e.notifies.len()) as u8;
+            (e.program.clone(), e.state.clone(), Budget { llm, notify })
         })
     }) else {
         return;
     };
-    let postpone = |by: Duration| {
-        if let Some(e) = PROGRAMS.lock().expect("live lock").iter_mut().find(|e| e.program.id == *id) {
-            e.next_due = Instant::now() + by;
+    if trigger != Trigger::Tap {
+        let postpone = |by: Duration| {
+            if let Some(e) = PROGRAMS.lock().expect("live lock").iter_mut().find(|e| e.program.id == *id) {
+                e.next = Next::after(by, trigger, any_hour);
+            }
+        };
+        if crate::agent::busy() || crate::clock::local_time().is_none() {
+            return postpone(RETRY);
         }
-    };
-    if crate::agent::busy() || crate::clock::local_time().is_none() {
-        return postpone(RETRY);
+        if !any_hour && night_now() {
+            return postpone(NIGHT_RETRY);
+        }
     }
-    if night_now() {
-        return postpone(Duration::from_secs(10 * 60));
-    }
-    let report = run::run(&program, Mode::Scheduled, &state, llm_left, never);
-    finish(&program, report);
+    let report = run::run(&program, trigger, event.as_ref(), &state, budget, never);
+    finish(&program, report, trigger);
 }
 
-/// Applies a scheduled run's report: the scene, the state, the status and the next run.
-fn finish(program: &Program, report: Report) {
+/// Applies a run's report: the scene, the state, the status and the next run.
+fn finish(program: &Program, report: Report, trigger: Trigger) {
     let id = &program.id;
     if let Some(scene) = report.scene.clone() {
+        let scene = bind(scene, Some(id));
         if let Some(e) = PROGRAMS.lock().expect("live lock").iter_mut().find(|e| e.program.id == *id) {
             e.scene = Some(scene.clone());
         }
@@ -221,29 +313,119 @@ fn finish(program: &Program, report: Report) {
         None => format!("ok in {} ms", report.elapsed.as_millis()),
         Some(e) => format!("failed: {}", e.lines().next().unwrap_or(e)),
     };
-    log::info!("live {}: {summary}", id.as_str());
-    append_log(id, &report, &summary);
+    log::info!("live {} ({}): {summary}", id.as_str(), trigger.name());
+    append_log(id, &report, &format!("{} {summary}", trigger.name()));
     let mut programs = PROGRAMS.lock().expect("live lock");
     let Some(entry) = programs.iter_mut().find(|e| e.program.id == *id) else { return };
     for _ in 0..report.llm_used {
         entry.llm_uses.push_back(Instant::now());
     }
+    for _ in 0..report.notified {
+        entry.notifies.push_back(Instant::now());
+    }
     if let Some(state) = report.state {
         entry.state = state;
     }
-    entry.needs_permission = report.needs_permission;
-    entry.last = Some(summary);
-    let every = Duration::from_secs(u64::from(entry.program.every_minutes.get()) * 60);
-    if report.error.is_some() {
-        entry.failures += 1;
-        let backoff = Duration::from_secs(60 * (1u64 << entry.failures.min(6)).min(MAX_BACKOFF_MINUTES));
-        entry.next_due = Instant::now() + backoff.min(every.max(Duration::from_secs(60)));
+    entry.last_run = Some(Instant::now());
+    if trigger == Trigger::Tap {
+        // A tap leaves the schedule alone, unless the run asked for another; a failed one keeps
+        // the card as it was and doesn't count towards backing off.
+        match (&report.error, report.again) {
+            (None, Some(again)) => entry.next = next_timer(&entry.program.schedule, Some(again), 0).and_then(|(wait, t)| Next::after(wait, t, false)),
+            (None, None) => {}
+            (Some(_), _) => entry.last = Some(summary),
+        }
     } else {
-        entry.failures = 0;
-        entry.next_due = Instant::now() + every;
+        entry.needs_permission = report.needs_permission;
+        entry.last = Some(summary);
+        entry.failures = if report.error.is_some() { entry.failures + 1 } else { 0 };
+        entry.next = next_timer(&entry.program.schedule, report.again, entry.failures).and_then(|(wait, t)| Next::after(wait, t, false));
     }
     drop(programs);
     refresh();
+}
+
+/// The owner used a widget on a program's card.
+fn tap_now(tap: Tap, value: Option<Value>, turn: u32) {
+    let (id, event) = match tap {
+        Tap::Approve { id, placement } => return approve_now(id, placement),
+        Tap::Preview => return,
+        Tap::Event { program, event, args } => (program, Ok(Event { name: event.as_str().to_owned(), args, value })),
+        Tap::Tool { program, tool, args, value_arg } => (program, Err((tool, args, value_arg, value))),
+    };
+    if LATEST_TAP.lock().expect("tap lock").iter().any(|(p, latest)| *p == id && *latest != turn) {
+        return;
+    }
+    let Some(program) = PROGRAMS.lock().expect("live lock").iter().find(|e| e.program.id == id && e.program.enabled).map(|e| e.program.clone())
+    else {
+        log::info!("live {}: a tap for a program that's gone or paused", id.as_str());
+        return;
+    };
+    if crate::agent::busy() {
+        UiHandle.send(UiEvent::Line { speaker: Speaker::Notice, text: "Busy. Try again in a moment.".into() });
+        return;
+    }
+    let event = match event {
+        Ok(event) => event,
+        Err((tool, mut args, value_arg, value)) => {
+            if let (Some(name), Some(value)) = (&value_arg, &value) {
+                args.insert(name.clone(), value.clone());
+            }
+            let ok = match run::tap_tool(&program, &tool, Value::Object(args), never) {
+                Ok((text, failed)) => {
+                    log::info!("live {}: tapped {tool} -> {}", id.as_str(), text.chars().take(200).collect::<String>());
+                    !failed
+                }
+                Err(e) => {
+                    log::warn!("live {}: tapped {tool}: {e}", id.as_str());
+                    let text = format!("{}: {}", program.name.as_str(), e.lines().next().unwrap_or(&e));
+                    UiHandle.send(UiEvent::Line { speaker: Speaker::Notice, text });
+                    false
+                }
+            };
+            let Value::Object(args) = json!({ "tool": tool, "ok": ok }) else { unreachable!() };
+            Event { name: "tool".into(), args, value }
+        }
+    };
+    run_program(&id, Trigger::Tap, true, Some(event));
+}
+
+/// Whether a sound or speech would be heard and wouldn't be in the way: not at night, during a
+/// recording, or while the assistant is listening, thinking or speaking.
+fn may_sound() -> bool {
+    !night_now()
+        && crate::capture::status().is_none()
+        && !crate::agent::busy()
+        && crate::audio::capture_mode() == Capture::Off
+        && PLAYER.get().is_some_and(Player::is_idle)
+}
+
+/// Gets the owner's attention for a program, as `how` says and the moment allows; what was done:
+/// "shown" (the line on screen), "chimed" or "spoken". A test round only shows the line.
+fn notify(program: &Program, text: &str, how: Attention, trigger: Trigger, cancel: fn() -> bool) -> &'static str {
+    UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: format!("{}: {text}", program.name.as_str()) });
+    let Some(player) = PLAYER.get().filter(|_| how > Attention::Notice && trigger != Trigger::Preview && may_sound()) else {
+        return "shown";
+    };
+    // Text from a page could be anything: unattended, it's only said aloud if saying it fits
+    // what the program is for.
+    let speak = how == Attention::Speak
+        && (trigger.attended()
+            || crate::checker::Checker::new(cancel)
+                .is_some_and(|c| c.check(&Check::Purpose { purpose: program.purpose.as_str(), action: &format!("say aloud to the owner: {text}") })));
+    UiHandle.send(UiEvent::Wake);
+    player.play(clips::notice());
+    if speak {
+        crate::agent::send(crate::agent::Request::Say(text.to_owned()));
+        "spoken"
+    } else {
+        "chimed"
+    }
+}
+
+/// The screen came back on: programs that asked (`on_wake`) run.
+pub fn woke() {
+    send(Job::Woke).ok();
 }
 
 fn append_log(id: &ProgramId, report: &Report, summary: &str) {
@@ -267,9 +449,10 @@ fn append_log(id: &ProgramId, report: &Report, summary: &str) {
 
 /// Runs a draft once as a test round and shows the result with Approve buttons; the report for
 /// the assistant. Waits for the run (and any permission asked on screen).
-pub fn preview(draft: Draft, cancel: fn() -> bool) -> Result<String> {
+/// `event`: a tap to try, on top of the state the last test round of this draft saved.
+pub fn preview(draft: Draft, event: Option<Event>, cancel: fn() -> bool) -> Result<String> {
     let (tx, rx) = mpsc::channel();
-    send(Job::Preview { draft, reply: tx })?;
+    send(Job::Preview { draft, event, reply: tx })?;
     let started = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -281,23 +464,27 @@ pub fn preview(draft: Draft, cancel: fn() -> bool) -> Result<String> {
     }
 }
 
-fn preview_now(draft: Draft) -> String {
+fn preview_now(draft: Draft, event: Option<Event>) -> String {
     // A draft revised in the same session keeps the tools already allowed for it, and so does a
     // saved program being changed (same name).
-    let grants = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).map(|p| p.grants.clone());
+    let earlier = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).map(|p| (p.grants.clone(), p.state.clone()));
+    // A tap is tried on what the round before left; a plain round starts afresh.
+    let state = earlier.as_ref().and_then(|(_, state)| state.clone()).filter(|_| event.is_some()).unwrap_or_else(|| "{}".into());
+    let grants = earlier.map(|(grants, _)| grants);
     let grants = grants.or_else(|| {
         let programs = PROGRAMS.lock().expect("live lock");
         programs.iter().find(|e| e.program.name == draft.name).map(|e| e.program.grants.clone())
     });
     let program = Program::new(ProgramId::from_name("preview"), draft.clone(), grants.unwrap_or_default(), Placement::Card);
-    let report = run::run(&program, Mode::Preview, "{}", draft.llm_per_hour.get().max(1), never);
+    let budget = Budget { llm: draft.llm_per_hour.get().max(1), notify: NOTIFY_PER_HOUR as u8 };
+    let report = run::run(&program, Trigger::Preview, event.as_ref(), &state, budget, never);
     // SAFETY: hardware RNG.
     let id = unsafe { sys::esp_random() };
     let shown = show_preview(id, &program, &report);
     let map = shown.as_ref().map(Scene::layout_map);
     let rendered = shown.as_ref().is_some_and(|s| s.cards().len() > 1) || report.scene.is_none();
     *PENDING.lock().expect("pending lock") =
-        Some(Pending { id, draft, grants: report.grants.clone(), state: report.state.clone(), shown });
+        Some(Pending { id, draft, grants: report.grants.clone(), state: report.state.clone().or(event.is_some().then_some(state)), shown });
     let mut out = match &report.error {
         None => format!("The test round ran in {} ms.", report.elapsed.as_millis()),
         Some(e) => format!("The test round failed: {e}"),
@@ -311,6 +498,13 @@ fn preview_now(draft: Draft) -> String {
             ));
             for note in scene.notes(crate::settings::current().display.custom_colors) {
                 out.push_str(&format!("\nNote: {note}."));
+            }
+            let events = events(scene);
+            if !events.is_empty() {
+                out.push_str(&format!(
+                    "\nIts widgets send these events: {}. They do nothing until the program is approved; to try one, call live_preview again with \"event\".",
+                    events.join(", ")
+                ));
             }
             if let Some(map) = map.as_deref().filter(|_| rendered) {
                 out.push_str(&format!("\nOn screen now, its cards with the approval card below them:\n{map}"));
@@ -338,44 +532,53 @@ fn preview_now(draft: Draft) -> String {
     out
 }
 
+/// A test round's button: keep the program there, or (`None`) not.
+fn approve_button(id: u32, label: &str, placement: Option<Placement>) -> Value {
+    json!({ "type": "button", "label": label, "action": Action::Tool(Tap::Approve { id, placement }.to_action()) })
+}
+
+fn approve_buttons(id: u32) -> [Value; 3] {
+    [
+        approve_button(id, "Make it the home screen", Some(Placement::Home)),
+        approve_button(id, "Add it to home as a card", Some(Placement::Card)),
+        approve_button(id, "Not now", None),
+    ]
+}
+
 /// Shows the test round's scene with an approval card (or just the error); what is shown.
 fn show_preview(id: u32, program: &Program, report: &Report) -> Option<Scene> {
-    let button = |label: &str, placement: &str| {
-        json!({ "type": "button", "label": label, "action": { "tool": APPROVE_ACTION, "args": { "id": id, "placement": placement } } })
-    };
-    let mut cards: Vec<serde_json::Value> = Vec::new();
+    let mut cards: Vec<Value> = Vec::new();
     if let Some(scene) = &report.scene {
-        for card in scene.cards().iter().take(6) {
+        // Its widgets do nothing yet: there's no program for a tap to come back to.
+        for card in bind(scene.clone(), None).cards().iter().take(6) {
             cards.push(serde_json::to_value(card).unwrap_or_default());
         }
     }
     let approval = match &report.error {
-        None => json!({ "span": 4, "title": format!("Keep \"{}\" running {}?", program.name.as_str(), every_text(program.every_minutes.get())), "widgets": [
-            button("Make it the home screen", "home"), button("Add it to home as a card", "card"), button("Not now", "none"),
-        ] }),
+        None => {
+            let mut widgets = Vec::new();
+            if let Some(allows) = program.attention.allows() {
+                widgets.push(json!({ "type": "text", "text": format!("To get your attention, it {allows}.") }));
+            }
+            widgets.extend(approve_buttons(id));
+            let when = schedule_text(&program.schedule, program.on_wake);
+            json!({ "span": 4, "title": format!("Keep \"{}\" running {when}?", program.name.as_str()), "widgets": widgets })
+        }
         Some(e) => json!({ "span": 4, "title": "The test round failed", "widgets": [
-            { "type": "text", "text": e.chars().take(600).collect::<String>() }, button("Close", "none"),
+            { "type": "text", "text": e.chars().take(600).collect::<String>() }, approve_button(id, "Close", None),
         ] }),
     };
     cards.push(approval);
     let scene = json!({ "title": format!("Test round: {}", program.name.as_str()), "keep": "session", "cards": cards });
     let scene = Scene::parse(&scene.to_string()).or_else(|e| {
         log::warn!("live preview scene: {e}");
-        let fallback = json!({ "title": "Test round", "keep": "session", "cards": [approval_only(id, program)] });
+        let approval = json!({ "span": 4, "title": format!("Keep \"{}\" running?", program.name.as_str()), "widgets": approve_buttons(id) });
+        let fallback = json!({ "title": "Test round", "keep": "session", "cards": [approval] });
         Scene::parse(&fallback.to_string())
     });
     let scene = scene.ok()?;
     UiHandle.send(UiEvent::Scene(Box::new(scene.clone())));
     Some(scene)
-}
-
-fn approval_only(id: u32, program: &Program) -> serde_json::Value {
-    let button = |label: &str, placement: &str| {
-        json!({ "type": "button", "label": label, "action": { "tool": APPROVE_ACTION, "args": { "id": id, "placement": placement } } })
-    };
-    json!({ "span": 4, "title": format!("Keep \"{}\" running?", program.name.as_str()), "widgets": [
-        button("Make it the home screen", "home"), button("Add it to home as a card", "card"), button("Not now", "none"),
-    ] })
 }
 
 /// The test round on screen, waiting for the owner's tap (its cards and the approval card).
@@ -391,19 +594,37 @@ pub fn dismiss_preview() {
     }
 }
 
-/// Takes a tap on a test round's buttons; true when `action` was one.
-pub fn answer(action: &ToolAction) -> bool {
-    if action.tool != APPROVE_ACTION {
+/// Takes a tap on a live program's widget or a test round's buttons; true when `action` was one.
+/// `value`: a toggle's or slider's new value.
+pub fn answer(action: &ToolAction, value: Option<Value>) -> bool {
+    if action.tool != TAP_ACTION {
         return false;
     }
-    let id = action.args.get("id").and_then(serde_json::Value::as_u64);
-    let placement = match action.args.get("placement").and_then(serde_json::Value::as_str) {
-        Some("home") => Some(Placement::Home),
-        Some("card") => Some(Placement::Card),
-        _ => None,
-    };
-    if let Some(id) = id.and_then(|i| u32::try_from(i).ok()) {
-        send(Job::Approve { id, placement }).ok();
+    match Tap::parse(action) {
+        Some(Tap::Approve { id, placement }) => {
+            send(Job::Approve { id, placement }).ok();
+        }
+        Some(Tap::Preview) => {
+            UiHandle.send(UiEvent::Line { speaker: Speaker::Notice, text: "Buttons work once the program is approved.".into() });
+        }
+        Some(tap @ (Tap::Event { .. } | Tap::Tool { .. })) => {
+            let (Tap::Event { program, .. } | Tap::Tool { program, .. }) = &tap else { unreachable!() };
+            let turn = {
+                let mut latest = LATEST_TAP.lock().expect("tap lock");
+                match latest.iter_mut().find(|(p, _)| p == program) {
+                    Some((_, turn)) => {
+                        *turn = turn.wrapping_add(1);
+                        *turn
+                    }
+                    None => {
+                        latest.push((program.clone(), 0));
+                        0
+                    }
+                }
+            };
+            send(Job::Tap { tap, value, turn }).ok();
+        }
+        None => log::warn!("a live tap that doesn't parse: {:?}", action.args),
     }
     true
 }
@@ -427,7 +648,7 @@ fn approve_now(id: u32, placement: Option<Placement>) {
     // The owner reads one line; the assistant is told what happened.
     let (shown, note) = match &saved {
         Ok(program) => {
-            let every = every_text(program.every_minutes.get());
+            let every = schedule_text(&program.schedule, program.on_wake);
             (
                 format!("Saved \"{}\": runs {every}, {place}.", program.name.as_str()),
                 format!("The user approved the live program \"{}\": it now runs {every}, {place}.", program.name.as_str()),
@@ -438,7 +659,7 @@ fn approve_now(id: u32, placement: Option<Placement>) {
     UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: shown });
     crate::agent::send(crate::agent::Request::Note(note));
     if let Ok(program) = saved {
-        run_scheduled(&program.id);
+        run_program(&program.id, Trigger::Schedule, false, None);
     }
 }
 
@@ -463,16 +684,7 @@ fn save_new(pending: Pending, placement: Placement) -> Result<Program> {
     if let Ok(p) = file(&id, ".state.json") {
         sdcard::write_replacing(&p, state.as_bytes()).ok();
     }
-    let entry = Entry {
-        program: program.clone(),
-        state,
-        next_due: Instant::now(),
-        failures: 0,
-        last: None,
-        needs_permission: None,
-        llm_uses: VecDeque::new(),
-        scene: None,
-    };
+    let entry = Entry::new(program.clone(), state, Duration::ZERO);
     match existing {
         Some(i) => {
             UiHandle.send(UiEvent::ClearLive { id: id.as_str().to_owned() });
@@ -490,7 +702,12 @@ pub struct Summary {
     pub id: String,
     pub name: String,
     pub purpose: String,
-    pub every_minutes: u16,
+    /// "every 15 min", "at 07:00 and 18:30, and when the screen wakes".
+    pub schedule: String,
+    pub every_minutes: Option<u16>,
+    pub at: Vec<String>,
+    pub on_wake: bool,
+    pub attention: Attention,
     pub placement: Placement,
     pub level: voice_core::live::Level,
     pub enabled: bool,
@@ -509,7 +726,11 @@ pub fn list() -> Vec<Summary> {
             id: e.program.id.as_str().to_owned(),
             name: e.program.name.as_str().to_owned(),
             purpose: e.program.purpose.as_str().to_owned(),
-            every_minutes: e.program.every_minutes.get(),
+            schedule: schedule_text(&e.program.schedule, e.program.on_wake),
+            every_minutes: e.program.schedule.every_minutes(),
+            at: e.program.schedule.times().into_iter().flat_map(|t| t.iter()).map(|t| t.to_string()).collect(),
+            on_wake: e.program.on_wake == OnWake::Run,
+            attention: e.program.attention,
             placement: e.program.placement,
             level: e.program.level,
             enabled: e.program.enabled,
@@ -548,7 +769,8 @@ pub fn set_enabled(query: &str, enabled: bool) -> Result<String> {
     let i = find(&programs, query)?;
     let entry = &mut programs[i];
     entry.program.enabled = enabled;
-    entry.next_due = Instant::now();
+    entry.next = Next::after(Duration::ZERO, Trigger::Schedule, false);
+    entry.armed = None;
     let path = file(&entry.program.id, ".json")?;
     sdcard::write_replacing(&path, serde_json::to_string_pretty(&entry.program)?.as_bytes())?;
     if !enabled {
@@ -596,9 +818,12 @@ pub fn refresh() {
         .map(|p| {
             let mut detail = format!(
                 "{} · {}",
-                capitalized(&every_text(p.every_minutes)),
+                capitalized(&p.schedule),
                 if p.placement == Placement::Home { "the home screen" } else { "a card" }
             );
+            if let Some(allows) = p.attention.allows() {
+                detail.push_str(&format!(" · {allows}"));
+            }
             if !p.enabled {
                 detail.push_str(" · paused");
             }

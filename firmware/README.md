@@ -156,7 +156,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Live programs:** "Computer, keep today's calendar on the screen" — the assistant writes a
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
   uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
-  on its schedule. The test round's result gives the assistant the map of the screen it shows,
+  on its schedule: every so many minutes or at times of day, and when the screen wakes if it asked. Its
+  buttons, toggles and sliders can call back into it (`{"event": ...}`), with tools held to what you
+  allowed that program, and it can get your attention (`notify`: a line on screen, and a sound or speech
+  only if its approval card said so; never at night or during a recording). The test round's result gives the assistant the map of the screen it shows,
   and `ui_layout` and the prompt describe the test round while it's up. See `docs/live-programs.md` (`src/live/`, `components/w7c_js`).
 - **Quick checks** (Settings → Assistant → Quick checks: a language model, else the chat model):
   quick yes/no checks and structured answers (the follow-up check, page screening). List the

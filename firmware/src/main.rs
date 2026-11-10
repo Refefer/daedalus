@@ -135,7 +135,7 @@ fn main() -> Result<()> {
     }
     lists::load();
     reminders::start(audio.as_ref().map(|a| a.player().clone()))?;
-    if let Err(e) = live::start() {
+    if let Err(e) = live::start(audio.as_ref().map(|a| a.player().clone())) {
         log::warn!("live programs: {e:#}");
     }
     #[cfg(feature = "dev-console")]

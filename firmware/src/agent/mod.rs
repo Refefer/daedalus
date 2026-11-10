@@ -66,9 +66,9 @@ pub enum Request {
     WidgetTool(ToolAction, Option<serde_json::Value>),
     /// Something the user did on screen, told to the model with the next message.
     Note(String),
-    /// Speak this text outside any conversation (the dev console's `/say`: the microphone hears
-    /// it, which tests recording and the note taker without a person talking).
-    #[cfg_attr(not(feature = "dev-console"), allow(dead_code))]
+    /// Speak this text outside any conversation: a live program's spoken notification, and the
+    /// dev console's `/say` (the microphone hears it, which tests recording and the note taker
+    /// without a person talking).
     Say(String),
     /// Listen for one phrase and add it as a list item or a list (the lists screen); no model,
     /// nothing spoken.

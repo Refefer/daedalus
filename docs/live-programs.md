@@ -26,6 +26,12 @@ It may look at the data first (call the tool, read the page), then drafts the pr
    of every call's result, and fixes the program until it looks right.
 4. A tap on one of the first two saves the program to the card and starts it. Only a tap can
    approve: the buttons carry a reserved action with a random id, answered by the UI directly.
+   The approval card says when it will run, and whether it may play a sound or speak.
+
+In a test round the program's own buttons do nothing ("Buttons work once the program is
+approved"), and `notify` only shows its line. To try a tap first, the assistant calls
+`live_preview` again with `event: {name, args, value}`: the draft runs once more with that as
+`ctx.event`, on the state the round before saved.
 
 "Show the days of the week instead of the dates" (`live_edit`: the assistant gets the saved
 program, changes it, and runs a test round; approving it replaces the program under the same
@@ -48,8 +54,80 @@ A program defines `render(ctx, state)` and returns a scene, the same JSON as `ui
 | `grounded(items, source)` | whether each item appears in the source (code, no model) | |
 | `agent(goal, {tools, max_steps})` | a model calling the program's granted tools (and `page` within its hosts) | unrestricted programs only; each step counts against `llm_per_hour`; untrusted results screened; outgoing requests checked for private data (in code, then by the checker) |
 | `log(...)`, `save(state)` | a line for the report and run log; a small object (2 KB) for the next run | |
+| `again(minutes)` | run once more in this many minutes, whatever the schedule says | 1–1440; the last call wins; ignored when the run fails |
+| `notify(text, how)` | gets the owner's attention: `"notice"` (default), `"chime"` or `"speak"`; returns what happened: `"shown"`, `"chimed"`, `"spoken"` or `"dropped"` | 200 characters; 4 an hour; no more than the `attention` the owner approved |
 
-`ctx` holds `now`, `today`, `weekday`, `hour`, `minute`, `clock_24h` and `first_run`.
+`ctx` holds `now`, `today`, `weekday`, `hour`, `minute`, `clock_24h`, `first_run`, `trigger`
+(why this run happened: `preview`, `schedule`, `again`, `wake`, `tap` or `manual`) and, on a
+tap, `event`.
+
+### Taps
+
+A widget's action can hand the tap back to the program:
+
+```json
+{"type":"button","label":"Next","action":{"event":"next","args":{"step":1}}}
+```
+
+The program runs again at once with `ctx.trigger == "tap"` and
+`ctx.event == {name, args, value}`; `value` is a toggle's or slider's new value (a slider sends
+it on release). Event names are 1–32 letters, digits, `_` or `-`; `args` up to 512 bytes. Only a
+live program's scene may use `event`: `ui_show` and `ui_update` refuse it.
+
+A `{tool, args, value_arg}` action on a live card calls the tool **under the program's grants**,
+not the assistant's: a tool the program wasn't allowed gives a notice and does nothing, and one
+that may delete or overwrite asks on screen first. The program then runs with
+`ctx.event == {name: "tool", args: {tool, ok}}` so the card can show the result. A `{say}` action
+is spoken to the assistant as before.
+
+How it's held together: when a program's scene comes in, every event and tool action in it is
+rewritten (`voice_core::live::bind`) into the reserved `w7c_live` action carrying the program's
+id (`voice_core::live::Tap`). A program that writes `w7c_live` itself only gets it wrapped as a
+tool it doesn't have, so it can't forge another program's tap or an approval.
+
+A tap run:
+
+- happens at night too (the owner is at the screen), and isn't put off: if the assistant is in
+  a turn the tap is dropped with "Busy. Try again in a moment.";
+- replaces an older tap for the same program that is still waiting;
+- counts against `llm_per_hour` and the 40 calls like any run;
+- leaves the schedule alone unless it calls `again`; if it fails, the card stays as it was and
+  the failure doesn't count towards backing off.
+
+### Schedules
+
+A program has `every_minutes` (1–1440) **or** `at` (1–8 times of day, `"HH:MM"`), and may add
+`on_wake: "run"`:
+
+```json
+{"every_minutes": 15}
+{"at": ["07:00", "18:30"], "on_wake": "run"}
+```
+
+- **Times of day** are checked against the clock every 15 s, so a clock correction can't make
+  one fire twice, and several missed while the device was busy make one run. They run in night
+  mode too: the owner approved that time.
+- **`on_wake`** runs the program when the screen comes back on (the first touch of the morning,
+  or after "screen off"), unless it ran in the last 5 minutes.
+- **`again(minutes)`** from the script adds one run.
+- A program stored before schedules grew (only `every_minutes`) loads as it was.
+
+### Attention
+
+`attention` on the program is the most `notify` may do: `notice` (default), `chime` or `speak`.
+Asking for more is an error to the script.
+
+| Level | Screen | Sound |
+|---|---|---|
+| notice | "{name}: {text}" on the conversation line and in the transcript | none |
+| chime | the same, and the screen wakes | two falling tones (`clips::notice`) |
+| speak | the same, and the screen wakes | the tones, then the text spoken |
+
+Sound and speech are left out, and the line still shows (`"shown"`), at night, during a
+recording, and while the assistant is listening, thinking or speaking. Text spoken on a run
+nobody started (schedule, `again`, wake, manual) must pass the purpose check first, since it can
+come from a fetched page; if it doesn't, or there's no checker model, the program gets the tones
+(`"chimed"`).
 
 The scene can use every widget `ui_show` has (see `crates/w7c-ui/README.md`). The ones made for
 programs:
@@ -71,11 +149,13 @@ axis range.
 ## Running
 
 Programs live on the memory card (`/sdcard/w7c/live-<id>.json`, `.state.json`, `.log`) and run
-on the `live` thread (core 1, priority 2) on their schedule:
+on the `live` thread (core 1, priority 2) on their schedule, when the screen wakes, when a run
+asked for another and when a widget is tapped (see above):
 
-- never during a conversation turn, and not during night mode;
+- never during a conversation turn; not during night mode, except at one of the program's times
+  of day, on a tap, on screen wake and on "run now";
 - each run gets a fresh runtime (about 20 ms), 500 ms of script time, 1 MB of memory;
-- a run that fails keeps the last good scene on screen and tries again sooner (1, 2, 4 … minutes,
+- a run that fails keeps the last good scene on screen and tries again sooner (2, 4, 8 … minutes,
   never later than its schedule); a run that needs a tool it wasn't granted says so on the web
   page;
 - scenes go to the canvas's live slot (`UiEvent::LiveScene`): as the home screen while it runs,

@@ -330,6 +330,14 @@ pub mod clips {
         clip
     }
 
+    /// A live program wants attention: two falling tones (the chime, which means "listening",
+    /// rises).
+    pub fn notice() -> Vec<i16> {
+        let mut clip = sweep(1175.0, 1175.0, Duration::from_millis(110));
+        clip.extend(sweep(880.0, 880.0, Duration::from_millis(180)));
+        clip
+    }
+
     /// A timer going off: three rising double tones.
     pub fn alarm() -> Vec<i16> {
         let mut clip = Vec::new();

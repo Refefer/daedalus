@@ -603,8 +603,9 @@ async function loadLive() {
     loadLive();
   };
   list.replaceChildren(...data.programs.map((p) => {
-    const facts = [`every ${p.every_minutes} min`, p.placement === 'home' ? 'as the home screen' : 'as a card',
-      p.level, p.enabled ? null : 'paused'].filter(Boolean).join(' · ');
+    const attention = { chime: 'may play a sound', speak: 'may speak aloud' }[p.attention];
+    const facts = [p.schedule, p.placement === 'home' ? 'as the home screen' : 'as a card',
+      p.level, attention, p.enabled ? null : 'paused'].filter(Boolean).join(' · ');
     return el('div', { class: 'panel' },
       el('div', { class: 'row' }, el('h3', { text: p.name }), el('span', { class: 'unit', text: facts })),
       el('p', { text: p.purpose }),

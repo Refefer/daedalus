@@ -8,7 +8,9 @@
 //!   may delete or overwrite never runs unattended;
 //! - `ask` within the hourly model budget: a structured answer, no tools;
 //! - `agent` only for unrestricted programs: a model calling the granted tools, whose untrusted
-//!   results are screened, and whose outgoing requests are checked for private data first.
+//!   results are screened, and whose outgoing requests are checked for private data first;
+//! - `notify` up to the attention the owner approved, a few times an hour (`super::notify`);
+//! - `again` asks for one more run in so many minutes.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use voice_core::chat::{Message, Role, ToolCall, build_request_once_with_tools, completion_message, function_tool};
 use voice_core::checks::{Check, grounded, leaks};
-use voice_core::live::{Grants, Level, MAX_STATE, PRELUDE, Program, check_state};
+use voice_core::live::{Again, Attention, Grants, Level, MAX_STATE, PRELUDE, Program, Trigger, check_state, notify_text};
 use voice_core::mcp::Access;
 use voice_core::scene::Scene;
 use voice_core::structured::Shape;
@@ -40,12 +42,22 @@ const MAX_CALLS: u32 = 40;
 const SAMPLE: usize = 1500;
 const MAX_AGENT_STEPS: u64 = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// The test round with the owner.
-    Preview,
-    /// On the program's schedule, unattended.
-    Scheduled,
+/// What the owner did to a widget, for `ctx.event`.
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub name: String,
+    pub args: serde_json::Map<String, Value>,
+    /// A toggle's or slider's new value.
+    pub value: Option<Value>,
+}
+
+/// What a run may spend.
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    /// Model calls left this hour.
+    pub llm: u8,
+    /// Notifications left this hour.
+    pub notify: u8,
 }
 
 /// What a run did.
@@ -64,13 +76,17 @@ pub struct Report {
     pub state: Option<String>,
     /// A tool the program needed but wasn't granted (on schedule).
     pub needs_permission: Option<String>,
+    /// The run asked to run again in this long (`again`).
+    pub again: Option<Again>,
+    pub notified: u8,
     pub elapsed: Duration,
 }
 
 struct RunCtx {
     program: Program,
-    mode: Mode,
+    trigger: Trigger,
     llm_left: u8,
+    notify_left: u8,
     calls_left: u32,
     report: Report,
     /// Text read from private sources (MCP tools), for the outgoing-data checks.
@@ -78,24 +94,38 @@ struct RunCtx {
     cancel: fn() -> bool,
 }
 
-/// Runs `program` once, with its saved `state` and `llm_left` model calls left this hour.
-pub fn run(program: &Program, mode: Mode, state: &str, llm_left: u8, cancel: fn() -> bool) -> Report {
-    let started = Instant::now();
-    let ctx = Rc::new(RefCell::new(RunCtx {
+fn run_ctx(program: &Program, trigger: Trigger, budget: Budget, cancel: fn() -> bool) -> RunCtx {
+    RunCtx {
         program: program.clone(),
-        mode,
-        llm_left,
+        trigger,
+        llm_left: budget.llm,
+        notify_left: budget.notify,
         calls_left: MAX_CALLS,
         report: Report { grants: program.grants.clone(), ..Report::default() },
         private: Vec::new(),
         cancel,
-    }));
+    }
+}
+
+/// Calls the tool a tapped widget names, under the program's grants; its text and whether it
+/// failed. The owner tapped it: a tool that may delete or overwrite asks on screen, and there is
+/// no purpose check.
+pub fn tap_tool(program: &Program, name: &str, args: Value, cancel: fn() -> bool) -> Result<(String, bool), String> {
+    let ctx = RefCell::new(run_ctx(program, Trigger::Tap, Budget { llm: 0, notify: 0 }, cancel));
+    call_tool(&ctx, name, args)
+}
+
+/// Runs `program` once, with its saved `state` and what it may still spend this hour. `event`:
+/// the tap that caused the run.
+pub fn run(program: &Program, trigger: Trigger, event: Option<&Event>, state: &str, budget: Budget, cancel: fn() -> bool) -> Report {
+    let started = Instant::now();
+    let ctx = Rc::new(RefCell::new(run_ctx(program, trigger, budget, cancel)));
     let host_ctx = ctx.clone();
     let host = move |name: &str, args: &Value| host_call(&host_ctx, name, args);
     let outcome = Js::new(MEMORY, STACK, host).map_err(|e| format!("{e:#}")).and_then(|mut js| {
         js.eval(PRELUDE, "<device>", SCRIPT_BUDGET)?;
         let state: Value = serde_json::from_str(state).unwrap_or_else(|_| json!({}));
-        let result = js.run(program.script.as_str(), "render", &json!([context(state.as_object().is_none_or(|o| o.is_empty())), state]), SCRIPT_BUDGET);
+        let result = js.run(program.script.as_str(), "render", &json!([context(state.as_object().is_none_or(|o| o.is_empty()), trigger, event), state]), SCRIPT_BUDGET);
         log::info!("live {}: script memory {} KB", program.id.as_str(), js.memory() / 1024);
         result
     });
@@ -112,8 +142,17 @@ pub fn run(program: &Program, mode: Mode, state: &str, llm_left: u8, cancel: fn(
     report
 }
 
-/// What `render(ctx)` gets: the local date and time.
-fn context(first_run: bool) -> Value {
+/// What `render(ctx)` gets: the local date and time, and why it runs.
+fn context(first_run: bool, trigger: Trigger, event: Option<&Event>) -> Value {
+    let mut ctx = clock_context(first_run);
+    ctx["trigger"] = json!(trigger.name());
+    if let Some(event) = event {
+        ctx["event"] = json!({ "name": event.name, "args": event.args, "value": event.value });
+    }
+    ctx
+}
+
+fn clock_context(first_run: bool) -> Value {
     let settings = crate::settings::current();
     match crate::clock::local_time() {
         Some(t) => {
@@ -138,7 +177,7 @@ fn context(first_run: bool) -> Value {
 fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, String> {
     let cancel = ctx.borrow().cancel;
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_owned);
-    if matches!(name, "page" | "json" | "tool" | "ask" | "grounded" | "agent") {
+    if matches!(name, "page" | "json" | "tool" | "ask" | "grounded" | "agent" | "notify") {
         let mut c = ctx.borrow_mut();
         c.calls_left = c.calls_left.checked_sub(1).ok_or_else(|| format!("a run can make at most {MAX_CALLS} calls"))?;
     }
@@ -209,6 +248,44 @@ fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, S
             debug_assert!(state.len() <= MAX_STATE);
             ctx.borrow_mut().report.state = Some(state);
             Ok(Value::Null)
+        }
+        "again" => {
+            let minutes = args.get("minutes").and_then(Value::as_u64).ok_or("again(minutes) needs a number of minutes")?;
+            ctx.borrow_mut().report.again = Some(Again::try_from(minutes).map_err(|e| e.to_string())?);
+            Ok(Value::Null)
+        }
+        "notify" => {
+            let text = notify_text(&text("text").unwrap_or_default())?;
+            let how: Attention = serde_json::from_value(args.get("how").cloned().unwrap_or(Value::Null))
+                .map_err(|_| "notify(text, how): how is \"notice\", \"chime\" or \"speak\"".to_owned())?;
+            let (program, trigger) = {
+                let c = ctx.borrow();
+                (c.program.clone(), c.trigger)
+            };
+            if how > program.attention {
+                return Err(format!(
+                    "notify(): this program's attention is \"{}\"; set attention to \"{}\" in live_preview so the user can approve it",
+                    program.attention.name(),
+                    how.name()
+                ));
+            }
+            {
+                let mut c = ctx.borrow_mut();
+                if c.notify_left == 0 {
+                    drop(c);
+                    note_call(ctx, &format!("notify {}", how.name()), "dropped: the hour's notifications are used up");
+                    return Ok(json!("dropped"));
+                }
+                c.notify_left -= 1;
+                c.report.notified += 1;
+            }
+            let done = super::notify(&program, &text, how, trigger, cancel);
+            let result = match (trigger, how) {
+                (Trigger::Preview, Attention::Chime | Attention::Speak) => format!("{done} (silent in a test round; once approved it may {})", how.name()),
+                _ => done.to_owned(),
+            };
+            note_call(ctx, &format!("notify {} {text:?}", how.name()), &result);
+            Ok(json!(done))
         }
         other => Err(format!("there is no device function {other}")),
     }
@@ -288,9 +365,9 @@ impl Callable {
 
 /// Calls a tool under the program's grants; its text and whether it failed.
 fn call_tool(ctx: &RefCell<RunCtx>, name: &str, args: Value) -> Result<(String, bool), String> {
-    let (mode, cancel, program) = {
+    let (trigger, cancel, program) = {
         let c = ctx.borrow();
-        (c.mode, c.cancel, c.program.clone())
+        (c.trigger, c.cancel, c.program.clone())
     };
     let callable = Callable::find(name, cancel)
         .ok_or_else(|| format!("there is no tool {name} (or the owner hasn't approved it on the web page's Tools tab)"))?;
@@ -298,12 +375,13 @@ fn call_tool(ctx: &RefCell<RunCtx>, name: &str, args: Value) -> Result<(String, 
     let granted = ctx.borrow().report.grants.get(name);
     let enough = matches!((granted, needed), (Some(Access::Write), _) | (Some(Access::Read), Access::Read));
     if !enough {
-        match mode {
-            Mode::Scheduled => {
+        match trigger {
+            // Only a test round asks: the owner is there to decide what the program may use.
+            Trigger::Schedule | Trigger::Again | Trigger::Wake | Trigger::Tap | Trigger::Manual => {
                 ctx.borrow_mut().report.needs_permission = Some(name.to_owned());
                 return Err(format!("the program needs permission to use {name}"));
             }
-            Mode::Preview => {
+            Trigger::Preview => {
                 let what = if needed == Access::Read { "read with" } else { "change things with" };
                 let question = format!("Let \"{}\" {what} {name}?", program.name.as_str());
                 let detail = format!("Program: {}\nTool: {name}\nAsked with: {args}", program.purpose.as_str());
@@ -316,17 +394,15 @@ fn call_tool(ctx: &RefCell<RunCtx>, name: &str, args: Value) -> Result<(String, 
         }
     }
     if callable.destructive() {
-        match mode {
-            Mode::Scheduled => return Err(format!("{name} may delete or overwrite things, so a program can't use it unattended")),
-            Mode::Preview => {
-                let detail = format!("{name}\n{args}");
-                if confirm::ask(&format!("Run {name} now?"), &detail, cancel) != Answer::Approved {
-                    return Err(format!("{name} wasn't confirmed on screen"));
-                }
-            }
+        if !trigger.attended() {
+            return Err(format!("{name} may delete or overwrite things, so a program can't use it unattended"));
+        }
+        let detail = format!("{name}\n{args}");
+        if confirm::ask(&format!("Run {name} now?"), &detail, cancel) != Answer::Approved {
+            return Err(format!("{name} wasn't confirmed on screen"));
         }
     }
-    if needed == Access::Write && mode == Mode::Scheduled {
+    if needed == Access::Write && !trigger.attended() {
         let checker = Checker::new(cancel).ok_or("no model is set to check the action")?;
         let action = format!("call {name} {args}");
         if !checker.check(&Check::Purpose { purpose: program.purpose.as_str(), action: &action }) {

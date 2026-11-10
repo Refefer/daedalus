@@ -23,6 +23,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("timer-ringing", "a timer ran out: the alarm card with Dismiss, over the home screen"),
     ("timers-ringing", "two timers ran out at once"),
     ("live-card", "a live program's card after the home screen's clock"),
+    ("live-actions", "a live program's card whose widgets call back into it, and its notice"),
     ("live-narrow", "a live home screen of four narrow cards: values shrink to fit"),
     ("listening", "after the wake word"),
     ("holding", "the microphone held: listening until it's let go"),
@@ -170,6 +171,12 @@ const WIDGETS_HEX: &str = r##"{"title":"Colours","cards":[
 const LIVE_CALENDAR: &str = r#"{"title":"Today","cards":[
   {"span":2,"title":"Today","widgets":[{"type":"list","items":[{"text":"Standup","detail":"09:00"},{"text":"Dentist","detail":"15:30"},{"text":"Dinner with Sam","detail":"19:00"}]}]}]}"#;
 
+const LIVE_ACTIONS: &str = r#"{"title":"Laundry","cards":[
+  {"span":2,"title":"Laundry","widgets":[{"type":"stat","label":"Loads this week","value":"3"},
+    {"type":"button","label":"Start a load","action":{"event":"start","args":{"minutes":45}}},
+    {"type":"toggle","label":"Tell me when it's done","on":true,"action":{"event":"tell"}},
+    {"type":"slider","label":"Minutes","value":45,"min":15,"max":90,"action":{"tool":"timer_start","args":{"label":"Laundry"},"value_arg":"minutes"}}]}]}"#;
+
 const WEATHER: &str = r#"{"title":"Weather","cards":[
   {"span":2,"widgets":[{"type":"icon","name":"rain","label":"Showers from 3 pm"},{"type":"stat","label":"High","value":"16","unit":"°C","trend":"down"}]},
   {"span":2,"title":"Chance of rain","widgets":[{"type":"chart","style":"bars","points":[5,10,20,60,80,70,40,20]}]}]}"#;
@@ -247,6 +254,13 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             s.display.custom_colors = true;
             app.handle(UiEvent::Settings(Box::new(s)));
             app.handle(UiEvent::Scene(scene(WIDGETS_HEX)));
+        }
+        "live-actions" => {
+            // As the firmware sends it: every action bound to the program.
+            let id = voice_core::live::ProgramId::from_name("Laundry");
+            let scene = Box::new(voice_core::live::bind(*scene(LIVE_ACTIONS), Some(&id)));
+            app.handle(UiEvent::LiveScene { id: "laundry".into(), placement: voice_core::live::Placement::Card, scene });
+            say(app, Speaker::Notice, "Laundry: The washer is done");
         }
         "live-narrow" => app.handle(UiEvent::LiveScene {
             id: "weekly-weather".into(),
