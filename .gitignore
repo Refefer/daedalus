@@ -8,3 +8,6 @@
 # Host workspace build output (crates/, sim/), and a machine's own cargo settings (target-dir).
 /target/
 /.cargo/
+
+# Python bytecode from the eval tools.
+__pycache__/

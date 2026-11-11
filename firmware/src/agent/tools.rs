@@ -483,6 +483,7 @@ fn live_tools(authoring: bool) -> Vec<Value> {
                 "required": ["name", "purpose", "script"],
             }),
         ));
+        tools.push(function_tool("live_test", voice_core::live::testing::TOOL_DESCRIPTION, voice_core::live::testing::tool_parameters()));
     }
     tools
 }
@@ -887,7 +888,7 @@ impl Agent {
                          Instructions:\n{}",
                         voice_core::live::AUTHORING_GUIDE
                     ),
-                    8000,
+                    voice_core::live::AUTHORING_GUIDE.len() + 1024,
                 )
             }
             "live_edit" => {
@@ -907,8 +908,8 @@ impl Agent {
                         if placement == voice_core::live::Placement::Home { "as the home screen" } else { "as a card on home" },
                         voice_core::live::AUTHORING_GUIDE
                     ),
-                    // The script (up to 16 KB) and the guide.
-                    24_000,
+                    // The script, the rest of the draft and the guide.
+                    voice_core::live::MAX_SCRIPT + voice_core::live::AUTHORING_GUIDE.len() + 4096,
                 )
             }
             "live_preview" => {
@@ -937,6 +938,19 @@ impl Agent {
                         self.scene = None;
                         ToolResult::ok_up_to(report, 6000)
                     }
+                    Err(e) => ToolResult::error(format!("{e:#}")),
+                }
+            }
+            "live_test" => {
+                if !self.authoring {
+                    return ToolResult::error("call live_start (a new program) or live_edit (a saved one) first");
+                }
+                let test = match voice_core::live::testing::Test::parse(&Value::Object(args.clone())) {
+                    Ok(test) => test,
+                    Err(e) => return ToolResult::error(e),
+                };
+                match crate::live::test(test, super::cancelled) {
+                    Ok(report) => ToolResult::ok_up_to(report, 6000),
                     Err(e) => ToolResult::error(format!("{e:#}")),
                 }
             }
@@ -1157,7 +1171,7 @@ fn doing(name: &str, args: &Map<String, Value>) -> String {
         "ui_layout" => "Looking at the screen".into(),
         "live_start" => "Starting a program".into(),
         "live_edit" => format!("Opening {}", get("name")),
-        "live_preview" => "Testing the program".into(),
+        "live_preview" | "live_test" => "Testing the program".into(),
         "notes_search" => format!("Searching notes for \u{201c}{}\u{201d}", get("query")),
         "notes_get" | "notes_list" => "Reading notes".into(),
         "recording_start" | "notes_start" => "Starting".into(),

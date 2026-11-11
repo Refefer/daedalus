@@ -5,10 +5,8 @@
 
 use serde_json::Value;
 
-use super::layout::{
-    self, COLUMN_WIDTH, GAP, MAX_ROWS, MIN_PLOT, Placing, ROW_HEIGHT, SCREEN_ROWS, SPACING, TITLE, card_height, content_height, preferred_height,
-};
-use super::{COLUMNS, IconName, MAX_CARDS, MAX_WIDGETS, Tone, content_width};
+use super::layout::{MAX_ROWS, Placing, SCREEN_ROWS};
+use super::{COLUMNS, IconName, MAX_CARDS, MAX_WIDGETS, Tone};
 
 /// One widget kind: what it's for, examples, and what's easy to get wrong.
 pub struct WidgetDoc {
@@ -41,12 +39,15 @@ pub const WIDGETS: &[WidgetDoc] = &[
     },
     WidgetDoc {
         kind: "list",
-        purpose: "entries one per line, optionally with checkboxes",
+        purpose: "entries one per line, optionally with checkboxes or tappable",
         examples: &[
             r#"{"type":"list","id":"groceries","items":["Milk","Eggs","Bread"],"checkable":true}"#,
             r#"{"type":"list","items":[{"text":"Call the plumber","detail":"before noon"},{"text":"Pay rent","checked":true}],"checkable":true}"#,
+            r#"{"type":"list","items":[{"text":"Kitchen","detail":"2 lights on","value":"kitchen"},{"text":"Hall","detail":"off","value":"hall"}],"action":{"tool":"home__show_room","value_arg":"room"}}"#,
         ],
-        tips: "items holds 1–20 entries: plain strings, or {text, detail?, checked?}.",
+        tips: "items holds 1–20 entries: plain strings, or {text, detail?, checked?, value?}. With an action, a tap on an item runs \
+               it (a chevron marks the rows as tappable) and passes that item's value (a short text or number you choose, such \
+               as an id), or its position from 0 when it has none: a menu, a list of things to open.",
     },
     WidgetDoc {
         kind: "table",
@@ -57,6 +58,7 @@ pub const WIDGETS: &[WidgetDoc] = &[
         ],
         tips: "rows is a list of rows, each a list of 1–5 cells written as strings; up to 12 rows (show the most \
                relevant). columns gives the header labels; without columns, rows of two cells read as label/value pairs. \
+               A cell that stands out: {\"text\": \"-1.2%\", \"color\": \"danger\"}. \
                Numbers align to the end unless a column's align says otherwise.",
     },
     WidgetDoc {
@@ -81,7 +83,8 @@ pub const WIDGETS: &[WidgetDoc] = &[
         examples: &[
             r#"{"type":"tiles","tiles":[{"label":"Mon","icon":"sun","value":"63°","detail":"46°"},{"label":"Tue","icon":"rain","value":"58°","detail":"44°","color":"info"},{"label":"Wed","icon":"cloud","value":"60°","detail":"45°"}]}"#,
         ],
-        tips: "Each tile is {label, icon?, value?, detail?, color?}. Seven tiles need a full-width card (span 4).",
+        tips: "Each tile is {label, icon?, value?, detail?, color?}. Seven tiles need a full-width card (span 4). With an \
+               action, a tap on a tile passes its position from 0 (a day to open, a room to pick).",
     },
     WidgetDoc {
         kind: "agenda",
@@ -144,7 +147,18 @@ pub const WIDGETS: &[WidgetDoc] = &[
             r#"{"type":"button","label":"Start a 5 minute timer","action":{"tool":"timer_set","args":{"seconds":300,"label":"break"}}}"#,
         ],
         tips: "action {say} acts as if the user said the text to you; action {tool, args} calls that tool directly, \
-               with no reply from you.",
+               with no reply from you. color: danger for Stop or Delete, neutral for a quiet one.",
+    },
+    WidgetDoc {
+        kind: "buttons",
+        purpose: "two to six buttons side by side in one row (Previous / Next, Add / Reset, a choice of five, a row of a board)",
+        examples: &[
+            r#"{"type":"buttons","buttons":[{"label":"Previous","action":{"say":"Show the previous page"}},{"label":"Next","action":{"say":"Show the next page"}}]}"#,
+        ],
+        tips: "each button has its own label and action, as a button does, and they share the card's width equally; keep \
+               labels to a word or two (about 12 characters each for two buttons in a span-2 card; five or six need span 4 \
+               or one-character labels). Each takes a color (the chosen option accent, the others neutral). Use this, not a \
+               card per button, whenever buttons belong next to each other; several rows make a grid.",
     },
     WidgetDoc {
         kind: "toggle",
@@ -159,6 +173,12 @@ pub const WIDGETS: &[WidgetDoc] = &[
         examples: &[r#"{"type":"slider","label":"Volume","value":40,"min":0,"max":100,"action":{"tool":"set_volume","value_arg":"level"}}"#],
         tips: "min defaults to 0 and max to 100. With action {tool, args?, value_arg}, the value is passed as the \
                argument named by value_arg.",
+    },
+    WidgetDoc {
+        kind: "stepper",
+        purpose: "a number with − and + beside it: a count, a score, a setting changed a step at a time",
+        examples: &[r#"{"type":"stepper","label":"Servings","value":4,"min":1,"max":12,"action":{"tool":"recipe__scale","value_arg":"servings"}}"#],
+        tips: "min defaults to 0, max to 100, step to 1. Each tap passes the new value (value_arg for a tool).",
     },
     WidgetDoc {
         kind: "divider",
@@ -212,62 +232,8 @@ pub fn example_scene(json: &str, placing: Placing) -> String {
     }
 }
 
-/// Heights of every widget kind, worked out by the scene layout itself.
-fn widget_heights() -> String {
-    let h = |json: &str, span: u8| -> u32 {
-        let widget: super::Widget = serde_json::from_str(json).expect("sizing examples parse");
-        preferred_height(&widget, span)
-    };
-    let per_line = |span: u8| (content_width(span) as f32 / (18.0 * 0.55)).floor() as u32;
-    let line = |size: f32| layout::line_height(size);
-    format!(
-        "text {} a line ({} small, {} large, {} huge), about {} characters a line at span 1, {} at span 2, {} at span 4; \
-         stat {} ({} with points); list {} an item ({} with a detail); table {} a row and {} for a header (a long cell wraps: {} \
-         a line more); chart: its plot, plus {} for a label, {} for x labels and {} a legend row (names wrap onto more rows); progress {}; countdown {}; \
-         icon {}; qr {} ({} with a label); button {}; toggle {}; slider {}; tiles {} with icons and details; agenda {} an \
-         event ({} with a detail) and {} between; gauge {} ({} at span 1); chips {} a row; divider {}; clock {} (with the \
-         date)",
-        line(18.0),
-        line(14.0),
-        line(24.0),
-        line(32.0),
-        per_line(1),
-        per_line(2),
-        per_line(4),
-        h(r#"{"type":"stat","label":"A","value":1}"#, 2),
-        h(r#"{"type":"stat","label":"A","value":1,"points":[1,2]}"#, 2),
-        h(r#"{"type":"list","items":["a"]}"#, 2),
-        h(r#"{"type":"list","items":[{"text":"a","detail":"b"}]}"#, 2),
-        h(r#"{"type":"table","rows":[["a","b"]]}"#, 2),
-        h(r#"{"type":"table","columns":[{"label":"A"}],"rows":[["a"]]}"#, 2) - h(r#"{"type":"table","rows":[["a","b"]]}"#, 2),
-        line(18.0),
-        h(r#"{"type":"chart","label":"A","points":[1,2],"height":"small"}"#, 2) - 72,
-        h(r#"{"type":"chart","points":[1,2],"labels":["a","b"],"height":"small"}"#, 2) - 72,
-        h(r#"{"type":"chart","series":[{"name":"A","points":[1,2]}],"height":"small"}"#, 2) - 72,
-        h(r#"{"type":"progress","value":0.5}"#, 2),
-        h(r#"{"type":"countdown","label":"A","seconds":60}"#, 2),
-        h(r#"{"type":"icon","name":"sun"}"#, 2),
-        h(r#"{"type":"qr","payload":"a"}"#, 2),
-        h(r#"{"type":"qr","payload":"a","label":"A"}"#, 2),
-        h(r#"{"type":"button","label":"A","action":{"say":"a"}}"#, 2),
-        h(r#"{"type":"toggle","label":"A","on":false}"#, 2),
-        h(r#"{"type":"slider","label":"A","value":1}"#, 2),
-        h(r#"{"type":"tiles","tiles":[{"label":"A","icon":"sun","value":"1","detail":"b"},{"label":"B","icon":"sun","value":"2","detail":"c"}]}"#, 4),
-        h(r#"{"type":"agenda","events":[{"time":"9:00","title":"A"}]}"#, 2),
-        h(r#"{"type":"agenda","events":[{"time":"9:00","title":"A","detail":"b"}]}"#, 2),
-        10,
-        h(r#"{"type":"gauge","label":"A","value":1}"#, 2),
-        h(r#"{"type":"gauge","label":"A","value":1}"#, 1),
-        h(r#"{"type":"chips","chips":["a"]}"#, 2),
-        h(r#"{"type":"divider"}"#, 2),
-        h(r#"{"type":"clock"}"#, 1),
-    )
-}
-
-/// How the grid works, with every size the model needs to plan a scene that fits.
+/// How the grid works: the model says which slots a card covers, and the device sizes them.
 pub fn layout_guide(placing: Placing) -> String {
-    let heights: Vec<String> = (1..=SCREEN_ROWS).map(|r| card_height(r).to_string()).collect();
-    let inside: Vec<String> = (1..=SCREEN_ROWS).map(|r| content_height(r, false).to_string()).collect();
     let placing_text = match placing {
         Placing::Positions => format!(
             "Put a card at col (1–{COLUMNS}) and row (1–{MAX_ROWS}), counted from 1 at the top left; cards can't overlap or run past \
@@ -279,24 +245,20 @@ pub fn layout_guide(placing: Placing) -> String {
             .to_owned(),
     };
     format!(
-        "Layout: the screen is a grid of {COLUMNS} columns × {SCREEN_ROWS} rows of slots, each about {COLUMN_WIDTH} × {ROW_HEIGHT} \
-         pixels with {GAP} between; rows past {SCREEN_ROWS} scroll. A card covers span columns (1–{COLUMNS}, default {COLUMNS}) and \
-         rows rows (1–{MAX_ROWS}). {placing_text} Leave rows out to make a card as tall as its widgets need. A card whose \
-         widgets don't fit its rows is refused, saying what it needs. The ui_show result maps where every card went and \
-         which slots are free; ui_layout shows the same for what's on screen now. At most {MAX_CARDS} cards and {MAX_WIDGETS} widgets.\n\
-         \n\
-         Sizes, in pixels: a card of rows 1–{SCREEN_ROWS} is {} tall, and its widgets get {} of that ({} less with a \
-         title), with {SPACING} between widgets. Widgets: {}. Charts and the clock grow to fill a card whose rows are \
-         given (a chart's plot at least {MIN_PLOT}); with rows left out, a chart's height is small 72, medium 120 \
-         (default) or large 180.\n\
+        "Layout: the screen is a grid of {COLUMNS} columns × {SCREEN_ROWS} rows of slots; rows past {SCREEN_ROWS} scroll. You say \
+         which slots each card covers: span columns (1–{COLUMNS}, default {COLUMNS}) and rows rows (1–{MAX_ROWS}). {placing_text} \
+         The device works out the pixels. You don't measure widgets: rows says how the cards sit against each other (this one \
+         twice as tall as that, these two level), and a card whose widgets need more rows than you gave is made taller, the \
+         cards beside it staying level with it and the ones below moving down. Leave rows out to make a card as tall as its \
+         widgets need. Charts and the clock fill whatever card they are given. The ui_show result maps where every card went, \
+         says which were made taller and whether the scene now scrolls, and which slots are free; ui_layout shows the same for \
+         what's on screen now. If a scene should fit one screen and came out deeper, show it again with less in the cards that \
+         grew (fewer items, no title). At most {MAX_CARDS} cards and {MAX_WIDGETS} widgets.\n\
          \n\
          Where widgets go: charts, tables, tiles and agendas need span 2 or more (span 4 for more than 8 chart labels or \
-         5 or more tiles). A one-row card holds one line: body or small text, chips or a divider. A stat needs rows 2 \
-         (3 with a title); a chart rows 3; a gauge rows 3 at span 1 and 4 wider; the clock rows 3.",
-        heights.join(", "),
-        inside.join(", "),
-        TITLE + SPACING,
-        widget_heights(),
+         5 or more tiles). Roughly, a row holds one line of text, chips or a divider; a stat, a button, a toggle, a slider or a stepper \
+         takes 2 rows; a chart, a countdown, the clock or a small gauge 3; a list or table about a row an item; a title adds \
+         most of a row.",
     )
 }
 
@@ -370,7 +332,7 @@ pub fn ui_show_description(custom_colors: bool, placing: Placing) -> String {
         out.push_str(&format!("- {what}: {}\n", example_scene(scene, placing)));
     }
     out.push_str(
-        "\nCommon mistakes: too few rows for a card's widgets (add up their heights first); stacking cards that \
+        "\nCommon mistakes: stacking cards that \
          each fill a screen when two fit on one; putting a chart's numbers anywhere but points or series; numbers as \
          table cells (write \"63°\"); more than 12 table rows or 20 list items (show the most relevant); a span-1 card \
          for a chart or table; a card title that repeats its only widget's label; showing a scene and then calling \
@@ -518,7 +480,7 @@ mod tests {
         assert!(!automatic.contains("\"col\":") && text.contains("\"col\":"), "positions only when the model places cards");
         // It goes with every request: thorough (the grid's sizes are what let a scene fit the first
         // time), within reason.
-        assert!((6_000..15_000).contains(&text.len()), "{} bytes", text.len());
+        assert!((6_000..15_500).contains(&text.len()), "{} bytes", text.len());
     }
 
     #[test]

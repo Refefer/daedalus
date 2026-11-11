@@ -1,5 +1,7 @@
 //! Pure logic shared by the 7C firmware, its desktop simulator and the TinCan gateway. Nothing here
 //! touches hardware, Slint or the network, so all of it is tested on the host.
+// The widget schema is one large `json!`.
+#![recursion_limit = "256"]
 
 pub mod audio;
 pub mod capture;

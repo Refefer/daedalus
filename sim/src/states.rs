@@ -45,6 +45,10 @@ pub const ALL: &[(&str, &str)] = &[
     ("grid-strip", "the grid: one-row cards (a line each) above a chart"),
     ("widgets-tiles", "a week of tiles and an agenda"),
     ("widgets-gauges", "gauges, chips, a divider and a stat with a trend line"),
+    ("widgets-list-tap", "a list whose items can be tapped (chevrons) beside a checklist"),
+    ("widgets-buttons", "rows of buttons: two under a list, two in a narrow card, four across"),
+    ("widgets-controls", "steppers, coloured table cells, quiet and coloured buttons, six in a row"),
+    ("widgets-pads", "tiles that can be tapped, and rows of buttons as a keypad"),
     ("widgets-hex", "custom colours allowed (the same scene off shows tones)"),
     ("offline", "no network, low battery"),
     ("settings-display", "settings: display"),
@@ -177,6 +181,42 @@ const LIVE_ACTIONS: &str = r#"{"title":"Laundry","cards":[
     {"type":"toggle","label":"Tell me when it's done","on":true,"action":{"event":"tell"}},
     {"type":"slider","label":"Minutes","value":45,"min":15,"max":90,"action":{"tool":"timer_start","args":{"label":"Laundry"},"value_arg":"minutes"}}]}]}"#;
 
+const WIDGETS_LIST_TAP: &str = r#"{"title":"Laundry","cards":[
+  {"span":2,"title":"Programme","widgets":[{"type":"list","items":[{"text":"Cottons","detail":"60°, 2 h 10","value":"cottons"},
+    {"text":"Quick wash","detail":"30°, 30 min","value":"quick"},{"text":"Wool","detail":"cold, 45 min","value":"wool"}],"action":{"say":"Start that programme"}}]},
+  {"span":2,"title":"To fold","widgets":[{"type":"list","items":["Towels",{"text":"Sheets","checked":true}],"checkable":true}]}]}"#;
+
+const WIDGETS_BUTTONS: &str = r#"{"title":"Stories","cards":[
+  {"span":3,"title":"Page 2 of 5","widgets":[{"type":"list","items":["Show HN: a tiny Forth for the ESP32","Why the sky is dark at night","The last mile of every network"]},
+    {"type":"buttons","buttons":[{"label":"Previous","action":{"say":"previous page"}},{"label":"Next","action":{"say":"next page"}}]}]},
+  {"span":1,"title":"Volume","widgets":[{"type":"stat","label":"Now","value":"40","unit":"%"},
+    {"type":"buttons","buttons":[{"label":"−","action":{"say":"quieter"}},{"label":"+","action":{"say":"louder"}}]}]},
+  {"span":4,"widgets":[{"type":"buttons","buttons":[{"label":"Today","action":{"say":"today"}},{"label":"Week","action":{"say":"this week"}},
+    {"label":"Month","action":{"say":"this month"}},{"label":"Year","action":{"say":"this year"}}]}]}]}"#;
+
+const WIDGETS_CONTROLS: &str = r#"{"title":"Recipe","cards":[
+  {"span":2,"rows":4,"title":"Pancakes","widgets":[
+    {"type":"stepper","label":"Servings","value":4,"min":1,"max":12,"action":{"say":"servings"}},
+    {"type":"stepper","label":"Oven","value":180,"min":100,"max":250,"step":10,"unit":"°C"},
+    {"type":"table","rows":[["Flour",{"text":"250 g","color":"good"}],["Milk",{"text":"none left","color":"danger"}],["Eggs",2]]}]},
+  {"span":2,"rows":4,"title":"Question 3 of 10","widgets":[
+    {"type":"text","text":"Which planet is the largest?"},
+    {"type":"buttons","buttons":[{"label":"Mars","color":"neutral","action":{"say":"Mars"}},{"label":"Jupiter","color":"neutral","action":{"say":"Jupiter"}},
+      {"label":"Venus","color":"neutral","action":{"say":"Venus"}}]},
+    {"type":"buttons","buttons":[{"label":"1","action":{"say":"1"}},{"label":"2","color":"good","action":{"say":"2"}},{"label":"3","color":"warn","action":{"say":"3"}},
+      {"label":"4","color":"danger","action":{"say":"4"}},{"label":"5","color":"info","action":{"say":"5"}},{"label":"6","color":"neutral","action":{"say":"6"}}]},
+    {"type":"button","label":"Skip","color":"neutral","action":{"say":"skip"}}]}]}"#;
+
+const WIDGETS_PADS: &str = r#"{"title":"Home","cards":[
+  {"span":4,"rows":2,"title":"Rooms","widgets":[{"type":"tiles","action":{"say":"room"},"tiles":[
+    {"label":"Kitchen","icon":"lightbulb","value":"2 on","color":"warn"},{"label":"Hall","value":"Off","detail":"since 9:00"},
+    {"label":"Office","icon":"thermometer","value":"21°"},{"label":"Garage","value":"Open","color":"danger"}]}]},
+  {"span":2,"rows":4,"title":"Code","widgets":[
+    {"type":"buttons","buttons":[{"label":"1","color":"neutral","action":{"say":"1"}},{"label":"2","color":"neutral","action":{"say":"2"}},{"label":"3","color":"neutral","action":{"say":"3"}}]},
+    {"type":"buttons","buttons":[{"label":"4","color":"neutral","action":{"say":"4"}},{"label":"5","color":"neutral","action":{"say":"5"}},{"label":"6","color":"neutral","action":{"say":"6"}}]},
+    {"type":"buttons","buttons":[{"label":"7","color":"neutral","action":{"say":"7"}},{"label":"8","color":"neutral","action":{"say":"8"}},{"label":"9","color":"neutral","action":{"say":"9"}}]}]},
+  {"span":2,"rows":4,"title":"Week","widgets":[{"type":"tiles","tiles":[{"label":"Mon","value":"12°"},{"label":"Tue","value":"14°"},{"label":"Wed","value":"9°"}]}]}]}"#;
+
 const WEATHER: &str = r#"{"title":"Weather","cards":[
   {"span":2,"widgets":[{"type":"icon","name":"rain","label":"Showers from 3 pm"},{"type":"stat","label":"High","value":"16","unit":"°C","trend":"down"}]},
   {"span":2,"title":"Chance of rain","widgets":[{"type":"chart","style":"bars","points":[5,10,20,60,80,70,40,20]}]}]}"#;
@@ -249,6 +289,10 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
         "grid-strip" => app.handle(UiEvent::Scene(scene(GRID_STRIP))),
         "widgets-tiles" => app.handle(UiEvent::Scene(scene(WIDGETS_TILES))),
         "widgets-gauges" => app.handle(UiEvent::Scene(scene(WIDGETS_GAUGES))),
+        "widgets-list-tap" => app.handle(UiEvent::Scene(scene(WIDGETS_LIST_TAP))),
+        "widgets-buttons" => app.handle(UiEvent::Scene(scene(WIDGETS_BUTTONS))),
+        "widgets-controls" => app.handle(UiEvent::Scene(scene(WIDGETS_CONTROLS))),
+        "widgets-pads" => app.handle(UiEvent::Scene(scene(WIDGETS_PADS))),
         "widgets-hex" => {
             let mut s = settings();
             s.display.custom_colors = true;

@@ -20,7 +20,7 @@ mod table;
 pub use chart::{Chart, ChartHeight, ChartStyle, Geometry, MAX_SERIES, Series, number_text, small_text_width, text_width};
 pub use parts::{Chip, Event, EventState, MAX_CHIPS, MAX_EVENTS, MAX_TILES, MIN_TILES, Tile};
 pub use style::{Align, Color, Resolved, Tone};
-pub use table::{Column, MAX_COLUMNS, Table, TableLayout, is_numeric};
+pub use table::{Cell, Column, MAX_COLUMNS, Table, TableLayout, is_numeric};
 
 pub const COLUMNS: u8 = 4;
 pub const MAX_CARDS: usize = 8;
@@ -296,12 +296,39 @@ impl From<EventName> for String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Action {
     Say(SayAction),
     Tool(ToolAction),
     Event(EventAction),
+}
+
+/// By the field that names the form, so a mistake inside one is reported as that mistake (and
+/// not as "did not match any variant").
+impl<'de> Deserialize<'de> for Action {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        const FORMS: &str = r#"an action is {"say": text}, {"tool": name, "args": {...}} or {"event": name, "args": {...}}"#;
+        let mut value = serde_json::Value::deserialize(d)?;
+        // Models held to a schema that lists every form's fields fill the others with null.
+        if let Some(fields) = value.as_object_mut() {
+            fields.retain(|_, v| !v.is_null());
+        }
+        let has = |key: &str| value.get(key).is_some();
+        let wrong = |e: serde_json::Error, form: &str| D::Error::custom(format!("{e} ({form})"));
+        if has("event") {
+            serde_json::from_value(value)
+                .map(Action::Event)
+                .map_err(|e| wrong(e, r#"an event action is {"event": name, "args": {...}}; what the widget is set to arrives by itself, as ctx.event.value"#))
+        } else if has("tool") {
+            serde_json::from_value(value).map(Action::Tool).map_err(|e| wrong(e, r#"a tool action is {"tool": name, "args": {...}, "value_arg": name}"#))
+        } else if has("say") {
+            serde_json::from_value(value).map(Action::Say).map_err(|e| wrong(e, r#"a say action is {"say": text}"#))
+        } else {
+            Err(D::Error::custom(FORMS))
+        }
+    }
 }
 
 /// A list entry: a plain string, or an object with details.
@@ -315,10 +342,33 @@ pub enum ListItem {
         detail: Option<String>,
         #[serde(default)]
         checked: bool,
+        /// What a tap on it hands the list's action (an id, a key), instead of its position.
+        #[serde(default)]
+        value: Option<ItemValue>,
     },
 }
 
+/// What a list item stands for to the program that drew it: a short text or a number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ItemValue {
+    Text(String),
+    Number(serde_json::Number),
+}
+
+/// The longest text an item's `value` can be.
+pub const MAX_ITEM_VALUE: usize = 64;
+
 impl ListItem {
+    /// What tapping it hands the list's action: its `value`, or its position (`index`, from 0).
+    pub fn tap_value(&self, index: usize) -> serde_json::Value {
+        match self {
+            Self::Detailed { value: Some(ItemValue::Text(text)), .. } => text.clone().into(),
+            Self::Detailed { value: Some(ItemValue::Number(n)), .. } => n.clone().into(),
+            _ => index.into(),
+        }
+    }
+
     pub fn text(&self) -> &str {
         match self {
             Self::Plain(text) | Self::Detailed { text, .. } => text,
@@ -347,6 +397,81 @@ fn one() -> f32 {
 
 fn yes() -> bool {
     true
+}
+
+/// The most buttons in one row.
+pub const MAX_BAR_BUTTONS: usize = 6;
+
+/// One button of a row of buttons.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarButton {
+    pub label: String,
+    /// Unset: the accent. `neutral` draws it quiet: an option not chosen, an empty square.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+    pub action: Action,
+}
+
+/// How the owner used a widget.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Used {
+    /// A button.
+    Pressed,
+    /// A toggle, to this.
+    Toggled(bool),
+    /// A slider or stepper, to this value.
+    Set(f32),
+    /// The button of a row, item of a list or tile at this position.
+    Item(usize),
+}
+
+/// What goes with a widget's action when it's used.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sends {
+    Nothing,
+    /// A toggle's new state.
+    Bool,
+    /// A slider's or stepper's new value.
+    Number { min: f32, max: f32 },
+    /// One of these: each item's value, or its position.
+    OneOf(Vec<serde_json::Value>),
+}
+
+impl Sends {
+    /// Whether `value` is something the widget could send.
+    pub fn fits(&self, value: Option<&serde_json::Value>) -> bool {
+        use serde_json::Value;
+        match (self, value) {
+            (Sends::Nothing, None | Some(Value::Null)) | (Sends::Bool, Some(Value::Bool(_))) => true,
+            (Sends::Number { min, max }, Some(Value::Number(n))) => n.as_f64().is_some_and(|n| (f64::from(*min)..=f64::from(*max)).contains(&n)),
+            (Sends::OneOf(values), Some(value)) => values.iter().any(|v| match (v.as_f64(), value.as_f64()) {
+                (Some(a), Some(b)) => a == b,
+                _ => v == value,
+            }),
+            _ => false,
+        }
+    }
+
+    /// For a message: "no value", "true or false", "a number 0–10", "one of "a", "b"".
+    pub fn describe(&self) -> String {
+        match self {
+            Sends::Nothing => "no value".into(),
+            Sends::Bool => "true or false".into(),
+            Sends::Number { min, max } => format!("a number {min}–{max}"),
+            Sends::OneOf(values) => {
+                let some: Vec<String> = values.iter().take(6).map(serde_json::Value::to_string).collect();
+                format!("one of {}{}", some.join(", "), if values.len() > some.len() { ", …" } else { "" })
+            }
+        }
+    }
+}
+
+/// Something on a widget that can be tapped: the action it runs and what goes with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer<'a> {
+    pub action: &'a Action,
+    pub sends: Sends,
 }
 
 /// Fields a widget kind doesn't use are ignored: models whose tool arguments are constrained
@@ -398,6 +523,9 @@ pub enum Widget {
         items: Vec<ListItem>,
         #[serde(default)]
         checkable: bool,
+        /// What tapping an item does; the item's value (or position) goes with it.
+        #[serde(default)]
+        action: Option<Action>,
     },
     Table(Table),
     Progress {
@@ -442,7 +570,16 @@ pub enum Widget {
         #[serde(default)]
         id: Option<WidgetId>,
         label: String,
+        /// Unset: the accent.
+        #[serde(default)]
+        color: Option<Color>,
         action: Action,
+    },
+    /// Buttons side by side, sharing the card's width.
+    Buttons {
+        #[serde(default)]
+        id: Option<WidgetId>,
+        buttons: Vec<BarButton>,
     },
     Toggle {
         #[serde(default)]
@@ -464,11 +601,33 @@ pub enum Widget {
         #[serde(default)]
         action: Option<Action>,
     },
+    /// A number with − and + beside it: a score, a count, a setting changed a step at a time.
+    Stepper {
+        #[serde(default)]
+        id: Option<WidgetId>,
+        label: String,
+        value: f32,
+        #[serde(default)]
+        min: f32,
+        #[serde(default = "one_hundred")]
+        max: f32,
+        /// How much a tap adds or takes away.
+        #[serde(default = "one")]
+        step: f32,
+        #[serde(default)]
+        unit: Option<String>,
+        /// Runs on each tap, with the new value.
+        #[serde(default)]
+        action: Option<Action>,
+    },
     /// Equal columns side by side: a week of weather, rooms, scores.
     Tiles {
         #[serde(default)]
         id: Option<WidgetId>,
         tiles: Vec<Tile>,
+        /// What tapping a tile does; the tile's position (from 0) goes with it.
+        #[serde(default)]
+        action: Option<Action>,
     },
     /// Events in time order: a day's calendar.
     Agenda {
@@ -521,8 +680,10 @@ impl Widget {
             | Self::Icon { id, .. }
             | Self::Qr { id, .. }
             | Self::Button { id, .. }
+            | Self::Buttons { id, .. }
             | Self::Toggle { id, .. }
             | Self::Slider { id, .. }
+            | Self::Stepper { id, .. }
             | Self::Tiles { id, .. }
             | Self::Agenda { id, .. }
             | Self::Gauge { id, .. }
@@ -531,20 +692,92 @@ impl Widget {
         }
     }
 
-    /// What using it does, for the widgets that do something.
-    pub fn action(&self) -> Option<&Action> {
+    /// What using it does, for the widgets that do something (one for each button of a row).
+    pub fn actions(&self) -> Vec<&Action> {
         match self {
-            Self::Button { action, .. } => Some(action),
-            Self::Toggle { action, .. } | Self::Slider { action, .. } => action.as_ref(),
+            Self::Button { action, .. } => vec![action],
+            Self::Buttons { buttons, .. } => buttons.iter().map(|b| &b.action).collect(),
+            Self::Toggle { action, .. }
+            | Self::Slider { action, .. }
+            | Self::Stepper { action, .. }
+            | Self::List { action, .. }
+            | Self::Tiles { action, .. } => action.iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn actions_mut(&mut self) -> Vec<&mut Action> {
+        match self {
+            Self::Button { action, .. } => vec![action],
+            Self::Buttons { buttons, .. } => buttons.iter_mut().map(|b| &mut b.action).collect(),
+            Self::Toggle { action, .. }
+            | Self::Slider { action, .. }
+            | Self::Stepper { action, .. }
+            | Self::List { action, .. }
+            | Self::Tiles { action, .. } => action.iter_mut().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The action that using it this way runs, and the value that goes with it. `None`: nothing
+    /// to run (no action, or the widget can't be used that way).
+    pub fn used(&self, how: Used) -> Option<(&Action, Option<serde_json::Value>)> {
+        // Three decimals: what a step of 0.1 adds up to, without the float's tail.
+        let number = |v: f32| serde_json::Number::from_f64((f64::from(v) * 1000.0).round() / 1000.0).map(serde_json::Value::Number);
+        match (self, how) {
+            (Self::Button { action, .. }, Used::Pressed) => Some((action, None)),
+            (Self::Buttons { buttons, .. }, Used::Item(i)) => buttons.get(i).map(|b| (&b.action, None)),
+            (Self::Toggle { action: Some(action), .. }, Used::Toggled(on)) => Some((action, Some(on.into()))),
+            (Self::Slider { action: Some(action), min, max, .. }, Used::Set(v)) => Some((action, number(v.clamp(*min, *max).round()))),
+            (Self::Stepper { action: Some(action), min, max, .. }, Used::Set(v)) => Some((action, number(v.clamp(*min, *max)))),
+            (Self::List { items, action: Some(action), .. }, Used::Item(i)) => items.get(i).map(|item| (action, Some(item.tap_value(i)))),
+            (Self::Tiles { tiles, action: Some(action), .. }, Used::Item(i)) if i < tiles.len() => Some((action, Some(i.into()))),
             _ => None,
         }
     }
 
-    fn action_mut(&mut self) -> Option<&mut Action> {
+    /// Everything on it that can be tapped.
+    pub fn offers(&self) -> Vec<Offer<'_>> {
+        fn one(action: &Option<Action>, sends: Sends) -> Vec<Offer<'_>> {
+            action.iter().map(|action| Offer { action, sends: sends.clone() }).collect()
+        }
         match self {
-            Self::Button { action, .. } => Some(action),
-            Self::Toggle { action, .. } | Self::Slider { action, .. } => action.as_mut(),
-            _ => None,
+            Self::Button { action, .. } => vec![Offer { action, sends: Sends::Nothing }],
+            Self::Buttons { buttons, .. } => buttons.iter().map(|b| Offer { action: &b.action, sends: Sends::Nothing }).collect(),
+            Self::Toggle { action, .. } => one(action, Sends::Bool),
+            Self::Slider { action, min, max, .. } | Self::Stepper { action, min, max, .. } => one(action, Sends::Number { min: *min, max: *max }),
+            Self::List { items, action, .. } => one(action, Sends::OneOf(items.iter().enumerate().map(|(i, item)| item.tap_value(i)).collect())),
+            Self::Tiles { tiles, action, .. } => one(action, Sends::OneOf((0..tiles.len()).map(Into::into).collect())),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Every text it shows, for [`Scene::notes`].
+    fn shown_texts(&self) -> Vec<&str> {
+        fn opt(s: &Option<String>) -> Option<&str> {
+            s.as_deref()
+        }
+        match self {
+            Self::Clock { .. } | Self::Chart(_) | Self::Qr { .. } => Vec::new(),
+            Self::Text { text, .. } => vec![text],
+            Self::Stat { label, value, unit, .. } => [Some(label.as_str()), Some(value.as_str()), opt(unit)].into_iter().flatten().collect(),
+            Self::List { items, .. } => items.iter().flat_map(|i| [Some(i.text()), i.detail()]).flatten().collect(),
+            Self::Table(table) => {
+                let (columns, rows) = table.grid();
+                columns.into_iter().map(|(label, _)| label).chain(rows.into_iter().flatten()).collect()
+            }
+            Self::Progress { label, .. } | Self::Countdown { label, .. } | Self::Icon { label, .. } | Self::Divider { label, .. } => {
+                opt(label).into_iter().collect()
+            }
+            Self::Gauge { label, unit, .. } => [opt(label), opt(unit)].into_iter().flatten().collect(),
+            Self::Tiles { tiles, .. } => tiles.iter().flat_map(|t| [Some(t.label.as_str()), opt(&t.value), opt(&t.detail)]).flatten().collect(),
+            Self::Agenda { events, .. } => {
+                events.iter().flat_map(|e| [Some(e.time.as_str()), opt(&e.end), Some(e.title.as_str()), opt(&e.detail)]).flatten().collect()
+            }
+            Self::Chips { chips, .. } => chips.iter().map(|c| c.text.as_str()).collect(),
+            Self::Buttons { buttons, .. } => buttons.iter().map(|b| b.label.as_str()).collect(),
+            Self::Stepper { label, unit, .. } => [Some(label.as_str()), opt(unit)].into_iter().flatten().collect(),
+            Self::Button { label, .. } | Self::Toggle { label, .. } | Self::Slider { label, .. } => vec![label],
         }
     }
 
@@ -555,7 +788,10 @@ impl Widget {
             | Self::Stat { color, .. }
             | Self::Progress { color, .. }
             | Self::Icon { color, .. }
+            | Self::Button { color, .. }
             | Self::Gauge { color, .. } => color.iter().copied().collect(),
+            Self::Buttons { buttons, .. } => buttons.iter().filter_map(|b| b.color).collect(),
+            Self::Table(table) => table.colors(),
             Self::Chart(chart) => chart.series.iter().filter_map(|s| s.color).collect(),
             Self::Tiles { tiles, .. } => tiles.iter().filter_map(|t| t.color).collect(),
             Self::Agenda { events, .. } => events.iter().filter_map(|e| e.color).collect(),
@@ -573,14 +809,21 @@ impl Widget {
                 Err((name, "must be a number".into()))
             }
         };
-        if let Some(Action::Event(event)) = self.action()
-            && serde_json::Value::Object(event.args.clone()).to_string().len() > MAX_EVENT_ARGS
-        {
-            return Err(("action.args", format!("must be at most {MAX_EVENT_ARGS} bytes")));
+        for action in self.actions() {
+            if let Action::Event(event) = action
+                && serde_json::Value::Object(event.args.clone()).to_string().len() > MAX_EVENT_ARGS
+            {
+                return Err(("action.args", format!("must be at most {MAX_EVENT_ARGS} bytes")));
+            }
         }
         match self {
             Self::List { items, .. } if items.is_empty() || items.len() > MAX_LIST_ITEMS => {
                 Err(("items", format!("must have 1–{MAX_LIST_ITEMS} entries")))
+            }
+            Self::List { items, .. }
+                if items.iter().any(|i| matches!(i, ListItem::Detailed { value: Some(ItemValue::Text(v)), .. } if v.len() > MAX_ITEM_VALUE)) =>
+            {
+                Err(("items", format!("an item's value must be at most {MAX_ITEM_VALUE} characters")))
             }
             Self::Stat { points: Some(points), .. } => {
                 if !(2..=MAX_SPARK_POINTS).contains(&points.len()) {
@@ -624,6 +867,21 @@ impl Widget {
                     Ok(())
                 }
             }
+            Self::Stepper { value, min, max, step, .. } => {
+                finite("value", *value)?;
+                finite("min", *min)?;
+                finite("max", *max)?;
+                finite("step", *step)?;
+                if min >= max {
+                    Err(("max", "must be above min".into()))
+                } else if !(*min..=*max).contains(value) {
+                    Err(("value", "must be between min and max".into()))
+                } else if *step <= 0.0 {
+                    Err(("step", "must be above 0".into()))
+                } else {
+                    Ok(())
+                }
+            }
             Self::Tiles { tiles, .. } if !(MIN_TILES..=MAX_TILES).contains(&tiles.len()) => {
                 Err(("tiles", format!("must have {MIN_TILES}–{MAX_TILES} tiles")))
             }
@@ -639,12 +897,19 @@ impl Widget {
                 finite("max", *max)?;
                 if min >= max { Err(("max", "must be above min".into())) } else { Ok(()) }
             }
+            Self::Buttons { buttons, .. } if buttons.is_empty() || buttons.len() > MAX_BAR_BUTTONS => {
+                Err(("buttons", format!("must have 1–{MAX_BAR_BUTTONS} buttons (more go in a second row)")))
+            }
+            Self::Buttons { buttons, .. } if buttons.iter().any(|b| b.label.trim().is_empty()) => Err(("buttons", "every button needs a label".into())),
+            Self::Buttons { buttons, .. } if buttons.iter().any(|b| matches!(&b.action, Action::Tool(t) if t.value_arg.is_some())) => {
+                Err(("buttons", "a button passes no value".into()))
+            }
             Self::Button {
                 action: Action::Tool(t),
                 ..
             } if t.value_arg.is_some() => Err((
                 "action.value_arg",
-                "only toggles and sliders pass a value".into(),
+                "a button passes no value".into(),
             )),
             _ => Ok(()),
         }
@@ -674,6 +939,8 @@ impl Widget {
             Self::Agenda { events, .. } => events.iter().map(Event::text_len).sum(),
             Self::Chips { chips, .. } => chips.iter().map(|c| c.text.len()).sum(),
             Self::Qr { payload, label, .. } => payload.len() + opt(label),
+            Self::Buttons { buttons, .. } => buttons.iter().map(|b| b.label.len()).sum(),
+            Self::Stepper { label, unit, .. } => label.len() + opt(unit),
             Self::Button { label, .. }
             | Self::Toggle { label, .. }
             | Self::Slider { label, .. } => label.len(),
@@ -799,6 +1066,17 @@ impl Scene {
         self.title.as_deref()
     }
 
+    /// Every text on it, in order: its title, then each card's title and its widgets' texts.
+    /// Everything on the scene that can be tapped.
+    pub fn offers(&self) -> Vec<Offer<'_>> {
+        self.cards.iter().flat_map(|c| c.widgets.iter().flat_map(Widget::offers)).collect()
+    }
+
+    pub fn texts(&self) -> Vec<&str> {
+        let cards = self.cards.iter().flat_map(|c| c.title.as_deref().into_iter().chain(c.widgets.iter().flat_map(Widget::shown_texts)));
+        self.title.as_deref().into_iter().chain(cards).filter(|t| !t.trim().is_empty()).collect()
+    }
+
     pub fn keep(&self) -> Keep {
         self.keep
     }
@@ -809,7 +1087,7 @@ impl Scene {
 
     /// What each widget that does something does.
     pub fn actions(&self) -> impl Iterator<Item = &Action> {
-        self.cards.iter().flat_map(|c| &c.widgets).filter_map(Widget::action)
+        self.cards.iter().flat_map(|c| &c.widgets).flat_map(Widget::actions)
     }
 
     /// Whether a widget hands its taps to a live program (`{"event": …}`): only a live program's
@@ -820,7 +1098,7 @@ impl Scene {
 
     /// The scene with every action replaced by `change`'s (the layout doesn't depend on them).
     pub fn map_actions(mut self, change: impl Fn(Action) -> Action) -> Scene {
-        for action in self.cards.iter_mut().flat_map(|c| &mut c.widgets).filter_map(Widget::action_mut) {
+        for action in self.cards.iter_mut().flat_map(|c| &mut c.widgets).flat_map(Widget::actions_mut) {
             *action = change(action.clone());
         }
         self
@@ -954,12 +1232,30 @@ impl Scene {
                 ));
             }
         }
+        for grown in &self.layout.grown {
+            let card = &self.cards[grown.card];
+            notes.push(format!(
+                "{} was given rows: {} but its widgets need {} ({}), so it was made taller, with the cards beside it, and what's below moved down",
+                layout::card_name(&self.cards, grown.card),
+                grown.given,
+                grown.needs,
+                layout::needs_text(card, card.span.get())
+            ));
+        }
+        if !self.layout.grown.is_empty() && self.layout.rows > layout::SCREEN_ROWS {
+            notes.push(format!(
+                "the scene is now {} rows deep, more than the {} of a screen, so it scrolls; if it should fit one screen, show it again with \
+                 less in those cards (fewer items, no title) or fewer rows for the others",
+                self.layout.rows,
+                layout::SCREEN_ROWS
+            ));
+        }
         for placed in &self.layout.cards {
             let card = &self.cards[placed.card];
             let width = content_width(placed.span);
             let grows = placed.widgets.iter().any(|w| w.plot.is_some()) || card.widgets.iter().any(|w| matches!(w, Widget::Clock { .. }));
             let spare = layout::content_height(placed.rows, card.title.as_deref().is_some_and(|t| !t.is_empty())) - placed.used;
-            if !grows && card.rows.is_some() && spare >= 2 * (layout::ROW_HEIGHT + layout::GAP) {
+            if !grows && card.rows.is_some_and(|given| given.get() == placed.rows) && spare >= 2 * (layout::ROW_HEIGHT + layout::GAP) {
                 let fits = placed.rows - (spare / (layout::ROW_HEIGHT + layout::GAP)) as u8;
                 notes.push(format!(
                     "cards[{}] has {} empty rows at the bottom; rows: {fits} would hold it",
@@ -969,6 +1265,20 @@ impl Scene {
             }
             for (w, widget) in card.widgets.iter().enumerate() {
                 let at = format!("cards[{}].widgets[{w}]", placed.card);
+                // What a script that read something missing leaves on the screen.
+                if let Some(slip) = widget.shown_texts().into_iter().find_map(slip) {
+                    notes.push(format!(
+                        "{at} ({}) shows \"{slip}\": a value that wasn't there was put on the screen; check the field names it was read from",
+                        layout::describe(widget)
+                    ));
+                }
+                if let Widget::List { items, .. } = widget {
+                    if items.iter().any(|i| i.text().trim().is_empty()) {
+                        notes.push(format!("{at}: some list items have no text; check the field their text is read from"));
+                    } else if items.len() > 1 && items.iter().all(|i| (i.text(), i.detail()) == (items[0].text(), items[0].detail())) {
+                        notes.push(format!("{at}: all {} list items read the same (\"{}\"); check what each is made from", items.len(), items[0].text()));
+                    }
+                }
                 match widget {
                     Widget::Chart(chart) => {
                         let outside = chart.points_outside();
@@ -982,6 +1292,13 @@ impl Scene {
                                 ordinal(geometry.label_stride)
                             ));
                         }
+                    }
+                    Widget::Buttons { buttons, .. } if buttons.iter().any(|b| !layout::bar_label_fits(&b.label, buttons.len(), width)) => {
+                        notes.push(format!(
+                            "{at}: the labels of {} buttons don't fit side by side in a {}-column card, so they are cut short; use a wider span, shorter labels or fewer buttons",
+                            buttons.len(),
+                            placed.span
+                        ));
                     }
                     Widget::Tiles { tiles, .. } if width / tiles.len() as u32 <= MIN_TILE_WIDTH => {
                         notes.push(format!(
@@ -1004,6 +1321,16 @@ impl Scene {
     pub fn default_home_beside() -> Scene {
         Self::home_clock(Span(2))
     }
+}
+
+/// The word in `text` that a script's slip leaves behind (a missing field, arithmetic on one, an
+/// object written as text), if there is one.
+fn slip(text: &str) -> Option<&'static str> {
+    if text.contains("[object Object]") {
+        return Some("[object Object]");
+    }
+    let words = || text.split(|c: char| !c.is_alphanumeric());
+    ["undefined", "NaN"].into_iter().find(|slip| words().any(|w| w == *slip)).or_else(|| (text.trim() == "null").then_some("null"))
 }
 
 /// Narrower tiles can't show a figure legibly.
@@ -1034,7 +1361,7 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
     let align = json!({ "type": "string", "enum": ["start", "center", "end"] });
     let action = json!({
         "type": "object",
-        "description": "{\"say\": text} acts as if the user said it; {\"tool\": name, \"args\": {...}, \"value_arg\": name} calls a tool, passing a toggle or slider value as value_arg.",
+        "description": "{\"say\": text} acts as if the user said it; {\"tool\": name, \"args\": {...}, \"value_arg\": name} calls a tool, passing a toggle, slider or stepper value, the tapped list item's value or the tapped tile's position as value_arg.",
         "properties": {
             "say": { "type": "string" },
             "tool": { "type": "string" },
@@ -1101,8 +1428,18 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
     let rows = json!({
         "type": "array",
         "maxItems": MAX_TABLE_ROWS,
-        "items": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_COLUMNS },
-        "description": "table: [[cell, ...], ...]. Without columns, two cells a row read as key/value."
+        "items": {
+            "type": "array",
+            "items": {
+                "anyOf": [
+                    { "type": ["string", "number"] },
+                    { "type": "object", "properties": { "text": { "type": ["string", "number"] }, "color": color }, "required": ["text"] }
+                ]
+            },
+            "minItems": 1,
+            "maxItems": MAX_COLUMNS
+        },
+        "description": "table: [[cell, ...], ...], each cell text or {text, color} for one that stands out. Without columns, two cells a row read as key/value."
     });
     let columns = json!({
         "type": "array",
@@ -1118,29 +1455,46 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
                 { "type": "string" },
                 {
                     "type": "object",
-                    "properties": { "text": { "type": "string" }, "detail": { "type": "string" }, "checked": { "type": "boolean" } },
+                    "properties": {
+                        "text": { "type": "string" },
+                        "detail": { "type": "string" },
+                        "checked": { "type": "boolean" },
+                        "value": { "type": ["string", "number"], "description": "What a tap on this item passes to the list's action, instead of its position." }
+                    },
                     "required": ["text"]
                 }
             ]
         },
-        "description": "list: the entries, each a string or {text, detail, checked}, e.g. [\"milk\", \"eggs\"]."
+        "description": "list: the entries, each a string or {text, detail, checked, value}, e.g. [\"milk\", \"eggs\"]."
+    });
+    let buttons = json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_BAR_BUTTONS,
+        "items": {
+            "type": "object",
+            "properties": { "label": { "type": "string" }, "color": color, "action": action.clone() },
+            "required": ["label", "action"]
+        },
+        "description": "buttons: the buttons of the row, left to right, each {label, action, color?}."
     });
     json!({
         "type": "object",
         "description": "Fields by type: clock {date?}; text {text, size?, align?, color?}; \
             stat {label, value, unit?, trend?, align?, color?, points? (a small trend line)}; \
-            list {items, checkable?}; table {rows, columns?, striped?}; progress {label?, value, max?, color?}; \
+            list {items, checkable?, action? (a tap on an item)}; table {rows, columns?, striped?} (a cell: text or {text, color}); progress {label?, value, max?, color?}; \
             chart {label?, style?, points | series, labels?, y_min?, y_max?, unit?, grid?, values?, height?}; \
             countdown {label?, seconds}; icon {name, label?, align?, color?}; qr {payload, label?}; \
-            button {label, action}; toggle {label, on, action?}; slider {label, value, min?, max?, action?}; \
-            tiles {tiles} (equal columns, e.g. a week's forecast); agenda {events} (a day's calendar); \
+            button {label, action, color?}; buttons {buttons} (2–6 side by side, each {label, action, color?}); toggle {label, on, action?}; \
+            slider {label, value, min?, max?, action?}; stepper {label, value, min?, max?, step?, unit?, action?} (a number with − and +); \
+            tiles {tiles, action? (a tap on a tile)} (equal columns, e.g. a week's forecast); agenda {events} (a day's calendar); \
             gauge {value, min?, max?, label?, unit?, color?}; chips {chips} (tags); divider {label?}.",
         // In the order a model writes them: servers that hold tool arguments to the schema keep its
         // property order, so a field listed before one already written can no longer be added.
         "properties": {
             "type": {
                 "type": "string",
-                "enum": ["clock", "text", "stat", "list", "table", "progress", "chart", "countdown", "icon", "qr", "button", "toggle", "slider", "tiles", "agenda", "gauge", "chips", "divider"]
+                "enum": ["clock", "text", "stat", "list", "table", "progress", "chart", "countdown", "icon", "qr", "button", "buttons", "toggle", "slider", "stepper", "tiles", "agenda", "gauge", "chips", "divider"]
             },
             "id": { "type": "string", "description": "a-z, 0-9, _ and -; lets ui_update change this widget later." },
             "name": { "type": "string", "enum": icons },
@@ -1148,10 +1502,11 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
             "label": { "type": "string", "description": "The caption (chart, progress, gauge, icon, ...)." },
             "text": { "type": "string" },
             "size": { "type": "string", "enum": ["small", "body", "large", "huge"] },
-            "value": { "type": ["number", "string"], "description": "stat: the figure; progress: 0..max; slider: min..max; gauge: min..max." },
+            "value": { "type": ["number", "string"], "description": "stat: the figure; progress: 0..max; slider, stepper and gauge: min..max." },
             "unit": { "type": "string", "description": "stat and gauge: after the figure; chart: after the axis numbers (\"°\", \"%\")." },
             "min": { "type": "number" },
             "max": { "type": "number" },
+            "step": { "type": "number", "description": "stepper: what a tap on − or + changes the value by (default 1)." },
             "trend": { "type": "string", "enum": ["up", "down", "flat"] },
             "style": { "type": "string", "enum": ["line", "area", "bars"] },
             "points": points,
@@ -1173,6 +1528,7 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
             "tiles": tiles,
             "events": events,
             "chips": chips,
+            "buttons": buttons,
             "seconds": { "type": "integer", "minimum": 1, "maximum": MAX_COUNTDOWN_SECONDS },
             "on": { "type": "boolean" },
             "date": { "type": "boolean" },
@@ -1189,7 +1545,7 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
 pub fn schema(custom_colors: bool, placing: layout::Placing) -> serde_json::Value {
     let mut card = serde_json::json!({
         "span": { "type": "integer", "minimum": 1, "maximum": COLUMNS, "description": "Columns, default 4." },
-        "rows": { "type": "integer", "minimum": 1, "maximum": layout::MAX_ROWS, "description": "Rows of the grid (6 a screen); leave out to fit the widgets." },
+        "rows": { "type": "integer", "minimum": 1, "maximum": layout::MAX_ROWS, "description": "Rows of the grid it covers (6 a screen); made taller if its widgets need more. Leave out to fit the widgets." },
         "col": { "type": "integer", "minimum": 1, "maximum": COLUMNS, "description": "Column of its left edge, from 1." },
         "row": { "type": "integer", "minimum": 1, "maximum": layout::MAX_ROWS, "description": "Row of its top, from 1." },
         "title": { "type": "string" },
@@ -1300,6 +1656,139 @@ mod tests {
         }
         let big = format!(r#"{{"event":"next","args":{{"x":"{}"}}}}"#, "y".repeat(MAX_EVENT_ARGS));
         assert!(Scene::parse(&button(&big)).unwrap_err().contains("action.args"));
+    }
+
+    #[test]
+    fn a_list_with_an_action_hands_over_the_tapped_item() {
+        let list = |items: &str, action: &str| format!(r#"{{"cards":[{{"widgets":[{{"type":"list","items":{items}{action}}}]}}]}}"#);
+        let items = r#"["Milk",{"text":"Eggs","value":"eggs"},{"text":"Bread","value":7},{"text":"Tea","detail":"green"}]"#;
+        let scene = Scene::parse(&list(items, r#","action":{"event":"open"}"#)).unwrap();
+        assert!(matches!(scene.actions().next(), Some(Action::Event(e)) if e.event.as_str() == "open"));
+        let Widget::List { items: parsed, .. } = &scene.cards()[0].widgets[0] else { panic!() };
+        // Its value, or where it stands in the list.
+        let values: Vec<_> = parsed.iter().enumerate().map(|(i, item)| item.tap_value(i)).collect();
+        assert_eq!(values, [serde_json::json!(0), serde_json::json!("eggs"), serde_json::json!(7), serde_json::json!(3)]);
+        // A list without one has nothing to tap; one in an assistant's scene can't send events.
+        assert_eq!(Scene::parse(&list(items, "")).unwrap().actions().count(), 0);
+        assert!(scene.has_events());
+        let long = format!(r#"[{{"text":"Eggs","value":"{}"}}]"#, "e".repeat(MAX_ITEM_VALUE + 1));
+        assert!(Scene::parse(&list(&long, "")).unwrap_err().contains("value must be at most"));
+        assert_eq!(serde_json::to_value(&scene).unwrap()["cards"][0]["widgets"][0]["items"][2]["value"], 7);
+    }
+
+    #[test]
+    fn a_row_of_buttons_has_an_action_each() {
+        let bar = |buttons: &str| format!(r#"{{"cards":[{{"span":2,"widgets":[{{"type":"buttons","buttons":[{buttons}]}}]}}]}}"#);
+        let two = r#"{"label":"Previous","action":{"event":"prev"}},{"label":"Next","action":{"say":"next page"}}"#;
+        let scene = Scene::parse(&bar(two)).unwrap();
+        assert_eq!(scene.actions().count(), 2);
+        assert!(scene.has_events());
+        // One row of the grid high, like a button: the card takes two rows.
+        assert_eq!(scene.layout().cards[0].rows, 2);
+        assert!(scene.notes(false).is_empty(), "{:?}", scene.notes(false));
+        assert_eq!(Scene::parse(&scene.to_json()).unwrap(), scene, "round trip");
+        let one = r#"{"label":"Go","action":{"say":"go"}}"#;
+        assert!(Scene::parse(&bar(&[one; 7].join(","))).unwrap_err().contains("must have 1–6 buttons"));
+        assert!(Scene::parse(&bar("")).unwrap_err().contains("must have 1–6 buttons"));
+        // Six one-letter squares fit a narrow card; each can have its own colour.
+        let square = r#"{"label":"X","color":"neutral","action":{"event":"cell","args":{"i":0}}}"#;
+        let board = Scene::parse(&bar(&[square; 6].join(","))).unwrap();
+        assert!(board.notes(false).is_empty(), "{:?}", board.notes(false));
+        let Widget::Buttons { buttons, .. } = &board.cards()[0].widgets[0] else { panic!() };
+        assert_eq!(buttons[0].color, Some(Color::Tone(Tone::Neutral)));
+        assert_eq!(Scene::parse(&board.to_json()).unwrap(), board, "round trip");
+        // Four long labels in a narrow card are cut short, and the notes say so.
+        let long = r#"{"label":"Previous page","action":{"say":"go"}}"#;
+        let cramped = Scene::parse(&bar(&[long; 4].join(","))).unwrap();
+        assert!(cramped.notes(false)[0].contains("don't fit side by side"), "{:?}", cramped.notes(false));
+    }
+
+    #[test]
+    fn a_stepper_passes_its_new_value() {
+        let card = |widget: &str| Scene::parse(&format!(r#"{{"cards":[{{"span":2,"widgets":[{widget}]}}]}}"#));
+        let scene = card(r#"{"type":"stepper","label":"Home","value":3,"max":20,"unit":"pts","action":{"event":"score","args":{"team":"home"}}}"#).unwrap();
+        let stepper = &scene.cards()[0].widgets[0];
+        assert!(matches!(stepper, Widget::Stepper { min, step, .. } if *min == 0.0 && *step == 1.0));
+        assert_eq!(scene.layout().cards[0].rows, 2);
+        assert_eq!(scene.texts(), ["Home", "pts"]);
+        let (action, value) = stepper.used(Used::Set(4.0)).unwrap();
+        assert!(matches!(action, Action::Event(e) if e.event.as_str() == "score"));
+        assert_eq!(value, Some(serde_json::json!(4.0)));
+        // Never past its ends, and without a float's tail.
+        assert_eq!(stepper.used(Used::Set(21.0)).unwrap().1, Some(serde_json::json!(20.0)));
+        let tenths = card(r#"{"type":"stepper","label":"Dose","value":0.2,"max":1,"step":0.1,"action":{"event":"dose"}}"#).unwrap();
+        assert_eq!(tenths.cards()[0].widgets[0].used(Used::Set(0.2 + 0.1)).unwrap().1, Some(serde_json::json!(0.3)));
+        assert_eq!(stepper.used(Used::Pressed), None);
+        assert_eq!(stepper.offers(), [Offer { action, sends: Sends::Number { min: 0.0, max: 20.0 } }]);
+        assert_eq!(Scene::parse(&scene.to_json()).unwrap(), scene, "round trip");
+        // Without an action it only shows the number.
+        assert!(card(r#"{"type":"stepper","label":"Home","value":3}"#).unwrap().cards()[0].widgets[0].offers().is_empty());
+        assert!(card(r#"{"type":"stepper","label":"Home","value":30,"max":20}"#).unwrap_err().contains("between min and max"));
+        assert!(card(r#"{"type":"stepper","label":"Home","value":3,"step":0}"#).unwrap_err().contains("step: must be above 0"));
+    }
+
+    #[test]
+    fn what_a_tap_runs_and_sends() {
+        let card = |widgets: &str| Scene::parse(&format!(r#"{{"cards":[{{"span":4,"widgets":[{widgets}]}}]}}"#)).unwrap();
+        let scene = card(
+            r#"{"type":"tiles","tiles":[{"label":"Mon","value":"63°"},{"label":"Tue","value":"58°"}],"action":{"event":"day"}},
+               {"type":"tiles","tiles":[{"label":"Mon"},{"label":"Tue"}]},
+               {"type":"button","label":"Stop","color":"danger","action":{"event":"stop"}},
+               {"type":"toggle","label":"Mute","on":false,"action":{"event":"mute"}},
+               {"type":"toggle","label":"Shown only","on":true},
+               {"type":"slider","label":"Level","value":40,"action":{"event":"level"}},
+               {"type":"list","items":["a",{"text":"b","value":"bee"}],"action":{"event":"open"}}"#,
+        );
+        let widgets = &scene.cards()[0].widgets;
+        let sent = |w: usize, how: Used| widgets[w].used(how).map(|(_, value)| value);
+        assert_eq!(sent(0, Used::Item(1)), Some(Some(serde_json::json!(1))));
+        assert_eq!(sent(0, Used::Item(2)), None, "no such tile");
+        assert_eq!(sent(1, Used::Item(0)), None, "tiles without an action aren't tapped");
+        assert_eq!(sent(2, Used::Pressed), Some(None));
+        assert_eq!(sent(3, Used::Toggled(true)), Some(Some(serde_json::json!(true))));
+        assert_eq!(sent(4, Used::Toggled(false)), None);
+        assert_eq!(sent(5, Used::Set(40.4)), Some(Some(serde_json::json!(40.0))));
+        assert_eq!(sent(6, Used::Item(1)), Some(Some(serde_json::json!("bee"))));
+        // The same, as what could be tapped: a test checks a tap against these.
+        let sends: Vec<Sends> = widgets.iter().flat_map(Widget::offers).map(|o| o.sends).collect();
+        assert_eq!(sends.len(), 5);
+        assert!(sends[0].fits(Some(&serde_json::json!(1))) && !sends[0].fits(Some(&serde_json::json!(2))) && !sends[0].fits(None));
+        assert!(sends[1].fits(None) && !sends[1].fits(Some(&serde_json::json!(1))));
+        assert!(sends[2].fits(Some(&serde_json::json!(false))) && !sends[2].fits(Some(&serde_json::json!("on"))));
+        assert!(sends[3].fits(Some(&serde_json::json!(100))) && !sends[3].fits(Some(&serde_json::json!(101))));
+        assert!(sends[4].fits(Some(&serde_json::json!("bee"))) && sends[4].fits(Some(&serde_json::json!(0.0))) && !sends[4].fits(Some(&serde_json::json!("b"))));
+        assert_eq!(sends[4].describe(), r#"one of 0, "bee""#);
+        // A tile that can be tapped is a pad, a little taller.
+        let plain = card(r#"{"type":"tiles","tiles":[{"label":"Mon","value":"63°"},{"label":"Tue","value":"58°"}]}"#);
+        assert_eq!(scene.layout().cards[0].widgets[0].height, plain.layout().cards[0].widgets[0].height + 2 * layout::TILE_PAD);
+    }
+
+    #[test]
+    fn a_wrong_action_says_what_one_is() {
+        let button = |action: &str| Scene::parse(&format!(r#"{{"cards":[{{"widgets":[{{"type":"button","label":"Go","action":{action}}}]}}]}}"#));
+        let error = button(r#"{"event":"pick","value":3}"#).unwrap_err();
+        assert!(error.contains("unknown field `value`") && error.contains("arrives by itself, as ctx.event.value"), "{error}");
+        let error = button(r#"{"name":"pick"}"#).unwrap_err();
+        assert!(error.contains(r#"an action is {"say": text}, {"tool": name, "args": {...}} or {"event": name, "args": {...}}"#), "{error}");
+        assert!(button(r#"{"tool":"x","say":"y"}"#).unwrap_err().contains("a tool action is"));
+        assert!(button(r#""go""#).unwrap_err().contains("an action is"));
+        // The other forms' fields, left null by a model held to the schema, don't count.
+        let scene = button(r#"{"say":null,"tool":"timer_set","args":{"seconds":60},"value_arg":null,"event":null}"#).unwrap();
+        assert!(matches!(scene.actions().next(), Some(Action::Tool(t)) if t.tool == "timer_set" && t.value_arg.is_none()));
+    }
+
+    #[test]
+    fn a_scripts_slips_on_the_screen_are_noted() {
+        let scene = |widget: &str| Scene::parse(&format!(r#"{{"cards":[{{"widgets":[{widget}]}}]}}"#)).unwrap().notes(false);
+        let notes = scene(r#"{"type":"stat","label":"Outside","value":"undefined°"}"#);
+        assert!(notes[0].starts_with("cards[0].widgets[0] (stat \"Outside\") shows \"undefined\""), "{notes:?}");
+        assert!(scene(r#"{"type":"text","text":"NaN minutes left"}"#)[0].contains("\"NaN\""));
+        assert!(scene(r#"{"type":"list","items":["[object Object]","b"]}"#)[0].contains("[object Object]"));
+        assert!(scene(r#"{"type":"list","items":[{"text":"Story","detail":"3 points"},{"text":"Story","detail":"3 points"}]}"#)[0].contains("read the same"));
+        assert!(scene(r#"{"type":"list","items":["", "b"]}"#)[0].contains("no text"));
+        // Ordinary words are left alone.
+        assert!(scene(r#"{"type":"list","items":["Null island","Banana","Undefined behaviour in C"]}"#).is_empty());
+        assert!(scene(r#"{"type":"list","items":["Milk","Milk (oat)"]}"#).is_empty());
     }
 
     #[test]
@@ -1429,7 +1918,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(kinds.len(), 18, "every kind is in EVERYTHING or the clock/list/countdown/qr/button/toggle/slider tests");
+        assert_eq!(kinds.len(), 20, "every kind is in EVERYTHING or the clock/list/countdown/qr/button/buttons/toggle/slider/stepper tests");
         assert!(schema(false, layout::Placing::Positions).to_string().contains("\"enum\":[\"accent\""));
         assert!(!schema(false, layout::Placing::Positions).to_string().contains("#rrggbb"));
     }

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::style::Align;
+use super::style::{Align, Color};
 use super::{MAX_TABLE_ROWS, WidgetId};
 
 pub const MAX_COLUMNS: usize = 5;
@@ -18,12 +18,57 @@ pub struct Column {
     pub align: Option<Align>,
 }
 
+/// A cell: `"text"`, a number, or `{"text": ..., "color": ...}` for one that stands out (a
+/// price that fell, a late train).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawCell", into = "RawCell")]
+pub struct Cell {
+    pub text: String,
+    pub color: Option<Color>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged, expecting = "a cell is text, a number or {\"text\": ..., \"color\": ...}")]
+enum RawCell {
+    Plain(String),
+    Number(serde_json::Number),
+    Detailed(DetailedCell),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetailedCell {
+    #[serde(deserialize_with = "super::string_or_number")]
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<Color>,
+}
+
+impl From<RawCell> for Cell {
+    fn from(raw: RawCell) -> Self {
+        match raw {
+            RawCell::Plain(text) => Cell { text, color: None },
+            RawCell::Number(n) => Cell { text: n.to_string(), color: None },
+            RawCell::Detailed(DetailedCell { text, color }) => Cell { text, color },
+        }
+    }
+}
+
+impl From<Cell> for RawCell {
+    fn from(cell: Cell) -> Self {
+        match cell.color {
+            None => RawCell::Plain(cell.text),
+            color => RawCell::Detailed(DetailedCell { text: cell.text, color }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableLayout {
     /// Rows of `[key, value]`: keys dim on the left, values on the right.
-    KeyValue(Vec<[String; 2]>),
+    KeyValue(Vec<[Cell; 2]>),
     /// Every row has exactly `columns.len()` cells (short rows are padded with blanks).
-    Grid { columns: Vec<Column>, rows: Vec<Vec<String>> },
+    Grid { columns: Vec<Column>, rows: Vec<Vec<Cell>> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +86,7 @@ struct RawTable {
     id: Option<WidgetId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     columns: Option<Vec<Column>>,
-    rows: Vec<Vec<String>>,
+    rows: Vec<Vec<Cell>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     striped: bool,
 }
@@ -64,7 +109,7 @@ impl TryFrom<RawTable> for Table {
         }
         let layout = match raw.columns {
             None if raw.rows.iter().all(|r| r.len() == 2) => TableLayout::KeyValue(
-                raw.rows.into_iter().map(|r| <[String; 2]>::try_from(r).expect("two cells")).collect(),
+                raw.rows.into_iter().map(|r| <[Cell; 2]>::try_from(r).expect("two cells")).collect(),
             ),
             columns => {
                 let columns = columns.unwrap_or_else(|| vec![Column::default(); widest]);
@@ -72,7 +117,7 @@ impl TryFrom<RawTable> for Table {
                     .rows
                     .into_iter()
                     .map(|mut r| {
-                        r.resize(columns.len(), String::new());
+                        r.resize(columns.len(), Cell::default());
                         r
                     })
                     .collect();
@@ -105,13 +150,26 @@ impl Table {
         match &self.layout {
             TableLayout::KeyValue(rows) => (
                 vec![("", Some(Align::Start)), ("", Some(Align::End))],
-                rows.iter().map(|r| r.iter().map(String::as_str).collect()).collect(),
+                rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect()).collect(),
             ),
             TableLayout::Grid { columns, rows } => (
                 columns.iter().map(|c| (c.label.as_str(), c.align)).collect(),
-                rows.iter().map(|r| r.iter().map(String::as_str).collect()).collect(),
+                rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect()).collect(),
             ),
         }
+    }
+
+    /// Each cell's colour, row by row as [`Table::grid`]'s.
+    pub fn cell_colors(&self) -> Vec<Vec<Option<Color>>> {
+        match &self.layout {
+            TableLayout::KeyValue(rows) => rows.iter().map(|r| r.iter().map(|c| c.color).collect()).collect(),
+            TableLayout::Grid { rows, .. } => rows.iter().map(|r| r.iter().map(|c| c.color).collect()).collect(),
+        }
+    }
+
+    /// The colours it uses.
+    pub(super) fn colors(&self) -> Vec<Color> {
+        self.cell_colors().into_iter().flatten().flatten().collect()
     }
 
     /// Column widths that fill a card `content_width` wide, each column as wide as its longest
@@ -136,9 +194,9 @@ impl Table {
 
     pub(super) fn text_len(&self) -> usize {
         match &self.layout {
-            TableLayout::KeyValue(rows) => rows.iter().map(|[k, v]| k.len() + v.len()).sum(),
+            TableLayout::KeyValue(rows) => rows.iter().map(|[k, v]| k.text.len() + v.text.len()).sum(),
             TableLayout::Grid { columns, rows } => {
-                columns.iter().map(|c| c.label.len()).sum::<usize>() + rows.iter().flatten().map(String::len).sum::<usize>()
+                columns.iter().map(|c| c.label.len()).sum::<usize>() + rows.iter().flatten().map(|c| c.text.len()).sum::<usize>()
             }
         }
     }
@@ -237,7 +295,7 @@ mod tests {
     fn grids_pad_rows_and_round_trip() {
         let t = parse(r#"{"columns":[{"label":"Day"},{"label":"High","align":"end"},{"label":"Low"}],"rows":[["Mon","63","46"],["Tue","65"]],"striped":true}"#).unwrap();
         let TableLayout::Grid { columns, rows } = &t.layout else { panic!() };
-        assert_eq!((columns.len(), rows[1].len(), rows[1][2].as_str()), (3, 3, ""));
+        assert_eq!((columns.len(), rows[1].len(), rows[1][2].text.as_str()), (3, 3, ""));
         assert!(t.has_header() && t.striped);
         assert_eq!(parse(&serde_json::to_string(&t).unwrap()).unwrap(), t);
 
@@ -246,6 +304,20 @@ mod tests {
         assert!(matches!(&t.layout, TableLayout::Grid { columns, .. } if columns.len() == 3));
         assert!(!t.has_header());
         assert_eq!(parse(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+    }
+
+    #[test]
+    fn cells_take_numbers_and_colours() {
+        let t = parse(r#"{"columns":[{"label":"Stock"},{"label":"Change"}],"rows":[["ACME",{"text":"-1.2%","color":"danger"}],["INIT",{"text":2.5,"color":"good"}],["ZED",7]]}"#).unwrap();
+        assert_eq!(t.grid().1, [["ACME", "-1.2%"], ["INIT", "2.5"], ["ZED", "7"]]);
+        let colors = t.cell_colors();
+        assert!(colors[0][0].is_none() && colors[0][1].is_some() && colors[1][1].is_some() && colors[2][1].is_none());
+        assert_eq!(t.colors().len(), 2);
+        // Plain cells stay plain strings on the way out.
+        let out = serde_json::to_string(&t).unwrap();
+        assert!(out.contains(r#"["ACME",{"text":"-1.2%","color":"danger"}]"#) && out.contains(r#"["ZED","7"]"#), "{out}");
+        assert_eq!(parse(&out).unwrap(), t);
+        assert!(parse(r#"{"rows":[[{"text":"a","colour":"good"}]]}"#).is_err());
     }
 
     #[test]

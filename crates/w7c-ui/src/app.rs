@@ -72,6 +72,8 @@ pub enum WidgetInput {
     Toggled(bool),
     Slid(f32),
     ItemToggled { item: usize, checked: bool },
+    /// A tap on an item of a list that has an action.
+    ItemTapped { item: usize },
 }
 
 /// The device side of the UI. Called on the UI thread; implementations hand slow work to their
@@ -1072,6 +1074,12 @@ impl App {
                     }
                     app.backend.widget_input(w, WidgetInput::ItemToggled { item: item as usize, checked });
                 });
+            }
+        });
+        let weak = Rc::downgrade(self);
+        actions.on_item_tapped(move |index, item| {
+            if let Some(app) = weak.upgrade() {
+                app.current_widget(index, |w, _| app.backend.widget_input(w, WidgetInput::ItemTapped { item: item as usize }));
             }
         });
 

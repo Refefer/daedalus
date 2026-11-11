@@ -1,7 +1,7 @@
 // Touch controls drawn in the device's own style (no std-widgets: they follow a desktop look
 // and their sizes and animations aren't tuned for a 7" touch panel).
 
-import { Theme } from "theme.slint";
+import { Theme, Tones } from "theme.slint";
 
 // A round icon button with a 48 px touch target.
 export component IconButton inherits Rectangle {
@@ -78,22 +78,31 @@ export component Button inherits Rectangle {
     // Stops something (red, like primary otherwise).
     in property <bool> danger: false;
     in property <bool> enabled: true;
+    // Space either side of the label; less where several share a row.
+    in property <length> pad: 24px;
+    // Its colour, as Tones.pick takes it. Neutral (5) draws it quiet, like one that isn't primary.
+    in property <int> tone: -2;
+    in property <color> custom;
     callback clicked;
+
+    property <bool> quiet: !root.danger && (!root.primary || root.tone == 5);
+    property <color> fill: root.danger ? Theme.danger : Tones.pick(root.tone, root.custom, Theme.accent);
 
     height: 48px;
     min-width: 120px;
     border-radius: 24px;
-    background: !root.enabled ? Theme.surface-high : root.danger ? (touch.pressed ? Theme.danger.darker(20%) : Theme.danger) : root.primary ? (touch.pressed ? Theme.accent.darker(20%) : Theme.accent) : (touch.pressed ? Theme.line : Theme.surface-high);
+    background: !root.enabled ? Theme.surface-high : root.quiet ? (touch.pressed ? Theme.line : Theme.surface-high) : (touch.pressed ? root.fill.darker(20%) : root.fill);
     HorizontalLayout {
-        padding-left: 24px;
-        padding-right: 24px;
+        padding-left: root.pad;
+        padding-right: root.pad;
         Text {
             text: root.text;
             font-size: 18px;
             font-weight: 700;
-            color: !root.enabled ? Theme.text-faint : root.primary || root.danger ? Theme.on-accent : Theme.text;
+            color: !root.enabled ? Theme.text-faint : root.quiet ? Theme.text : Theme.on-accent;
             horizontal-alignment: center;
             vertical-alignment: center;
+            overflow: elide;
         }
     }
 
@@ -101,6 +110,100 @@ export component Button inherits Rectangle {
         enabled: root.enabled;
         clicked => {
             root.clicked();
+        }
+    }
+}
+
+// One end of a stepper: a round button with a minus or a plus drawn in it (no glyph, so it
+// doesn't depend on the font having one).
+component StepButton inherits Rectangle {
+    in property <bool> plus;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    background: touch.pressed && root.enabled ? Theme.line : Theme.surface-high;
+    Rectangle {
+        width: 16px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: root.enabled ? Theme.text : Theme.text-faint;
+    }
+
+    if root.plus: Rectangle {
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: root.enabled ? Theme.text : Theme.text-faint;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A number set a step at a time: label, then − value +.
+export component Stepper inherits Rectangle {
+    in property <string> text;
+    in-out property <float> value;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in property <string> unit;
+    callback changed(float);
+
+    function move(by: float) {
+        root.value = clamp(round((root.value + by) * 1000) / 1000, root.minimum, root.maximum);
+        root.changed(root.value);
+    }
+
+    height: 48px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.text;
+            font-size: 18px;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            StepButton {
+                enabled: root.value > root.minimum;
+                clicked => {
+                    root.move(-root.step);
+                }
+            }
+        }
+
+        Text {
+            min-width: 56px;
+            horizontal-stretch: 0;
+            text: root.unit == "" ? root.value : "\{root.value} \{root.unit}";
+            font-size: 24px;
+            font-weight: 700;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            StepButton {
+                plus: true;
+                enabled: root.value < root.maximum;
+                clicked => {
+                    root.move(root.step);
+                }
+            }
         }
     }
 }

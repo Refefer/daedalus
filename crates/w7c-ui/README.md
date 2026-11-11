@@ -50,10 +50,10 @@ Widgets (`voice_core::scene::Widget`; the sim's `widgets-*` states show each):
 | `clock`, `text`, `stat`, `icon` | the time; text (sizes, `align`, `color`); a figure with unit, trend and an optional trend line (`points`); an icon with a label |
 | `list`, `table` | items (checkable); key/value rows, or a grid with `columns` (header, per-column `align`), `striped` |
 | `chart` | `line`, `area` or `bars`; `points` or up to 5 named `series` (default colours accent, info, warn, danger, good; the legend wraps onto more rows); `labels` under the points; `y_min`/`y_max`/`unit`; `grid`, `values`, `height` |
-| `tiles`, `agenda` | equal columns (label, icon, value, detail), e.g. a week; events with time, end, detail and past/now/next |
+| `tiles`, `agenda` | equal columns (label, icon, value, detail), e.g. a week, and pads to tap when the widget has an action; events with time, end, detail and past/now/next |
 | `gauge`, `progress`, `countdown` | a 270° ring; a bar; a timer counting down |
 | `chips`, `divider` | wrapping tags; a line with an optional caption |
-| `qr`, `button`, `toggle`, `slider` | a code; controls that say something or call a tool |
+| `qr`, `button`, `buttons`, `toggle`, `slider`, `stepper` | a code; controls that say something or call a tool (`buttons`: two to six side by side, each with its own action and `color`; `stepper`: − value +, for a number set exactly) |
 
 Cards take `span` (1–4 columns), `rows` (1–24; unset: as tall as the widgets), `col` and `row`
 (unset: the first free spot), `title` and `title_align`.

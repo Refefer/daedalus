@@ -133,6 +133,16 @@ impl LocalDateTime {
     pub fn year(self) -> u16 {
         self.year
     }
+
+    /// `"2026-11-02T09:00"`.
+    pub fn iso(self) -> String {
+        format!("{:04}-{:02}-{:02}T{:02}:{:02}", self.year, self.month, self.day, self.hour, self.minute)
+    }
+
+    /// The same day at `time`.
+    pub fn at(self, time: crate::live::TimeOfDay) -> Self {
+        Self { hour: time.hour(), minute: time.minute(), ..self }
+    }
 }
 
 impl fmt::Display for LocalDateTime {

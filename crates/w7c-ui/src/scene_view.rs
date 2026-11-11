@@ -12,7 +12,7 @@ use voice_core::scene::{
 
 use crate::chart::{self, Palette};
 use crate::{
-    CardData, ChartData, ChipData, ChipRowData, ColumnData, EventData, ItemData, LegendData, LegendRowData, TableData, TableRowData,
+    ButtonData, CardData, CellData, ChartData, ChipData, ChipRowData, ColumnData, EventData, ItemData, LegendData, LegendRowData, TableData, TableRowData,
     TickData, TileData, ValueLabelData, WidgetData, WidgetKind, XLabelData,
 };
 
@@ -159,9 +159,10 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, size: &WidgetBox, style: &
                 d.has_spark = true;
             }
         }
-        Widget::List { items: list, checkable, .. } => {
+        Widget::List { items: list, checkable, action, .. } => {
             d.kind = WidgetKind::List;
             d.checkable = *checkable;
+            d.tappable = action.is_some();
             d.items = model(
                 list.iter()
                     .map(|item: &ListItem| ItemData {
@@ -174,7 +175,7 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, size: &WidgetBox, style: &
         }
         Widget::Table(table) => {
             d.kind = WidgetKind::Table;
-            d.table = table_data(table, width);
+            d.table = table_data(table, width, style);
         }
         Widget::Progress { label, value, max, color, .. } => {
             d.kind = WidgetKind::Progress;
@@ -206,9 +207,22 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, size: &WidgetBox, style: &
             d.image = crate::qr::image(payload, 160);
             d.text = opt(label);
         }
-        Widget::Button { label, .. } => {
+        Widget::Button { label, color, .. } => {
             d.kind = WidgetKind::Button;
             d.text = text(label);
+            (d.tone, d.custom) = style.tone(*color);
+        }
+        Widget::Buttons { buttons, .. } => {
+            d.kind = WidgetKind::Buttons;
+            d.buttons = model(
+                buttons
+                    .iter()
+                    .map(|b| {
+                        let (tone, custom) = style.tone(b.color);
+                        ButtonData { text: text(&b.label), tone, custom }
+                    })
+                    .collect(),
+            );
         }
         Widget::Toggle { label, on, .. } => {
             d.kind = WidgetKind::Toggle;
@@ -222,8 +236,18 @@ fn widget_data(widget: &Widget, now_s: i32, span: u8, size: &WidgetBox, style: &
             d.minimum = *min;
             d.maximum = *max;
         }
-        Widget::Tiles { tiles, .. } => {
+        Widget::Stepper { label, value, min, max, step, unit, .. } => {
+            d.kind = WidgetKind::Stepper;
+            d.text = text(label);
+            d.value = *value;
+            d.minimum = *min;
+            d.maximum = *max;
+            d.step = *step;
+            d.unit = opt(unit);
+        }
+        Widget::Tiles { tiles, action, .. } => {
             d.kind = WidgetKind::Tiles;
+            d.tappable = action.is_some();
             let tile_width = layout::tile_width(tiles.len(), width);
             d.part_width = tile_width;
             let widest = tiles.iter().filter_map(|t| t.value.as_deref()).max_by_key(|v| v.chars().count()).unwrap_or("");
@@ -452,8 +476,9 @@ fn chart_data(c: &Chart, width: u32, plot: u32, style: &Style) -> ChartData {
 }
 
 /// The table's columns (widths from [`Table::column_widths`]) and the alignment of each.
-fn table_data(table: &Table, width: u32) -> TableData {
+fn table_data(table: &Table, width: u32, style: &Style) -> TableData {
     let (columns, rows) = table.grid();
+    let colors = table.cell_colors();
     let widths = table.column_widths(width);
     let (header_height, row_heights) = layout::table_heights(table, width);
     let aligns: Vec<Align> = columns
@@ -476,8 +501,15 @@ fn table_data(table: &Table, width: u32) -> TableData {
         ),
         rows: model(
             rows.iter()
+                .zip(&colors)
                 .zip(row_heights)
-                .map(|(r, height)| TableRowData { cells: model(r.iter().map(|cell| text(cell)).collect()), height: height as f32 })
+                .map(|((r, colors), height)| {
+                    let cells = r.iter().zip(colors).map(|(cell, color)| {
+                        let (tone, custom) = style.tone(*color);
+                        CellData { text: text(cell), tone, custom }
+                    });
+                    TableRowData { cells: model(cells.collect()), height: height as f32 }
+                })
                 .collect(),
         ),
         header_height: header_height as f32,

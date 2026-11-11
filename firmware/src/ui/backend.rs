@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use voice_core::scene::{Action, Widget};
+use voice_core::scene::{Action, Used, Widget};
 use voice_core::settings::{Percent, Settings};
 use voice_core::capture::SessionKind;
 use voice_core::web::RecordingId;
@@ -286,10 +286,13 @@ impl Backend for FirmwareBackend {
 
     fn widget_input(&self, widget: &Widget, input: WidgetInput) {
         log::info!("widget {:?}: {input:?}", widget.id().map(|id| id.as_str()));
-        let (action, value) = match (widget, &input) {
-            (Widget::Button { action, .. }, WidgetInput::Pressed) => (Some(action), None),
-            (Widget::Toggle { action, .. }, WidgetInput::Toggled(on)) => (action.as_ref(), Some(serde_json::Value::Bool(*on))),
-            (Widget::Slider { action, .. }, WidgetInput::Slid(v)) => (action.as_ref(), serde_json::Number::from_f64(f64::from(*v).round()).map(serde_json::Value::Number)),
+        let how = match (widget, &input) {
+            (_, WidgetInput::Pressed) => Used::Pressed,
+            (_, WidgetInput::Toggled(on)) => Used::Toggled(*on),
+            (_, WidgetInput::Slid(value)) => Used::Set(*value),
+            (_, WidgetInput::ItemTapped { item }) => Used::Item(*item),
+            // A list with an action hears of the tick through the tap that follows it.
+            (Widget::List { action: Some(_), .. }, WidgetInput::ItemToggled { .. }) => return,
             (Widget::List { items, .. }, WidgetInput::ItemToggled { item, checked }) => {
                 if let Some(entry) = items.get(*item) {
                     let what = if *checked { "checked" } else { "unchecked" };
@@ -297,8 +300,9 @@ impl Backend for FirmwareBackend {
                 }
                 return;
             }
-            _ => return,
+            (_, WidgetInput::ItemToggled { .. }) => return,
         };
+        let (action, value) = widget.used(how).map_or((None, None), |(action, value)| (Some(action), value));
         match action {
             Some(Action::Say(say)) => agent::send(Request::Text(say.say.clone())),
             Some(Action::Tool(tool)) if crate::confirm::answer(tool) || crate::live::answer(tool, value.clone()) => {}

@@ -50,7 +50,19 @@ pub fn screenshots(dir: &Path, names: &[&str]) -> Result<()> {
         let app = App::new(backend.clone(), states::settings(), states::home()).map_err(platform)?;
         backend.attach(&app);
         app.window().show().map_err(platform)?;
-        states::apply(&app, name)?;
+        // A state, or a scene's JSON file (`scene:FILE`), shown as the assistant's.
+        let name = match name.strip_prefix("scene:") {
+            Some(file) => {
+                let json = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
+                let scene = voice_core::scene::Scene::parse(&json).map_err(|e| anyhow!("{file}: {e}"))?;
+                app.handle(w7c_ui::UiEvent::Scene(Box::new(scene)));
+                Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("scene")
+            }
+            None => {
+                states::apply(&app, name)?;
+                name
+            }
+        };
         // Let animations finish and scripted timers fire.
         for _ in 0..20 {
             now.set(now.get() + Duration::from_millis(100));

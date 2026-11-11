@@ -4,9 +4,9 @@
 
 import { Theme, Tones } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Button, Slider, Switch } from "controls.slint";
+import { Button, Slider, Stepper, Switch } from "controls.slint";
 
-export enum WidgetKind { clock, text, stat, list, table, progress, chart, countdown, icon, qr, button, toggle, slider, tiles, agenda, gauge, chips, divider }
+export enum WidgetKind { clock, text, stat, list, table, progress, chart, countdown, icon, qr, button, toggle, slider, tiles, agenda, gauge, chips, divider, buttons, stepper }
 
 // A list item.
 export struct ItemData {
@@ -14,6 +14,9 @@ export struct ItemData {
     detail: string,
     checked: bool,
 }
+
+// One of a row of buttons, with its colour (see Tones.pick).
+export struct ButtonData { text: string, tone: int, custom: color }
 
 // Charts: the plot is images (strips strip-height tall, top first, so no one image needs a big
 // block of memory); its text sits at positions computed in Rust
@@ -41,7 +44,8 @@ export struct ChartData {
 // Tables: column widths from Rust, so every row lines up; cells wrap, and a row is as tall as
 // its tallest cell. align: 0 start, 1 center, 2 end.
 export struct ColumnData { width: length, align: int, label: string }
-export struct TableRowData { cells: [string], height: length }
+export struct CellData { text: string, tone: int, custom: color }
+export struct TableRowData { cells: [CellData], height: length }
 export struct TableData {
     columns: [ColumnData],
     header-height: length,
@@ -82,11 +86,16 @@ export struct WidgetData {
     // stat: 0 none, 1 up, 2 down, 3 flat.
     trend: int,
     checkable: bool,
+    // list, tiles: a tap on an item runs the widget's action.
+    tappable: bool,
     items: [ItemData],
-    // progress: 0..1; slider: the value within minimum..maximum.
+    buttons: [ButtonData],
+    // progress: 0..1; slider, stepper: the value within minimum..maximum.
     value: float,
     minimum: float,
     maximum: float,
+    // stepper: what a tap adds or takes away.
+    step: float,
     on: bool,
     // countdown: deadline and length on Clock.now-s.
     end-s: int,
@@ -142,6 +151,7 @@ export global CanvasActions {
     callback toggled(int, bool);
     callback slid(int, float);
     callback item-toggled(int, int, bool);
+    callback item-tapped(int, int);
 }
 
 component Label inherits Text {
@@ -255,6 +265,7 @@ component WidgetView inherits Rectangle {
         if w.kind == WidgetKind.list: VerticalLayout {
             spacing: 0;
             for item[i] in w.items: Rectangle {
+                background: touch.pressed ? Theme.surface-high : transparent;
                 HorizontalLayout {
                     spacing: 10px;
                     padding-top: 10px;
@@ -279,6 +290,14 @@ component WidgetView inherits Rectangle {
                             text: item.detail;
                         }
                     }
+
+                    if w.tappable: Image {
+                        source: Icons.chevron;
+                        colorize: Theme.text-dim;
+                        width: 24px;
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                    }
                 }
 
                 if i > 0: Rectangle {
@@ -286,9 +305,15 @@ component WidgetView inherits Rectangle {
                     height: 1px;
                     background: Theme.line;
                 }
-                if w.checkable: TouchArea {
+                touch := TouchArea {
+                    enabled: w.checkable || w.tappable;
                     clicked => {
-                        CanvasActions.item-toggled(w.index, i, !item.checked);
+                        if w.checkable {
+                            CanvasActions.item-toggled(w.index, i, !item.checked);
+                        }
+                        if w.tappable {
+                            CanvasActions.item-tapped(w.index, i);
+                        }
                     }
                 }
             }
@@ -322,9 +347,9 @@ component WidgetView inherits Rectangle {
                     padding: 6px;
                     for cell[c] in row.cells: Text {
                         width: w.table.columns[c].width;
-                        text: cell;
+                        text: cell.text;
                         font-size: 18px;
-                        color: w.table.key-value && c == 0 ? Theme.text-dim : Theme.text;
+                        color: Tones.pick(cell.tone, cell.custom, w.table.key-value && c == 0 ? Theme.text-dim : Theme.text);
                         horizontal-alignment: root.text-align(w.table.columns[c].align);
                         wrap: word-wrap;
                         overflow: elide;
@@ -518,8 +543,25 @@ component WidgetView inherits Rectangle {
 
         if w.kind == WidgetKind.button: Button {
             text: w.text;
+            tone: w.tone;
+            custom: w.custom;
             clicked => {
                 CanvasActions.activated(w.index);
+            }
+        }
+
+        // A row of buttons, equal widths (voice_core::scene::layout::BAR_GAP and BAR_PADDING).
+        if w.kind == WidgetKind.buttons: bar := HorizontalLayout {
+            spacing: 8px;
+            for b[i] in w.buttons: Button {
+                width: (bar.width - (w.buttons.length - 1) * 8px) / w.buttons.length;
+                pad: 10px;
+                text: b.text;
+                tone: b.tone;
+                custom: b.custom;
+                clicked => {
+                    CanvasActions.item-tapped(w.index, i);
+                }
             }
         }
 
@@ -570,34 +612,60 @@ component WidgetView inherits Rectangle {
             }
         }
 
+        if w.kind == WidgetKind.stepper: Stepper {
+            text: w.text;
+            value: w.value;
+            minimum: w.minimum;
+            maximum: w.maximum;
+            step: w.step;
+            unit: w.unit;
+            changed(value) => {
+                CanvasActions.slid(w.index, value);
+            }
+        }
+
+        // Tiles that can be tapped are drawn as pads (voice_core::scene::layout::TILE_PAD).
         if w.kind == WidgetKind.tiles: HorizontalLayout {
             spacing: 8px;
-            for tile in w.tiles: VerticalLayout {
+            for tile[i] in w.tiles: Rectangle {
                 width: w.part-width;
-                spacing: 4px;
-                Label {
-                    text: tile.label;
-                    horizontal-alignment: center;
-                }
-                if tile.icon >= 0: HorizontalLayout {
-                    alignment: center;
-                    Image {
-                        source: Icons.content(tile.icon);
-                        colorize: Tones.pick(tile.tone, tile.custom, Theme.accent);
-                        width: w.part-width >= 72px ? 40px : 28px;
-                        height: self.width;
+                border-radius: 10px;
+                background: !w.tappable ? transparent : tile-touch.pressed ? Theme.line : Theme.surface-high;
+                VerticalLayout {
+                    padding-top: w.tappable ? 6px : 0;
+                    padding-bottom: w.tappable ? 6px : 0;
+                    spacing: 4px;
+                    Label {
+                        text: tile.label;
+                        horizontal-alignment: center;
+                    }
+                    if tile.icon >= 0: HorizontalLayout {
+                        alignment: center;
+                        Image {
+                            source: Icons.content(tile.icon);
+                            colorize: Tones.pick(tile.tone, tile.custom, Theme.accent);
+                            width: w.part-width >= 72px ? 40px : 28px;
+                            height: self.width;
+                        }
+                    }
+                    if tile.value != "": Text {
+                        text: tile.value;
+                        font-size: w.part-size;
+                        color: Tones.pick(tile.icon >= 0 ? -2 : tile.tone, tile.custom, Theme.text);
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                    if tile.detail != "": Label {
+                        text: tile.detail;
+                        horizontal-alignment: center;
                     }
                 }
-                if tile.value != "": Text {
-                    text: tile.value;
-                    font-size: w.part-size;
-                    color: Tones.pick(tile.icon >= 0 ? -2 : tile.tone, tile.custom, Theme.text);
-                    horizontal-alignment: center;
-                    overflow: elide;
-                }
-                if tile.detail != "": Label {
-                    text: tile.detail;
-                    horizontal-alignment: center;
+
+                tile-touch := TouchArea {
+                    enabled: w.tappable;
+                    clicked => {
+                        CanvasActions.item-tapped(w.index, i);
+                    }
                 }
             }
         }

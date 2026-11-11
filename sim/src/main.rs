@@ -4,7 +4,8 @@
 //!   the touch screen), starting in STATE (default `home`). The microphone button plays a
 //!   scripted conversation.
 //! - `w7c-sim --screenshots DIR [STATE...]` renders states headlessly to `DIR/<state>.png`,
-//!   through the same software renderer and embedded fonts as the device.
+//!   through the same software renderer and embedded fonts as the device. A STATE `scene:FILE`
+//!   is a scene's JSON file (as `ui_show` takes it), drawn to `DIR/<file's name>.png`.
 //! - `w7c-sim --list` prints the state names.
 //! - `w7c-sim --bench SCENE.json [FRAMES]` draws a scene (as a live home screen) line by line, as
 //!   the device does, and prints the time per frame: for comparing what layouts cost to draw.

@@ -31,6 +31,7 @@ use voice_core::live::{
     Attention, Day, Draft, Grants, NOTIFY_PER_HOUR, OnWake, Placement, Program, ProgramId, Stamp, TAP_ACTION, Tap, TimeOfDay, Trigger, bind, events,
     next_timer, schedule_text,
 };
+use voice_core::live::testing::{self, Test};
 use voice_core::scene::{Action, Scene, ToolAction};
 use w7c_ui::{Speaker, UiEvent, UiHandle};
 
@@ -91,7 +92,7 @@ impl Entry {
         Entry {
             program,
             state,
-            next: Next::after(wait, Trigger::Schedule, false),
+            next: Next::after(wait, Trigger::Start, false),
             armed: None,
             last_run: None,
             failures: 0,
@@ -110,12 +111,15 @@ struct Pending {
     draft: Draft,
     grants: Grants,
     state: Option<String>,
+    /// What the round drew, to tell whether a tap tried next changes it.
+    scene: Option<Scene>,
     /// What's on screen: the test round's cards and the approval card.
     shown: Option<Scene>,
 }
 
 enum Job {
     Preview { draft: Draft, event: Option<Event>, reply: Sender<String> },
+    Test { test: Test, reply: Sender<Result<String, String>> },
     Approve { id: u32, placement: Option<Placement> },
     RunNow(ProgramId),
     /// The owner used a program's widget. `turn`: which tap this is (see [`LATEST_TAP`]).
@@ -199,6 +203,9 @@ fn thread(jobs: Receiver<Job>) {
         match jobs.recv_timeout(wait) {
             Ok(Job::Preview { draft, event, reply }) => {
                 reply.send(preview_now(draft, event)).ok();
+            }
+            Ok(Job::Test { test, reply }) => {
+                reply.send(test_now(&test)).ok();
             }
             Ok(Job::Approve { id, placement }) => approve_now(id, placement),
             Ok(Job::RunNow(id)) => run_program(&id, Trigger::Manual, true, None),
@@ -290,7 +297,7 @@ fn run_program(id: &ProgramId, trigger: Trigger, any_hour: bool, event: Option<E
             return postpone(NIGHT_RETRY);
         }
     }
-    let report = run::run(&program, trigger, event.as_ref(), &state, budget, never);
+    let report = run::run(&program, trigger, event.as_ref(), &state, budget, None, never);
     finish(&program, report, trigger);
 }
 
@@ -401,10 +408,11 @@ fn may_sound() -> bool {
 }
 
 /// Gets the owner's attention for a program, as `how` says and the moment allows; what was done:
-/// "shown" (the line on screen), "chimed" or "spoken". A test round only shows the line.
+/// "shown" (the line on screen), "chimed" or "spoken". A test round only shows the line, as does
+/// the first run of a program with times of day (`Trigger::may_sound`).
 fn notify(program: &Program, text: &str, how: Attention, trigger: Trigger, cancel: fn() -> bool) -> &'static str {
     UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: format!("{}: {text}", program.name.as_str()) });
-    let Some(player) = PLAYER.get().filter(|_| how > Attention::Notice && trigger != Trigger::Preview && may_sound()) else {
+    let Some(player) = PLAYER.get().filter(|_| how > Attention::Notice && trigger.may_sound(&program.schedule) && may_sound()) else {
         return "shown";
     };
     // Text from a page could be anything: unattended, it's only said aloud if saying it fits
@@ -464,31 +472,96 @@ pub fn preview(draft: Draft, event: Option<Event>, cancel: fn() -> bool) -> Resu
     }
 }
 
+/// Runs the draft of the last test round through `test`: its steps in a row on one state, with
+/// the test's clock and stubs. Nothing is shown; the report is for the assistant.
+pub fn test(test: Test, cancel: fn() -> bool) -> Result<String> {
+    let (tx, rx) = mpsc::channel();
+    send(Job::Test { test, reply: tx })?;
+    let started = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(report) => return report.map_err(anyhow::Error::msg),
+            Err(RecvTimeoutError::Timeout) if !cancel() && started.elapsed() < PREVIEW_WAIT => {}
+            Err(RecvTimeoutError::Timeout) => bail!("the test didn't finish"),
+            Err(RecvTimeoutError::Disconnected) => bail!("the live thread stopped"),
+        }
+    }
+}
+
+fn test_now(test: &Test) -> Result<String, String> {
+    let (draft, grants) = PENDING
+        .lock()
+        .expect("pending lock")
+        .as_ref()
+        .map(|p| (p.draft.clone(), p.grants.clone()))
+        .ok_or("there is no draft to test: call live_preview with the program first")?;
+    let now = run::local_now().ok_or("the clock isn't set yet")?;
+    let program = Program::new(ProgramId::from_name("test"), draft.clone(), grants, Placement::Card);
+    let budget = Budget { llm: draft.llm_per_hour.get().max(1), notify: NOTIFY_PER_HOUR as u8 };
+    let mut session = testing::Session::default();
+    let mut state = "{}".to_owned();
+    for (step, stubs, at) in test.runs(now) {
+        let event = step.why.event().map(|e| Event { name: e.name.as_str().to_owned(), args: e.args.clone(), value: e.value.clone() });
+        let report = run::run(&program, step.why.trigger(), event.as_ref(), &state, budget, Some(&run::Sim { now: at, stubs }), never);
+        // As on its schedule: what a run saved stays saved, even if it then failed.
+        if let Some(saved) = &report.state {
+            state.clone_from(saved);
+        }
+        session.record(
+            step,
+            at,
+            testing::Outcome {
+                error: report.error,
+                scene: report.scene,
+                notifies: report.notifies,
+                again: report.again.map(|a| a.get()),
+                state_bytes: state.len(),
+                logs: report.logs,
+                calls: report.calls.iter().map(|c| c.chars().take(200).collect()).collect(),
+            },
+        );
+    }
+    Ok(session.report())
+}
+
 fn preview_now(draft: Draft, event: Option<Event>) -> String {
     // A draft revised in the same session keeps the tools already allowed for it, and so does a
     // saved program being changed (same name).
-    let earlier = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).map(|p| (p.grants.clone(), p.state.clone()));
+    let earlier = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).map(|p| (p.grants.clone(), p.state.clone(), p.draft.clone()));
+    let before = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).and_then(|p| p.scene.clone());
     // A tap is tried on what the round before left; a plain round starts afresh.
-    let state = earlier.as_ref().and_then(|(_, state)| state.clone()).filter(|_| event.is_some()).unwrap_or_else(|| "{}".into());
-    let grants = earlier.map(|(grants, _)| grants);
+    let state = earlier.as_ref().and_then(|(_, state, _)| state.clone()).filter(|_| event.is_some()).unwrap_or_else(|| "{}".into());
+    let notes = draft.notes(earlier.as_ref().map(|(_, _, before)| before));
+    let grants = earlier.map(|(grants, _, _)| grants);
     let grants = grants.or_else(|| {
         let programs = PROGRAMS.lock().expect("live lock");
         programs.iter().find(|e| e.program.name == draft.name).map(|e| e.program.grants.clone())
     });
     let program = Program::new(ProgramId::from_name("preview"), draft.clone(), grants.unwrap_or_default(), Placement::Card);
     let budget = Budget { llm: draft.llm_per_hour.get().max(1), notify: NOTIFY_PER_HOUR as u8 };
-    let report = run::run(&program, Trigger::Preview, event.as_ref(), &state, budget, never);
+    let report = run::run(&program, Trigger::Preview, event.as_ref(), &state, budget, None, never);
     // SAFETY: hardware RNG.
     let id = unsafe { sys::esp_random() };
     let shown = show_preview(id, &program, &report);
     let map = shown.as_ref().map(Scene::layout_map);
     let rendered = shown.as_ref().is_some_and(|s| s.cards().len() > 1) || report.scene.is_none();
-    *PENDING.lock().expect("pending lock") =
-        Some(Pending { id, draft, grants: report.grants.clone(), state: report.state.clone().or(event.is_some().then_some(state)), shown });
+    let state = report.state.clone().or(event.is_some().then_some(state));
+    let tap = event.as_ref().filter(|_| report.error.is_none()).map(|e| (e.name.as_str(), before.is_some() && before == report.scene));
+    let round = voice_core::live::round_notes(state.as_ref().map_or(0, String::len), tap);
+    *PENDING.lock().expect("pending lock") = Some(Pending { id, draft, grants: report.grants.clone(), state, scene: report.scene.clone(), shown });
     let mut out = match &report.error {
         None => format!("The test round ran in {} ms.", report.elapsed.as_millis()),
         Some(e) => format!("The test round failed: {e}"),
     };
+    for note in notes {
+        out.push_str(&format!("\n{note}"));
+    }
+    if event.is_some() && report.error.is_none() {
+        out.push_str(&format!("\n{}", program.draft().after_tap(report.again)));
+    }
+    for note in round {
+        out.push_str(&format!("\n{note}"));
+    }
     match &report.scene {
         Some(scene) => {
             out.push_str(&format!(
@@ -659,7 +732,7 @@ fn approve_now(id: u32, placement: Option<Placement>) {
     UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: shown });
     crate::agent::send(crate::agent::Request::Note(note));
     if let Ok(program) = saved {
-        run_program(&program.id, Trigger::Schedule, false, None);
+        run_program(&program.id, Trigger::Start, false, None);
     }
 }
 
@@ -769,7 +842,7 @@ pub fn set_enabled(query: &str, enabled: bool) -> Result<String> {
     let i = find(&programs, query)?;
     let entry = &mut programs[i];
     entry.program.enabled = enabled;
-    entry.next = Next::after(Duration::ZERO, Trigger::Schedule, false);
+    entry.next = Next::after(Duration::ZERO, Trigger::Start, false);
     entry.armed = None;
     let path = file(&entry.program.id, ".json")?;
     sdcard::write_replacing(&path, serde_json::to_string_pretty(&entry.program)?.as_bytes())?;

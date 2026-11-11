@@ -11,6 +11,10 @@
 //!   results are screened, and whose outgoing requests are checked for private data first;
 //! - `notify` up to the attention the owner approved, a few times an hour (`super::notify`);
 //! - `again` asks for one more run in so many minutes.
+//!
+//! A run of a test (`Sim`, `voice_core::live::testing`) is the same script with the clock and
+//! the outside stood in for: `page`/`json`/`ask` answer from the test's stubs where it has one,
+//! `tool` and `agent` only from stubs, and `notify` shows and sounds nothing.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,7 +23,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use voice_core::chat::{Message, Role, ToolCall, build_request_once_with_tools, completion_message, function_tool};
 use voice_core::checks::{Check, grounded, leaks};
+use voice_core::live::testing::Stubs;
 use voice_core::live::{Again, Attention, Grants, Level, MAX_STATE, PRELUDE, Program, Trigger, check_state, notify_text};
+use voice_core::reminders::LocalDateTime;
 use voice_core::mcp::Access;
 use voice_core::scene::Scene;
 use voice_core::structured::Shape;
@@ -51,6 +57,16 @@ pub struct Event {
     pub value: Option<Value>,
 }
 
+/// Moves `Date` ahead by AHEAD ms, for a test's run.
+const SIM_CLOCK: &str = "(function (ahead) { const Real = Date; globalThis.Date = class extends Real { \
+    constructor(...a) { if (a.length) super(...a); else super(Real.now() + ahead); } static now() { return Real.now() + ahead; } }; })(AHEAD);";
+
+/// A test's stand-ins for the clock and the outside.
+pub struct Sim {
+    pub now: LocalDateTime,
+    pub stubs: Stubs,
+}
+
 /// What a run may spend.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -79,6 +95,8 @@ pub struct Report {
     /// The run asked to run again in this long (`again`).
     pub again: Option<Again>,
     pub notified: u8,
+    /// Each `notify` that went through: how, and its text.
+    pub notifies: Vec<(Attention, String)>,
     pub elapsed: Duration,
 }
 
@@ -92,6 +110,8 @@ struct RunCtx {
     /// Text read from private sources (MCP tools), for the outgoing-data checks.
     private: Vec<String>,
     cancel: fn() -> bool,
+    /// A test's run: what answers instead of the outside.
+    stubs: Option<Stubs>,
 }
 
 fn run_ctx(program: &Program, trigger: Trigger, budget: Budget, cancel: fn() -> bool) -> RunCtx {
@@ -104,6 +124,7 @@ fn run_ctx(program: &Program, trigger: Trigger, budget: Budget, cancel: fn() -> 
         report: Report { grants: program.grants.clone(), ..Report::default() },
         private: Vec::new(),
         cancel,
+        stubs: None,
     }
 }
 
@@ -116,16 +137,21 @@ pub fn tap_tool(program: &Program, name: &str, args: Value, cancel: fn() -> bool
 }
 
 /// Runs `program` once, with its saved `state` and what it may still spend this hour. `event`:
-/// the tap that caused the run.
-pub fn run(program: &Program, trigger: Trigger, event: Option<&Event>, state: &str, budget: Budget, cancel: fn() -> bool) -> Report {
+/// the tap that caused the run. `sim`: a test's run.
+pub fn run(program: &Program, trigger: Trigger, event: Option<&Event>, state: &str, budget: Budget, sim: Option<&Sim>, cancel: fn() -> bool) -> Report {
     let started = Instant::now();
-    let ctx = Rc::new(RefCell::new(run_ctx(program, trigger, budget, cancel)));
+    let ctx = Rc::new(RefCell::new(RunCtx { stubs: sim.map(|s| s.stubs.clone()), ..run_ctx(program, trigger, budget, cancel) }));
     let host_ctx = ctx.clone();
     let host = move |name: &str, args: &Value| host_call(&host_ctx, name, args);
     let outcome = Js::new(MEMORY, STACK, host).map_err(|e| format!("{e:#}")).and_then(|mut js| {
+        if let (Some(sim), Some(real)) = (sim, local_now()) {
+            // The script's own clock (Date) tells the test's time too.
+            let ahead_ms = sim.now.minutes_since(real) * 60_000;
+            js.eval(&SIM_CLOCK.replace("AHEAD", &ahead_ms.to_string()), "<test clock>", SCRIPT_BUDGET)?;
+        }
         js.eval(PRELUDE, "<device>", SCRIPT_BUDGET)?;
         let state: Value = serde_json::from_str(state).unwrap_or_else(|_| json!({}));
-        let result = js.run(program.script.as_str(), "render", &json!([context(state.as_object().is_none_or(|o| o.is_empty()), trigger, event), state]), SCRIPT_BUDGET);
+        let result = js.run(program.script.as_str(), "render", &json!([context(state.as_object().is_none_or(|o| o.is_empty()), trigger, event, sim.map(|s| s.now)), state]), SCRIPT_BUDGET);
         log::info!("live {}: script memory {} KB", program.id.as_str(), js.memory() / 1024);
         result
     });
@@ -143,8 +169,8 @@ pub fn run(program: &Program, trigger: Trigger, event: Option<&Event>, state: &s
 }
 
 /// What `render(ctx)` gets: the local date and time, and why it runs.
-fn context(first_run: bool, trigger: Trigger, event: Option<&Event>) -> Value {
-    let mut ctx = clock_context(first_run);
+fn context(first_run: bool, trigger: Trigger, event: Option<&Event>, at: Option<LocalDateTime>) -> Value {
+    let mut ctx = clock_context(first_run, at);
     ctx["trigger"] = json!(trigger.name());
     if let Some(event) = event {
         ctx["event"] = json!({ "name": event.name, "args": event.args, "value": event.value });
@@ -152,20 +178,28 @@ fn context(first_run: bool, trigger: Trigger, event: Option<&Event>) -> Value {
     ctx
 }
 
-fn clock_context(first_run: bool) -> Value {
+/// The device's local time, as the reminders count it.
+pub fn local_now() -> Option<LocalDateTime> {
+    let t = crate::clock::local_time()?;
+    LocalDateTime::new(u16::try_from(t.year).ok()?, t.month, t.day, t.hour, t.minute)
+}
+
+/// `at`: the time a test says it is.
+fn clock_context(first_run: bool, at: Option<LocalDateTime>) -> Value {
     let settings = crate::settings::current();
-    match crate::clock::local_time() {
+    match at.or_else(local_now) {
         Some(t) => {
             let weekday = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-                .get(usize::from(t.weekday))
+                .get(usize::from(t.weekday()))
                 .copied()
                 .unwrap_or("");
+            let now = t.iso();
             json!({
-                "now": format!("{:04}-{:02}-{:02}T{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute),
-                "today": format!("{:04}-{:02}-{:02}", t.year, t.month, t.day),
+                "today": now[..10],
+                "now": now,
                 "weekday": weekday,
-                "hour": t.hour,
-                "minute": t.minute,
+                "hour": t.hour(),
+                "minute": t.minute(),
                 "clock_24h": settings.time.clock_24h,
                 "first_run": first_run,
             })
@@ -185,6 +219,10 @@ fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, S
         "page" => {
             let url = text("url").ok_or("page(url) needs a URL")?;
             check_host(ctx, &url)?;
+            if let Some(page) = stub(ctx, |s| s.page(&url)) {
+                note_call(ctx, &format!("page {url} (stub)"), page["text"].as_str().unwrap_or_default());
+                return Ok(page);
+            }
             let page = crate::web_fetch::fetch(&url, &cancel).map_err(|e| format!("{e:#}"))?;
             let structured: Vec<Value> = page.structured.iter().filter_map(|s| serde_json::from_str(s).ok()).collect();
             let links: Vec<Value> = page.links.iter().map(|l| json!({ "text": l.text, "url": l.url })).collect();
@@ -194,18 +232,34 @@ fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, S
         "json" => {
             let url = text("url").ok_or("json(url) needs a URL")?;
             check_host(ctx, &url)?;
+            if let Some(value) = stub(ctx, |s| s.json(&url).cloned()) {
+                note_call(ctx, &format!("json {url} (stub)"), &value.to_string());
+                return Ok(value);
+            }
             let value = crate::web_fetch::fetch_json(&url, &cancel).map_err(|e| format!("{e:#}"))?;
             note_call(ctx, &format!("json {url}"), &value.to_string());
             Ok(value)
         }
         "tool" => {
             let tool = text("name").ok_or("tool(name, args) needs a name")?;
-            let (text, failed) = call_tool(ctx, &tool, args.get("args").cloned().unwrap_or_else(|| json!({})))?;
+            let (text, failed) = if ctx.borrow().stubs.is_some() {
+                // A test calls no tools: it would do for real what the test only tries.
+                let answer = stub(ctx, |s| s.tool(&tool))
+                    .ok_or_else(|| format!("a test doesn't call tools: give its answer in stubs.tool[\"{tool}\"]"))?;
+                note_call(ctx, &format!("tool {tool} (stub)"), &answer.0);
+                answer
+            } else {
+                call_tool(ctx, &tool, args.get("args").cloned().unwrap_or_else(|| json!({})))?
+            };
             let parsed = serde_json::from_str::<Value>(&text).ok();
             Ok(json!({ "ok": !failed, "text": text, "json": parsed }))
         }
         "ask" => {
             spend_llm(ctx)?;
+            if let Some(answer) = stub(ctx, |s| s.ask().cloned()) {
+                note_call(ctx, "ask (stub)", &answer.to_string());
+                return Ok(answer);
+            }
             let instruction = text("instruction").unwrap_or_default();
             let input = text("input").unwrap_or_default();
             let shape = Shape::parse(args.get("shape").unwrap_or(&Value::Null)).map_err(|e| format!("ask(): {e}"))?;
@@ -230,6 +284,11 @@ fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, S
                 return Err("agent() needs an unrestricted program (level \"unrestricted\")".into());
             }
             let goal = text("goal").ok_or("agent(goal) needs a goal")?;
+            if ctx.borrow().stubs.is_some() {
+                let answer = stub(ctx, |s| s.agent().cloned()).ok_or("a test doesn't run agent(): give its answer in stubs.agent")?;
+                note_call(ctx, "agent (stub)", &answer.to_string());
+                return Ok(answer);
+            }
             let tools: Vec<String> =
                 args.get("tools").and_then(Value::as_array).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect();
             let steps = args.get("max_steps").and_then(Value::as_u64).unwrap_or(4).clamp(1, MAX_AGENT_STEPS);
@@ -278,6 +337,18 @@ fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, S
                 }
                 c.notify_left -= 1;
                 c.report.notified += 1;
+                // A test: nothing shows or sounds, and the script hears what it would once approved.
+                if c.stubs.is_some() {
+                    // The start run of a times-of-day program only shows its notice, in a test as on the device.
+                    let how = if trigger.may_sound(&program.schedule) { how } else { Attention::Notice };
+                    c.report.notifies.push((how, text.clone()));
+                    return Ok(json!(match how {
+                        Attention::Notice => "shown",
+                        Attention::Chime => "chimed",
+                        Attention::Speak => "spoken",
+                    }));
+                }
+                c.report.notifies.push((how, text.clone()));
             }
             let done = super::notify(&program, &text, how, trigger, cancel);
             let result = match (trigger, how) {
@@ -289,6 +360,11 @@ fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, S
         }
         other => Err(format!("there is no device function {other}")),
     }
+}
+
+/// A test's answer, if this run is one and it has it.
+fn stub<T>(ctx: &RefCell<RunCtx>, find: impl FnOnce(&Stubs) -> Option<T>) -> Option<T> {
+    ctx.borrow().stubs.as_ref().and_then(find)
 }
 
 fn check_host(ctx: &RefCell<RunCtx>, url: &str) -> Result<(), String> {
@@ -377,7 +453,7 @@ fn call_tool(ctx: &RefCell<RunCtx>, name: &str, args: Value) -> Result<(String, 
     if !enough {
         match trigger {
             // Only a test round asks: the owner is there to decide what the program may use.
-            Trigger::Schedule | Trigger::Again | Trigger::Wake | Trigger::Tap | Trigger::Manual => {
+            Trigger::Start | Trigger::Schedule | Trigger::Again | Trigger::Wake | Trigger::Tap | Trigger::Manual => {
                 ctx.borrow_mut().report.needs_permission = Some(name.to_owned());
                 return Err(format!("the program needs permission to use {name}"));
             }

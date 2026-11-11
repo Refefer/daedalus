@@ -8,6 +8,8 @@
 //! hosts, `tool` only for tools the owner allowed it, `ask` within an hourly budget, and `agent`
 //! (a model with tools inside the run) only for unrestricted programs.
 
+pub mod testing;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -45,7 +47,7 @@ struct DraftWire {
     purpose: Purpose,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     every_minutes: Option<Every>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "times_if_any")]
     at: Option<Times>,
     #[serde(default)]
     on_wake: OnWake,
@@ -96,6 +98,97 @@ impl From<Draft> for DraftWire {
 }
 
 impl Draft {
+    /// What a test round tells the assistant about the draft's settings: when it will run and
+    /// what it may do to get attention, what changed since the round before (`before`: the
+    /// last round's draft of the same program; a model re-sending the draft tends to drop or
+    /// change fields it didn't mean to, and the last round is what the owner approves), and a
+    /// `notify` the script asks for beyond its `attention`, which would only fail once it runs.
+    pub fn notes(&self, before: Option<&Draft>) -> Vec<String> {
+        let settings = |d: &Draft| {
+            let hosts: Vec<&str> = d.fetch_hosts.iter().collect();
+            [
+                ("schedule", schedule_text(&d.schedule, d.on_wake)),
+                ("attention", d.attention.name().to_owned()),
+                ("level", if d.level == Level::Unrestricted { "unrestricted" } else { "restricted" }.to_owned()),
+                ("fetch_hosts", if hosts.is_empty() { "none".to_owned() } else { hosts.join(", ") }),
+                ("llm_per_hour", d.llm_per_hour.get().to_string()),
+            ]
+        };
+        let now = settings(self);
+        // Said as a count too: "at 00:00" has been written for "every hour".
+        let a_day = match self.schedule.times().map(|t| t.iter().count()) {
+            Some(1) => " (once a day and no more often; for every N minutes give every_minutes and no \"at\")".to_owned(),
+            Some(n) => format!(" ({n} runs a day and no more; for every N minutes give every_minutes and no \"at\")"),
+            None => String::new(),
+        };
+        let mut notes = vec![format!(
+            "Once approved it runs {}{a_day}{}.",
+            now[0].1,
+            self.attention.allows().map(|a| format!(", and {a}")).unwrap_or_default()
+        )];
+        if let Some(before) = before {
+            let changed: Vec<String> =
+                settings(before).into_iter().zip(&now).filter(|(was, is)| was.1 != is.1).map(|(was, is)| format!("{} is now {} (was {})", is.0, is.1, was.1)).collect();
+            if !changed.is_empty() {
+                notes.push(format!(
+                    "Changed since the last round: {}. The last round is what the user approves: if you didn't mean to change these, call live_preview again with the earlier values.",
+                    changed.join("; ")
+                ));
+            }
+        }
+        // "Every half hour" written as times of day stops after the eighth.
+        if let Some(times) = self.schedule.times() {
+            let minutes: Vec<u16> = times.iter().map(|t| u16::from(t.hour) * 60 + u16::from(t.minute)).collect();
+            let gap = minutes.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+            // Two times count when they're an hour apart or less: 08:00 and 20:00 is twice a day, meant.
+            if (gap.len() >= 2 || gap.first().is_some_and(|g| *g <= 60)) && gap.iter().all(|g| *g == gap[0]) && 1440 % gap[0] == 0 && usize::from(1440 / gap[0]) > minutes.len() {
+                notes.push(format!(
+                    "The times in \"at\" are {} minutes apart but stop at {}: to run like that all day, give every_minutes: {} and no \"at\".",
+                    gap[0],
+                    times.iter().last().map(|t| t.to_string()).unwrap_or_default(),
+                    gap[0]
+                ));
+            }
+        }
+        let asks = [Attention::Speak, Attention::Chime]
+            .into_iter()
+            .find(|how| ['"', '\'', '`'].iter().any(|q| self.script.as_str().contains(&format!("{q}{}{q}", how.name()))));
+        if let Some(how) = asks.filter(|how| *how > self.attention) {
+            notes.push(format!(
+                "The script uses \"{}\" but attention is \"{}\": notify() would fail when it gets there. Set attention to \"{}\" in live_preview.",
+                how.name(),
+                self.attention.name(),
+                how.name()
+            ));
+        }
+        // An attention that is never used, and a countdown nothing follows up.
+        let script = self.script.as_str();
+        if self.attention > Attention::Notice && !script.contains("notify(") {
+            notes.push(format!(
+                "attention is \"{0}\" but the script never calls notify(): nothing would ever get the user's attention. Call notify(text, \"{0}\") in the run where the thing to announce happens (once: keep a flag in state).",
+                self.attention.name()
+            ));
+        }
+        let draws_countdown = ['"', '\'', '`'].iter().any(|q| script.contains(&format!("{q}countdown{q}")));
+        if draws_countdown && !script.contains("again(") && self.schedule.every_minutes().is_none_or(|every| every > 1) {
+            notes.push(format!(
+                "The script draws a countdown but never calls again(): when it reaches zero nothing runs until the schedule ({}). Call again(minutes) with the minutes left, so the program runs when it ends.",
+                schedule_text(&self.schedule, self.on_wake)
+            ));
+        }
+        notes
+    }
+
+    /// What a test round with a tap says about what follows it: a tap run doesn't move the
+    /// schedule, so a timer started by a button stands still until the next scheduled run
+    /// unless that run called `again`.
+    pub fn after_tap(&self, again: Option<Again>) -> String {
+        match again {
+            Some(again) => format!("This tap run called again({}): it runs once more in {} min.", again.get(), again.get()),
+            None => format!("No again() in this tap run: the next run is on the schedule ({}).", schedule_text(&self.schedule, self.on_wake)),
+        }
+    }
+
     /// Reads the assistant's draft, naming the failing field: `every_minutes: …`.
     pub fn parse(json: &Value) -> Result<Draft, String> {
         serde_path_to_error::deserialize(json.clone()).map_err(|e| {
@@ -136,7 +229,7 @@ struct ProgramWire {
     placement: Placement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     every_minutes: Option<Every>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "times_if_any")]
     at: Option<Times>,
     #[serde(default)]
     on_wake: OnWake,
@@ -291,6 +384,14 @@ impl TimeOfDay {
     pub fn new(hour: u8, minute: u8) -> Option<TimeOfDay> {
         (hour < 24 && minute < 60).then_some(TimeOfDay { hour, minute })
     }
+
+    pub fn hour(self) -> u8 {
+        self.hour
+    }
+
+    pub fn minute(self) -> u8 {
+        self.minute
+    }
 }
 
 impl std::fmt::Display for TimeOfDay {
@@ -313,6 +414,14 @@ impl TryFrom<String> for TimeOfDay {
 impl From<TimeOfDay> for String {
     fn from(time: TimeOfDay) -> String {
         time.to_string()
+    }
+}
+
+/// `at` as models send it: an empty list beside `every_minutes` means no times of day.
+fn times_if_any<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Times>, D::Error> {
+    match Option::<Vec<TimeOfDay>>::deserialize(de)? {
+        Some(times) if !times.is_empty() => Times::try_from(times).map(Some).map_err(serde::de::Error::custom),
+        _ => Ok(None),
     }
 }
 
@@ -459,6 +568,9 @@ pub fn notify_text(text: &str) -> Result<String, String> {
 pub enum Trigger {
     /// The test round with the owner.
     Preview,
+    /// Its first run: after approval, after a restart or when it's switched back on. It draws the
+    /// card at once, whatever the schedule.
+    Start,
     /// The program's interval or one of its times of day.
     Schedule,
     /// The run before asked for it (`again`).
@@ -475,6 +587,7 @@ impl Trigger {
     pub fn name(self) -> &'static str {
         match self {
             Trigger::Preview => "preview",
+            Trigger::Start => "start",
             Trigger::Schedule => "schedule",
             Trigger::Again => "again",
             Trigger::Wake => "wake",
@@ -487,6 +600,17 @@ impl Trigger {
     /// there. Otherwise it is refused, and a writing tool has to fit the program's purpose.
     pub fn attended(self) -> bool {
         matches!(self, Trigger::Preview | Trigger::Tap)
+    }
+
+    /// Whether a run for this reason may make a sound at all. A test round never does; nor does
+    /// the first run of a program with times of day, which happens at whatever time it was
+    /// approved or the device started: a 07:00 briefing must not speak at 15:10.
+    pub fn may_sound(self, schedule: &Schedule) -> bool {
+        match self {
+            Trigger::Preview => false,
+            Trigger::Start => matches!(schedule, Schedule::Every(_)),
+            Trigger::Schedule | Trigger::Again | Trigger::Wake | Trigger::Tap | Trigger::Manual => true,
+        }
     }
 }
 
@@ -880,7 +1004,7 @@ const notify = (text, how) => __host("notify", { text, how: how || "notice" });
 pub const AUTHORING_GUIDE: &str = r#"You are writing a live program with the user: a small JavaScript program that keeps part of the device's screen up to date, run on a schedule without you. Work in a test round: draft it, call live_preview (it runs once, shows the result on the screen and reports back), fix what the report says (if you have screen_look, look at the screen after each preview: text cut off, cards crowded or too small to read count as errors; the screen is a grid of 4 columns × 6 rows of slots, laid out as for ui_show: a home program has the whole grid, so it should fit 6 rows; a card program's cards go in the free slots beside or below the home screen's own (the default clock leaves columns 3–4 free), so give them span and rows but not col or row), and ask the user to tap Approve on the screen when it looks right. Keep the spoken replies short.
 
 The program defines function render(ctx, state) and returns a scene, the same JSON as ui_show ({"title": ..., "cards": [...]}), or null to keep what is on screen. It must not be async; every call below returns its result directly (no await, no promises, no setTimeout). Standard JavaScript (JSON, Date, Math, string and array methods) is there; nothing else (no fetch, require or files).
-- ctx: {now: "2026-10-31T14:05", today: "2026-10-31", weekday: "Saturday", hour, minute, clock_24h, first_run, trigger, event}. trigger says why it runs: "schedule", "again", "wake", "tap", "manual" or "preview". state: what the program saved last time ({} at first).
+- ctx: {now: "2026-10-31T14:05", today: "2026-10-31", weekday: "Saturday", hour, minute, clock_24h, first_run, trigger, event}. trigger says why it runs: "start" (its first run: right after approval, after a restart), "schedule", "again", "wake", "tap", "manual" or "preview". A program with times of day also runs once at start, at whatever time that is, to draw its card; notify() only shows its line on that run, so don't treat a start run as one of the times. state: what the program saved last time ({} at first).
 - page(url) -> {url, title, text, links: [{text, url}], structured: [JSON-LD objects]}: a web page's main text. Only hosts listed in fetch_hosts.
 - json(url) -> the parsed JSON of an API. Only hosts in fetch_hosts.
 - tool(name, args) -> {ok, text, json}: an MCP tool by the name you know it by (server__tool); json is the parsed result when it is JSON. The first use asks the user's permission on screen.
@@ -888,10 +1012,10 @@ The program defines function render(ctx, state) and returns a scene, the same JS
 - grounded(items, source) -> [true/false]: whether each item appears in the source (catches invented items).
 - agent(goal, {tools: [names], max_steps}) -> {answer, steps}: a model that calls the given tools to reach the goal; only when level is "unrestricted". Use it only when code can't know in advance what to call.
 - log(...) for the report; save(state) keeps a small object (2 KB) for the next run.
-- again(minutes): run once more in that many minutes (1–1440), whatever the schedule says: a countdown that tightens near its end, a retry. On an interval it replaces the next wait; with times of day it adds a run.
-- notify(text, how) -> "shown", "chimed", "spoken" or "dropped": gets the user's attention with a line on the screen ("notice", the default), also a short sound ("chime"), or also the text said aloud ("speak"). how can't go above the program's attention field, which the user sees before approving. At most 4 an hour and 200 characters. The device stays silent at night, during a recording and while the assistant is in use: it then shows the line only and returns "shown", so check the result and use again() if it matters. Notify when something changed (compare with state), not on every run.
+- again(minutes): run once more in that many minutes (whole minutes, 1–1440; not seconds), whatever the schedule says: a countdown that tightens near its end, a retry. On an interval it replaces the next wait; with times of day it adds a run. The program runs only on its schedule, on a tap and when a run called again(): a timer a button starts must call again(minutes left) on the tap run, or it stands still until the next scheduled run and its notify() comes late. A "countdown" widget ticks on the screen by itself, but only a run can change the card or notify.
+- notify(text, how) -> "shown", "chimed", "spoken" or "dropped": gets the user's attention with a line on the screen ("notice", the default), also a short sound ("chime"), or also the text said aloud ("speak"). how can't go above the program's attention field, which the user sees before approving. At most 4 an hour and 200 characters. The device stays silent at night, during a recording and while the assistant is in use: it then shows the line only and returns "shown", so check the result and use again() if it matters. Notify when something changed (compare with state), not on every run, and not to confirm a tap: the user is looking at the card, so the new scene is the answer. Ask for chime or speak only when the user asked to be told.
 
-Widgets that call back: a button, toggle or slider with "action": {"event": "name", "args": {...}} runs the program again at once with ctx.trigger "tap" and ctx.event {name, args, value} (value: the toggle's true/false or the slider's number). Change state, save() it and return the new scene:
+Widgets that call back: a button, toggle, slider, stepper, list or tiles with "action": {"event": "name", "args": {...}} runs the program again at once with ctx.trigger "tap" and ctx.event {name, args, value} (value: the toggle's true/false, the slider's or stepper's new number, the tapped list item's value, or the tapped tile's position from 0; a button sends none, so tell buttons apart by name or args). Change state, save() it and return the new scene:
 function render(ctx, state) {
   let n = state.n || 0;
   if (ctx.event && ctx.event.name === "add") n += ctx.event.args.by;
@@ -900,6 +1024,8 @@ function render(ctx, state) {
     { type: "stat", value: String(n), label: "taps" },
     { type: "button", label: "Add one", action: { event: "add", args: { by: 1 } } }] }] };
 }
+A list with an action makes every item tappable, which is how to let the user pick one of several things (a menu, entries to open): {type: "list", items: [{text: "Kitchen", detail: "2 on", value: "kitchen"}, ...], action: {event: "open"}} gives ctx.event.value "kitchen" for that item; an item with no value gives its position from 0. Keep what's open in state, and draw a button to go back.
+Only a button, a toggle, a slider, a stepper, the items of a list with an action and the tiles of "tiles" with an action can be tapped: chips, text, icons and table rows can't, so don't draw "Next" as a chip. A button is as wide as its card, one per line; for two to six side by side (Previous / Next, answers to pick from), use one "buttons" widget: {"type":"buttons","buttons":[{"label":"Previous","action":{"event":"prev"}},{"label":"Next","color":"good","action":{"event":"next"}}]}. A button's "color" is a tone ("neutral" draws it quiet, for the choices that aren't the main one); several "buttons" widgets under each other make a grid (a keypad, a board). A number the user sets exactly (servings, a limit, a score) is a "stepper": {"type":"stepper","label":"Servings","value":4,"min":1,"max":12,"step":1,"action":{"event":"servings"}} draws − 4 + and sends the new number; a slider is for a rough amount. You don't measure widgets: a card whose widgets need more rows than you gave is made taller and what's below moves down (the preview says so); if that takes a home program past its 6 rows, show fewer items.
 An action {"tool": name, "args": {...}} on a program's card calls that tool under the program's own permissions when tapped (it must be a tool the program was allowed), then runs the program with ctx.event {name: "tool", args: {tool, ok}}. Buttons do nothing in the test round; pass "event": {name, args, value} to live_preview to try one.
 Throw an Error with a short message when something is wrong; the screen then keeps the last good result.
 
@@ -907,12 +1033,20 @@ Pick widgets that fit the data, and let the device do the layout:
 - A week or a few places side by side: one "tiles" widget ({label, icon, value, detail, color} per tile, up to 7) in a span-4 card, not one card per day.
 - Numbers over time: "chart" with "labels" (one per point, drawn under it), a sensible "y_min"/"y_max" and "unit" ("°", "%"); "style" line, area or bars; up to 5 named "series" for highs and lows; "values": true writes each value.
 - A day's events: "agenda" ({time, end, title, detail, state: past|now|next}); compute state from ctx.
-- Rows with several values: "table" with "columns" ([{label, align}]) and rows of cells; figures align right by themselves.
+- Rows with several values: "table" with "columns" ([{label, align}]) and rows of cells; figures align right by themselves, and a cell can be {"text": "+1.2%", "color": "good"}.
 - One reading against a range: "gauge"; tags: "chips"; a separator: "divider"; a stat can carry "points" for a small trend line.
 - Cards take "title_align" (start, center, end); text, stat, icon and tiles take "align". Colours are theme tones: accent, good, warn, danger, info, neutral (custom #rrggbb only if the report doesn't say they're off).
 The report's "Note:" lines say what the device had to change (labels thinned, colours replaced, points cut off): fix those.
 
-live_preview takes {name, purpose (one sentence: what it shows and does), every_minutes or at, on_wake, attention, level ("restricted" unless agent() is needed), fetch_hosts: [hosts], llm_per_hour, script}. The schedule is one of: every_minutes (1–1440), or at: ["07:00", "18:30"] (up to 8 times of day, 24-hour; they run at night too). on_wake: "run" also runs it when the screen comes back on (it sleeps at night or when told to): a morning summary. attention: "notice" (default), "chime" or "speak": the most notify() may do. Prefer an API (json) over a page, and plain code over ask().
+live_preview takes {name, purpose (one sentence: what it shows and does), every_minutes or at, on_wake, attention, level ("restricted" unless agent() is needed), fetch_hosts: [hosts], llm_per_hour, script}. The schedule is one of: every_minutes (1–1440), or at: ["07:00", "18:30"] (up to 8 times of day, 24-hour; they run at night too). Send every field on every call, the same values unless you mean to change them: the last round is what the user approves, and a field left out goes back to its default. on_wake: "run" also runs it when the screen comes back on (it sleeps at night or when told to): a morning summary. What depends on the day (today's ticks, a streak, "today") turns over on the first run after midnight. A program on every_minutes gets that by itself: keep its interval. Only a program whose schedule is "at" needs a time just after midnight in that list, or on_wake "run". "Every hour" or "every 30 minutes" is every_minutes 60 or 30, never "at". A program that only changes on taps still needs a schedule: every_minutes 1440. attention: "notice" (default), "chime" or "speak": the most notify() may do. Prefer an API (json) over a page, and plain code over ask().
+
+A test round is one run, now. When the program does more than draw what it fetched (it reacts to taps, notifies, keeps state, counts down, or behaves differently by time or day), test that with live_test before asking the user to approve: it runs the draft you last previewed several times in a row on one state, each step at a "time" you give, with the outside stubbed, and checks what you "expect" of each run. Nothing is shown and nothing sounds. For a frost warning that must chime once:
+live_test {"steps": [
+ {"time": "08:00", "stubs": {"json": {"api.weather.example": {"current": {"temperature_2m": 8}}}}, "expect": {"shows": ["8"], "notify": "none"}},
+ {"event": {"name": "limit", "value": 5}, "stubs": {"json": {"api.weather.example": {"current": {"temperature_2m": 8}}}}, "expect": {"shows": ["5"], "notify": "none"}},
+ {"time": "08:10", "stubs": {"json": {"api.weather.example": {"current": {"temperature_2m": 3}}}}, "expect": {"notify": "chime"}},
+ {"time": "08:20", "stubs": {"json": {"api.weather.example": {"current": {"temperature_2m": 3}}}}, "expect": {"notify": "none"}}]}
+A stub's key is part of the URL (json, page) or the tool's name (tool); top-level "stubs" answer every step that has none of its own. tool() and agent() only answer from stubs in a test; json(), page() and ask() without a stub are real. A step without "time" runs when the step before did; an earlier time is the next day, and "days_later": 2 moves it that many days on (a streak, a weekly reset). "trigger" is "schedule" unless given: "start" for the first run after approval, "wake", "again". A tap step's event must be one the screen of the step before offers, with that widget's args and a value it can send, or the step fails: test taps the user can make. expect: shows / hides (texts on the screen), notify ("none", "notice", "chime", "speak"), again (minutes; 0 for none). Write steps for what the user asked to happen and for what must not (the second chime, yesterday's ticks today). After changing the script, call live_preview with it, then live_test again.
 
 Example, a calendar card:
 function render(ctx) {
@@ -947,6 +1081,24 @@ function render(ctx, state) {
   ] };
 }"#;
 
+/// What a test round's result says beyond its scene: a saved state near its limit, and a tap
+/// (`tap`: the event's name, and whether the scene came out as it was before) that changed
+/// nothing on the screen.
+pub fn round_notes(state_bytes: usize, tap: Option<(&str, bool)>) -> Vec<String> {
+    let mut notes = Vec::new();
+    if state_bytes * 2 > MAX_STATE {
+        notes.push(format!(
+            "The saved state is {state_bytes} of {MAX_STATE} bytes, and save() fails past that: keep ids and short fields in it, not whole fetched items or long texts (fetch those again when they're needed)."
+        ));
+    }
+    if let Some((event, true)) = tap {
+        notes.push(format!(
+            "The tap left the screen exactly as it was. If it should have changed something, check that render() handles ctx.event.name \"{event}\" (and its ctx.event.value), changes the state and draws from it."
+        ));
+    }
+    notes
+}
+
 /// The state a program saved, checked: a JSON object of at most [`MAX_STATE`] bytes.
 pub fn check_state(state: &Value) -> Result<String, String> {
     if !state.is_object() {
@@ -959,6 +1111,70 @@ pub fn check_state(state: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_round_notes_what_the_script_never_does() {
+        let with = |script: &str, change: fn(&mut Value)| {
+            let mut d = draft();
+            d["script"] = json!(script);
+            change(&mut d);
+            Draft::parse(&d).unwrap().notes(None)[1..].join("\n")
+        };
+        // Allowed to chime, and never does.
+        let silent = with("function render() { return null; }", |d| d["attention"] = json!("chime"));
+        assert!(silent.contains("attention is \"chime\" but the script never calls notify()"), "{silent}");
+        assert_eq!(with("function render() { return null; }", |_| ()), "", "a notice-only program needn't notify");
+        // A countdown on a 15-minute schedule that nothing follows up.
+        let timer = r#"function render() { return {cards:[{widgets:[{type:"countdown",seconds:1500}]}]}; }"#;
+        assert!(with(timer, |_| ()).contains("draws a countdown but never calls again()"));
+        assert_eq!(with(timer, |d| d["every_minutes"] = json!(1)), "", "every minute is often enough");
+        let follows = r#"function render() { again(25); return {cards:[{widgets:[{type:'countdown',seconds:1500}]}]}; }"#;
+        assert_eq!(with(follows, |_| ()), "");
+    }
+
+    #[test]
+    fn a_round_notes_a_full_state_and_a_tap_that_changed_nothing() {
+        assert!(round_notes(MAX_STATE / 2, None).is_empty());
+        assert!(round_notes(MAX_STATE / 2 + 1, None)[0].starts_with("The saved state is 1025 of 2048 bytes"));
+        assert!(round_notes(2, Some(("next", false))).is_empty());
+        assert!(round_notes(2, Some(("next", true)))[0].contains("ctx.event.name \"next\""));
+    }
+
+    #[test]
+    fn a_test_round_says_what_the_draft_would_do_and_what_changed() {
+        let mut first = draft();
+        first["attention"] = json!("chime");
+        first["script"] = json!("function render() { notify('done', \"chime\"); return null; }");
+        let before = Draft::parse(&first).unwrap();
+        assert_eq!(before.notes(None), ["Once approved it runs every 15 min, and may play a sound."]);
+        assert_eq!(before.notes(Some(&before)).len(), 1, "nothing changed");
+        // Sent again without its attention and with another schedule.
+        let mut second = first.clone();
+        second.as_object_mut().unwrap().remove("attention");
+        second.as_object_mut().unwrap().remove("every_minutes");
+        second["at"] = json!(["00:00"]);
+        let notes = Draft::parse(&second).unwrap().notes(Some(&before));
+        assert_eq!(notes[0], "Once approved it runs at 00:00 (once a day and no more often; for every N minutes give every_minutes and no \"at\").");
+        assert!(notes[1].contains("schedule is now at 00:00 (was every 15 min); attention is now notice (was chime)"), "{}", notes[1]);
+        assert!(notes[2].contains("uses \"chime\" but attention is \"notice\""), "{}", notes[2]);
+        let mut pair = first.clone();
+        pair.as_object_mut().unwrap().remove("every_minutes");
+        pair["at"] = json!(["00:00", "00:30"]);
+        let notes = Draft::parse(&pair).unwrap().notes(None);
+        assert!(notes[0].contains("(2 runs a day and no more;") && notes[1].contains("every_minutes: 30"), "{notes:?}");
+        pair["at"] = json!(["08:00", "20:00"]);
+        assert_eq!(Draft::parse(&pair).unwrap().notes(None).len(), 1, "twice a day is meant");
+        let mut half_hours = first.clone();
+        half_hours.as_object_mut().unwrap().remove("every_minutes");
+        half_hours["at"] = json!(["00:00", "00:30", "01:00", "01:30"]);
+        let notes = Draft::parse(&half_hours).unwrap().notes(None);
+        assert!(notes[1].contains("30 minutes apart but stop at 01:30") && notes[1].contains("every_minutes: 30"), "{}", notes[1]);
+        let timer = Draft::parse(&half_hours).unwrap();
+        assert!(timer.after_tap(None).contains("the next run is on the schedule (at 00:00, 00:30, 01:00 and 01:30)"), "{}", timer.after_tap(None));
+        assert!(timer.after_tap(Again::try_from(45).ok()).contains("once more in 45 min"));
+        half_hours["at"] = json!(["00:00", "08:00", "16:00"]);
+        assert_eq!(Draft::parse(&half_hours).unwrap().notes(None).len(), 1, "three times a day is the whole day");
+    }
 
     #[test]
     fn schedules_read_naturally() {
@@ -1020,7 +1236,13 @@ mod tests {
             d["every_minutes"] = json!(15);
         });
         assert_eq!(both.unwrap_err(), "give every_minutes or at, not both");
-        for bad in [json!([]), json!(["7:00"]), json!(["24:00"]), json!(["07:60"]), json!(["0700"]), json!(["07:00 pm"])] {
+        assert_eq!(with(&|d| d["at"] = json!([])).unwrap().schedule.every_minutes(), Some(15), "no times is no at");
+        let d = with(&|d| {
+            d["at"] = json!([]);
+            d["every_minutes"] = json!(30);
+        });
+        assert_eq!(d.unwrap().schedule.every_minutes(), Some(30));
+        for bad in [json!(["7:00"]), json!(["24:00"]), json!(["07:60"]), json!(["0700"]), json!(["07:00 pm"])] {
             assert!(with(&|d| d["at"] = bad.clone()).unwrap_err().starts_with("at"), "{bad}");
         }
         let nine: Vec<String> = (0..9).map(|h| format!("{h:02}:00")).collect();
@@ -1076,6 +1298,9 @@ mod tests {
         let at = Schedule::At(serde_json::from_value(json!(["07:00"])).unwrap());
         let again = |m: u64| Some(Again::try_from(m).unwrap());
         let minutes = |m: u64| Duration::from_secs(m * 60);
+        // The first run of a program with times of day is at no time of its own: it stays silent.
+        assert!(Trigger::Start.may_sound(&every) && !Trigger::Start.may_sound(&at) && Trigger::Schedule.may_sound(&at));
+        assert!(!Trigger::Preview.may_sound(&every) && !Trigger::Start.attended());
         assert_eq!(next_timer(&every, None, 0), Some((minutes(30), Trigger::Schedule)));
         assert_eq!(next_timer(&every, again(2), 0), Some((minutes(2), Trigger::Again)));
         assert_eq!(next_timer(&every, again(120), 0), Some((minutes(120), Trigger::Again)), "longer than the interval too");
@@ -1087,6 +1312,18 @@ mod tests {
         assert_eq!(next_timer(&at, None, 3), Some((minutes(8), Trigger::Schedule)));
         assert_eq!(next_timer(&at, None, 20), Some((minutes(60), Trigger::Schedule)));
         assert!(Again::try_from(0).is_err() && Again::try_from(1441).is_err());
+    }
+
+    #[test]
+    fn a_list_s_taps_come_back_too() {
+        let scene =
+            Scene::parse(r#"{"cards":[{"widgets":[{"type":"list","items":["One",{"text":"Two","value":"two"}],"action":{"event":"open"}}]}]}"#)
+                .unwrap();
+        assert_eq!(events(&scene), ["open"]);
+        let id = ProgramId::from_name("Menu");
+        let bound = bind(scene, Some(&id));
+        let Some(Action::Tool(tool)) = bound.actions().next() else { panic!() };
+        assert_eq!(Tap::parse(tool), Some(Tap::Event { program: id, event: EventName::try_from("open".to_owned()).unwrap(), args: Default::default() }));
     }
 
     #[test]

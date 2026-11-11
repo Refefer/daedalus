@@ -33,6 +33,52 @@ approved"), and `notify` only shows its line. To try a tap first, the assistant 
 `live_preview` again with `event: {name, args, value}`: the draft runs once more with that as
 `ctx.event`, on the state the round before saved.
 
+The report also says what a script can get wrong without an error: `undefined`, `NaN` or
+`[object Object]` put on the screen, list items with no text or all the same, an `attention`
+of chime or speak with no `notify()` in the script, a countdown with no `again()` on a schedule
+sparser than every minute, a saved state past half its 2 KB, and a tap that left the screen
+exactly as it was.
+
+### Tests
+
+One round shows one run. What a program does over several (notify once and not again, what a
+tap changes, the next day, a reading crossing a threshold) the assistant checks with
+`live_test`: up to 8 steps run the previewed draft in a row on one state, starting empty.
+
+```json
+{"stubs": {"json": {"open-meteo.com": {"current": {"temperature_2m": 5}}}},
+ "steps": [
+  {"time": "20:00", "expect": {"shows": ["5"], "notify": "none"}},
+  {"time": "21:00", "stubs": {"json": {"open-meteo.com": {"current": {"temperature_2m": -1}}}},
+   "expect": {"notify": "chime"}},
+  {"time": "21:10", "stubs": {"json": {"open-meteo.com": {"current": {"temperature_2m": -1}}}},
+   "expect": {"notify": "none"}},
+  {"time": "07:00", "event": {"name": "reset"}, "expect": {"hides": ["Frost"]}}]}
+```
+
+- **A step** has a `time` ("HH:MM"; earlier than the step before is the next day; left out,
+  the same time), `days_later` (up to 60, for "three days on" or "a missed day"), a `trigger`
+  (`schedule`, `start`, `wake` or `again`) or an `event`, which makes it a tap. `ctx` and the
+  script's own `Date` tell the step's time.
+- **A tap must be one the screen offers.** A step with an `event` is checked against the scene
+  of the step before it: a widget there must send that event, with those `args` and a value of
+  that kind. Otherwise the step is reported wrong ("nothing on the screen before this step
+  sends "next""), so a test can't pass on a button the program never drew.
+- **`stubs`** answer for the outside: `json` and `page` by a part of the address (the longest
+  matching key wins), `tool` by name, `ask` and `agent` with one answer each. A step's stubs
+  come before the test's. Without a stub `json`, `page` and `ask` are real (the draft's
+  `fetch_hosts` still apply); `tool` and `agent` fail, so a test never does for real what it
+  only tries.
+- **`expect`** checks only what it names: `shows` and `hides` (parts of the screen's text, any
+  case), `notify` (the most the run did: `none`, `notice`, `chime`, `speak`) and `again` (the
+  minutes asked for; 0 for none).
+- Nothing is shown and nothing sounds: `notify` answers as it would once approved. The report
+  has a line per step (ok or what was wrong, the screen's text, notify, again, the state's
+  size, calls and logs) and the same notes a test round gives.
+
+The test's model, its check and its report are `voice_core::live::testing`; the device runs
+the steps (`live::test`), and the eval harness runs the same ones under node.
+
 "Show the days of the week instead of the dates" (`live_edit`: the assistant gets the saved
 program, changes it, and runs a test round; approving it replaces the program under the same
 name, keeping the tools it was allowed). "What live programs are there?", "pause the recipe card", "run the calendar now", "why does the
@@ -69,10 +115,40 @@ A widget's action can hand the tap back to the program:
 {"type":"button","label":"Next","action":{"event":"next","args":{"step":1}}}
 ```
 
+Several buttons side by side (two to six, equal widths) are one `buttons` widget, each button
+with its own action and, if it likes, a `color` (a tone; `neutral` draws it quiet). Several
+`buttons` widgets under each other make a grid: a keypad, a board.
+
+```json
+{"type":"buttons","buttons":[{"label":"Previous","action":{"event":"prev"}},{"label":"Next","action":{"event":"next"}}]}
+```
+
 The program runs again at once with `ctx.trigger == "tap"` and
-`ctx.event == {name, args, value}`; `value` is a toggle's or slider's new value (a slider sends
-it on release). Event names are 1–32 letters, digits, `_` or `-`; `args` up to 512 bytes. Only a
+`ctx.event == {name, args, value}`; `value` is a toggle's, slider's or stepper's new value (a
+slider sends it on release), the tapped item of a list, or the position of a tapped tile.
+
+A number set exactly (servings, a limit, a score) is a `stepper`, drawn as − 4 +:
+
+```json
+{"type":"stepper","label":"Servings","value":4,"min":1,"max":12,"step":1,"action":{"event":"servings"}}
+```
+
+`tiles` with an action are pads to tap (rooms, days, players); the event's `value` is the
+tile's position from 0. Event names are 1–32 letters, digits, `_` or `-`; `args` up to 512 bytes. Only a
 live program's scene may use `event`: `ui_show` and `ui_update` refuse it.
+
+A list with an action makes each of its items tappable (a chevron marks them), for picking one
+of several things:
+
+```json
+{"type":"list","items":[{"text":"Kitchen","detail":"2 on","value":"kitchen"},{"text":"Hall"}],
+ "action":{"event":"open"}}
+```
+
+The tap's `value` is the item's `value` (a text of up to 64 characters or a number), or its
+position from 0 when it has none (`1` for "Hall" here). With a `{tool}` action the value goes in
+`value_arg`. On a `checkable` list with an action the tap also ticks the box, and the action
+replaces the note the assistant otherwise gets about it.
 
 A `{tool, args, value_arg}` action on a live card calls the tool **under the program's grants**,
 not the assistant's: a tool the program wasn't allowed gives a notice and does nothing, and one
@@ -111,6 +187,11 @@ A program has `every_minutes` (1–1440) **or** `at` (1–8 times of day, `"HH:M
   or after "screen off"), unless it ran in the last 5 minutes.
 - **`again(minutes)`** from the script adds one run.
 - A program stored before schedules grew (only `every_minutes`) loads as it was.
+- **The first run** after approval, a restart or re-enabling has `ctx.trigger == "start"`. For
+  a program with times of day that run is silent: a `notify` shows its line and returns
+  `"shown"`, whatever level was asked, so restarting the device at 3 pm doesn't replay the
+  7 am chime. An interval program's start run may sound as any other.
+- An empty `at` list counts as none given.
 
 ### Attention
 

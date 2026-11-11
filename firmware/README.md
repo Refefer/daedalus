@@ -157,9 +157,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
   uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
   on its schedule: every so many minutes or at times of day, and when the screen wakes if it asked. Its
-  buttons, toggles and sliders can call back into it (`{"event": ...}`), with tools held to what you
+  buttons, toggles, sliders, steppers, list items and tiles can call back into it (`{"event": ...}`), with tools held to what you
   allowed that program, and it can get your attention (`notify`: a line on screen, and a sound or speech
   only if its approval card said so; never at night or during a recording). The test round's result gives the assistant the map of the screen it shows,
+  `live_test` runs the draft through several steps (a time, a reason, stubbed answers, what each must do) without showing or sounding anything,
   and `ui_layout` and the prompt describe the test round while it's up. See `docs/live-programs.md` (`src/live/`, `components/w7c_js`).
 - **Quick checks** (Settings → Assistant → Quick checks: a language model, else the chat model):
   quick yes/no checks and structured answers (the follow-up check, page screening). List the
@@ -193,8 +194,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
   and labels, tiles, agendas, gauges, chips, countdowns, QR codes, buttons; see
   `../crates/w7c-ui/README.md`). Cards sit on a grid of 4 columns × 6 rows a screen (more rows
   scroll): each has a `span` and `rows`, and a `col`/`row`, or the first free spot that fits.
-  A card whose widgets don't fit its rows, an overlap or a card past the grid is refused, saying
-  what it needs (`voice_core::scene::layout`); with `assistant.auto_place_cards` on, the
+  The assistant only says which slots a card covers; the device works out the pixels, and a card
+  whose widgets need more rows than it was given is made taller, the cards beside it staying
+  level and the ones below moving down. An overlap or a card past the grid is refused
+  (`voice_core::scene::layout`); with `assistant.auto_place_cards` on, the
   assistant gives only sizes and the device places cards in order. The tool's reply has the map
   of the grid (a letter per card, sizes, free slots) and notes what the device changed (custom
   colours shown as tones, chart labels thinned, empty rows); `ui_layout` gives the same map for

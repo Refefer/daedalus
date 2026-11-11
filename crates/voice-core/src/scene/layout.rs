@@ -3,9 +3,10 @@
 //! `row` the agent gives or the first free spot that fits.
 //!
 //! Every widget's height is worked out here, from the same sizes `canvas.slint` draws with (the
-//! UI then draws each widget at exactly that height), so a card whose widgets don't fit its rows
-//! is refused before anything is drawn. Charts and the clock grow to fill what's left of their
-//! card. The simulator's tests check these heights against Slint's own layout.
+//! UI then draws each widget at exactly that height). The agent's rows are the arrangement, not
+//! a measurement: a card whose widgets need more rows than it was given is made taller, and
+//! the rows it covers take everything beside and below them along ([`Layout::grown`]). Charts
+//! and the clock grow to fill what's left of their card. The simulator's tests check these heights against Slint's own layout.
 
 use super::{COLUMNS, Card, Chart, Chip, ListItem, TextSize, Widget, small_text_width};
 
@@ -72,7 +73,11 @@ const QR_GAP: u32 = 8;
 const BUTTON: u32 = 48;
 const TOGGLE: u32 = 44;
 const SLIDER: u32 = 48;
+/// A stepper: its label and value on one line, between the − and + buttons' height.
+const STEPPER: u32 = 48;
 const TILE_GAP: u32 = 4;
+/// Above and below a tile that can be tapped (it's drawn as a pad).
+pub const TILE_PAD: u32 = 6;
 pub const TILES_GAP: f32 = 8.0;
 const AGENDA_GAP: u32 = 10;
 const GAUGE_GAP: u32 = 4;
@@ -202,6 +207,17 @@ pub fn stat_size(value: &str, unit: Option<&str>, trend: bool, width: u32) -> f3
             <= width as f32
     };
     STAT_SIZES.into_iter().find(|&s| fits(s)).unwrap_or(18.0)
+}
+
+/// Between the buttons of a row, and a button's padding left and right there.
+pub const BAR_GAP: u32 = 8;
+pub const BAR_PADDING: u32 = 10;
+
+/// Whether `label` fits its button in a row of `n` across `width` (bold body text).
+pub fn bar_label_fits(label: &str, n: usize, width: u32) -> bool {
+    let n = n.max(1) as u32;
+    let button = (width.saturating_sub(BAR_GAP * (n - 1))) / n;
+    label.chars().count() as f32 * BODY * 0.6 <= button.saturating_sub(2 * BAR_PADDING) as f32
 }
 
 /// Each tile's width in a row of `n` across `width`.
@@ -346,11 +362,13 @@ fn need(widget: &Widget, span: u8) -> Need {
         Widget::Qr { label: l, .. } => {
             QR_BOX + l.as_deref().filter(|l| !l.is_empty()).map_or(0, |l| QR_GAP + text_height(l, SMALL, width))
         }
-        Widget::Button { .. } => BUTTON,
+        Widget::Button { .. } | Widget::Buttons { .. } => BUTTON,
         // The label is one line (elided).
         Widget::Toggle { .. } => TOGGLE,
         Widget::Slider { .. } => line_height(SMALL) + SLIDER,
-        Widget::Tiles { tiles, .. } => {
+        Widget::Stepper { .. } => STEPPER,
+        Widget::Tiles { tiles, action, .. } => {
+            let pad = if action.is_some() { 2 * TILE_PAD } else { 0 };
             let tile = tile_width(tiles.len(), width);
             let widest = tiles.iter().filter_map(|t| t.value.as_deref()).max_by_key(|v| v.chars().count()).unwrap_or("");
             let value = line_height(figure_size(widest, tile - 4.0));
@@ -364,6 +382,7 @@ fn need(widget: &Widget, span: u8) -> Need {
                 })
                 .max()
                 .unwrap_or(0)
+                + pad
         }
         Widget::Agenda { events, .. } => {
             let each: u32 = events
@@ -414,8 +433,10 @@ pub fn describe(widget: &Widget) -> String {
         Widget::Icon { label, .. } => quoted("icon", label.as_deref()),
         Widget::Qr { label, .. } => quoted("qr", label.as_deref()),
         Widget::Button { label, .. } => quoted("button", Some(label)),
+        Widget::Buttons { buttons, .. } => format!("buttons ({})", buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>().join(", ")),
         Widget::Toggle { label, .. } => quoted("toggle", Some(label)),
         Widget::Slider { label, .. } => quoted("slider", Some(label)),
+        Widget::Stepper { label, .. } => quoted("stepper", Some(label)),
         Widget::Tiles { tiles, .. } => format!("tiles ({})", tiles.len()),
         Widget::Agenda { events, .. } => format!("agenda ({} events)", events.len()),
         Widget::Gauge { label, .. } => quoted("gauge", label.as_deref()),
@@ -460,12 +481,22 @@ impl CardBox {
     }
 }
 
+/// A card whose widgets needed more rows than it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grown {
+    pub card: usize,
+    pub given: u8,
+    pub needs: u8,
+}
+
 /// Every card's slot and widget heights, in the scene's card order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     pub cards: Vec<CardBox>,
     /// Rows of the grid in use (the deepest card's last row).
     pub rows: u8,
+    /// The cards made taller than their given rows, in card order.
+    pub grown: Vec<Grown>,
 }
 
 fn titled(card: &Card) -> bool {
@@ -509,9 +540,8 @@ fn fit(card: &Card, span: u8, rows: u8, fill: bool) -> Result<(Vec<WidgetBox>, u
     Ok((boxes, used))
 }
 
-/// Why a card's widgets don't fit: what each needs.
-fn too_short(cards: &[Card], i: usize, span: u8, rows: u8, (need_px, have_px): (u32, u32)) -> String {
-    let card = &cards[i];
+/// What a card's widgets need, for a note: `stat "Now" 86 px, button "Reset" 48 px`.
+pub fn needs_text(card: &Card, span: u8) -> String {
     let parts: Vec<String> = card
         .widgets
         .iter()
@@ -520,17 +550,7 @@ fn too_short(cards: &[Card], i: usize, span: u8, rows: u8, (need_px, have_px): (
             n => format!("{} at least {} px", describe(w), n.min()),
         })
         .collect();
-    let rows_needed = rows_for(need_px, titled(card));
-    let fix = match rows_needed {
-        Some(r) => format!("give it rows: {r}"),
-        None => "split it into two cards".to_owned(),
-    };
-    format!(
-        "{}: its widgets need {need_px} px ({}, {SPACING} px between widgets), but rows: {rows} leaves {have_px} px. To fix: {fix}, \
-         use a wider span, or move a widget to another card",
-        card_name(cards, i),
-        parts.join(", ")
-    )
+    parts.join(", ")
 }
 
 /// The slots `card` covers would be free in `grid` (`grid[row][col]`, 0-based).
@@ -581,48 +601,54 @@ pub fn free_text(grid: &[[Option<usize>; COLUMNS as usize]], through: u8) -> Str
     if parts.is_empty() { "none".to_owned() } else { parts.join("; ") }
 }
 
-/// Lays `cards` out: heights first (refusing a card its widgets don't fit), then the cards with
-/// a position, then the rest in order, each at the first free spot that fits.
+/// Lays `cards` out. Heights first: the rows each card's widgets need at the least. Then the
+/// cards with a position, as the arrangement they draw: each row of it is as many rows of the
+/// grid as its cards need, so a card given too few makes its rows deeper and what's beside it
+/// stays level with it. Then the rest in order, each at the first free spot that fits.
 pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
     let mut boxes: Vec<Option<CardBox>> = vec![None; cards.len()];
-    let mut sized: Vec<(u8, u8, Vec<WidgetBox>, u32)> = Vec::new();
+    // Each card's span, the rows it was given (or its widgets would like), and the fewest that hold them.
+    let mut sized: Vec<(u8, u8, u8)> = Vec::new();
+    let mut grown = Vec::new();
     for (i, card) in cards.iter().enumerate() {
         let span = card.span.get();
-        let rows = match card.rows {
+        let spacing = SPACING * (card.widgets.len() as u32).saturating_sub(1);
+        let too_much = |px: u32| format!("{}: its widgets need {px} px, more than {MAX_ROWS} rows; split it into two cards", card_name(cards, i));
+        let least = spacing + card.widgets.iter().map(|w| need(w, span).min()).sum::<u32>();
+        let needs = rows_for(least, titled(card)).ok_or_else(|| too_much(least))?;
+        let given = match card.rows {
             Some(rows) => rows.get(),
             None => {
-                let preferred = SPACING * (card.widgets.len() as u32).saturating_sub(1)
-                    + card.widgets.iter().map(|w| need(w, span).preferred()).sum::<u32>();
-                rows_for(preferred, titled(card)).ok_or_else(|| {
-                    format!(
-                        "{}: its widgets need {preferred} px, more than {MAX_ROWS} rows; split it into two cards",
-                        card_name(cards, i)
-                    )
-                })?
+                let preferred = spacing + card.widgets.iter().map(|w| need(w, span).preferred()).sum::<u32>();
+                let fits = rows_for(preferred, titled(card)).ok_or_else(|| too_much(preferred))?;
+                // Placed above another card, it's drawn down to that one (and grows from there).
+                let below = match (card.col, card.row) {
+                    (Some(col), Some(row)) => cards
+                        .iter()
+                        .filter_map(|other| Some((other.col?.get(), other.row?.get(), other.span.get())))
+                        .filter(|&(c, r, s)| r > row.get() && c < col.get() + span && col.get() < c + s)
+                        .map(|(_, r, _)| r - row.get())
+                        .min(),
+                    _ => None,
+                };
+                below.map_or(fits, |gap| fits.min(gap))
             }
         };
-        let (widgets, used) = fit(card, span, rows, card.rows.is_some()).map_err(|short| too_short(cards, i, span, rows, short))?;
-        sized.push((span, rows, widgets, used));
+        // Only a card given its rows is reported as made taller.
+        if needs > given && card.rows.is_some() {
+            grown.push(Grown { card: i, given, needs });
+        }
+        sized.push((span, given, needs));
     }
 
-    let mut grid = vec![[None; COLUMNS as usize]; usize::from(MAX_ROWS)];
-    let mut place = |i: usize, col: u8, row: u8, grid: &mut Vec<[Option<usize>; COLUMNS as usize]>| {
-        let (span, rows, widgets, used) = sized[i].clone();
-        for r in row..row + rows {
-            for c in col..col + span {
-                grid[usize::from(r - 1)][usize::from(c - 1)] = Some(i);
-            }
-        }
-        boxes[i] = Some(CardBox { card: i, col, row, span, rows, used, widgets });
-    };
+    // The arrangement as drawn: the cards with a position, which can't overlap.
+    let mut drawn = vec![[None; COLUMNS as usize]; usize::from(MAX_ROWS)];
     let deepest = |grid: &[[Option<usize>; COLUMNS as usize]]| {
         grid.iter().rposition(|r| r.iter().any(Option::is_some)).map_or(0, |r| r as u8 + 1)
     };
-
-    // Cards with a position first.
     for (i, card) in cards.iter().enumerate() {
         let (Some(col), Some(row)) = (card.col, card.row) else { continue };
-        let (span, rows) = (sized[i].0, sized[i].1);
+        let (span, rows, _) = sized[i];
         let (col, row) = (col.get(), row.get());
         if col + span - 1 > COLUMNS {
             return Err(format!("{}: col {col} with span {span} runs past column {COLUMNS}", card_name(cards, i)));
@@ -630,16 +656,65 @@ pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
         if row + rows - 1 > MAX_ROWS {
             return Err(format!("{}: row {row} with rows {rows} runs past row {MAX_ROWS}", card_name(cards, i)));
         }
-        if let Err(other) = free_at(&grid, col, row, span, rows) {
-            let through = deepest(&grid).max(SCREEN_ROWS);
+        if let Err(other) = free_at(&drawn, col, row, span, rows) {
+            let through = deepest(&drawn).max(SCREEN_ROWS);
             return Err(format!(
                 "{} overlaps {} (col {col}, row {row}, span {span} × rows {rows}); free: {}",
                 card_name(cards, i),
                 card_name(cards, other),
-                free_text(&grid, through)
+                free_text(&drawn, through)
             ));
         }
-        place(i, col, row, &mut grid);
+        for r in row..row + rows {
+            for c in col..col + span {
+                drawn[usize::from(r - 1)][usize::from(c - 1)] = Some(i);
+            }
+        }
+    }
+
+    // How many rows of the grid each drawn row takes: one, or more where a card needs them
+    // (the cards drawn shortest first, each deepening its shallowest row, the lowest of equals).
+    let mut depth = vec![1u8; usize::from(deepest(&drawn))];
+    let mut placed: Vec<usize> = (0..cards.len()).filter(|&i| cards[i].col.is_some() && cards[i].row.is_some()).collect();
+    placed.sort_by_key(|&i| sized[i].1);
+    for &i in &placed {
+        let (_, rows, needs) = sized[i];
+        let top = usize::from(cards[i].row.expect("placed").get() - 1);
+        let covers = top..top + usize::from(rows);
+        while depth[covers.clone()].iter().map(|&d| u32::from(d)).sum::<u32>() < u32::from(needs) {
+            let shallowest = covers.clone().rev().min_by_key(|&t| depth[t]).expect("a card covers a row");
+            depth[shallowest] += 1;
+        }
+    }
+    // The grid row a drawn row starts at (rows below the arrangement move down with it).
+    let grid_row = |row: u8| -> u32 {
+        let above = usize::from(row - 1);
+        1 + depth.iter().take(above).map(|&d| u32::from(d)).sum::<u32>() + above.saturating_sub(depth.len()) as u32
+    };
+
+    let mut grid = vec![[None; COLUMNS as usize]; usize::from(MAX_ROWS)];
+    let mut place = |i: usize, col: u8, row: u8, rows: u8, grid: &mut Vec<[Option<usize>; COLUMNS as usize]>| {
+        let span = sized[i].0;
+        for r in row..row + rows {
+            for c in col..col + span {
+                grid[usize::from(r - 1)][usize::from(c - 1)] = Some(i);
+            }
+        }
+        // The rows hold at least what the widgets need, so they fit.
+        let (widgets, used) = fit(&cards[i], span, rows, cards[i].rows.is_some()).expect("the rows hold the widgets");
+        boxes[i] = Some(CardBox { card: i, col, row, span, rows, used, widgets });
+    };
+    for &i in &placed {
+        let (col, row) = (cards[i].col.expect("placed").get(), cards[i].row.expect("placed").get());
+        let (top, bottom) = (grid_row(row), grid_row(row + sized[i].1));
+        if bottom - 1 > u32::from(MAX_ROWS) {
+            return Err(format!(
+                "{}: with every card as tall as its widgets need, it would end at row {}, past row {MAX_ROWS}; put less in the cards or use fewer",
+                card_name(cards, i),
+                bottom - 1
+            ));
+        }
+        place(i, col, top as u8, (bottom - top) as u8, &mut grid);
     }
 
     // The rest in order: the first free spot (in the given column or row, if one is).
@@ -647,9 +722,10 @@ pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
         if card.col.is_some() && card.row.is_some() {
             continue;
         }
-        let (span, rows) = (sized[i].0, sized[i].1);
+        let (span, rows) = (sized[i].0, sized[i].1.max(sized[i].2));
+        let want_row = card.row.map(|row| grid_row(row.get()));
         let spot = (1..=MAX_ROWS + 1 - rows)
-            .filter(|&r| card.row.is_none_or(|want| want.get() == r))
+            .filter(|&r| want_row.is_none_or(|want| want == u32::from(r)))
             .flat_map(|r| (1..=COLUMNS + 1 - span).map(move |c| (c, r)))
             .filter(|&(c, _)| card.col.is_none_or(|want| want.get() == c))
             .find(|&(c, r)| free_at(&grid, c, r, span, rows).is_ok());
@@ -663,7 +739,7 @@ pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
                 free_text(&grid, deepest(&grid).max(SCREEN_ROWS))
             ));
         };
-        place(i, col, row, &mut grid);
+        place(i, col, row, rows, &mut grid);
     }
 
     let chart_pixels: u32 = boxes
@@ -678,7 +754,7 @@ pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
         ));
     }
     let rows = deepest(&grid);
-    Ok(Layout { cards: boxes.into_iter().map(|b| b.expect("every card was placed")).collect(), rows })
+    Ok(Layout { cards: boxes.into_iter().map(|b| b.expect("every card was placed")).collect(), rows, grown })
 }
 
 impl Layout {
@@ -743,7 +819,11 @@ pub fn map(cards: &[Card], layout: &Layout) -> String {
             b.row,
             b.span,
             b.rows,
-            if card.rows.is_some() { "rows given" } else { "rows to fit" },
+            match card.rows {
+                Some(given) if given.get() < b.rows => format!("{} given, made taller to fit", given.get()),
+                Some(_) => "rows given".to_owned(),
+                None => "rows to fit".to_owned(),
+            },
             b.used,
             widgets.join(", ")
         ));
@@ -824,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn charts_fill_their_card_and_a_short_card_is_refused() {
+    fn charts_fill_their_card_and_a_short_card_is_made_taller() {
         // Two charts stacked full width on one screen, as two cards of three rows.
         let chart = r#"{"type":"chart","label":"Highs","points":[63,65,71],"labels":["Mon","Tue","Wed"]}"#;
         let cards = vec![card(&format!(r#"{{"rows":3,"title":"A","widgets":[{chart}]}}"#)), card(&format!(r#"{{"rows":3,"widgets":[{chart}]}}"#))];
@@ -833,11 +913,48 @@ mod tests {
         assert_eq!(layout.cards[0].widgets[0].plot, Some(174 - 24 - 31 - 45));
         assert_eq!(layout.cards[1].widgets[0].plot, Some(174 - 24 - 45));
         assert_eq!((layout.cards[1].col, layout.cards[1].row), (1, 4));
-        // Two charts in one two-row card don't fit.
+        // Two charts in one two-row card don't fit: it takes the five rows they need.
         let cramped = vec![card(&format!(r#"{{"rows":2,"title":"Both","widgets":[{chart},{chart}]}}"#))];
-        let e = lay_out(&cramped).unwrap_err();
-        assert!(e.starts_with("cards[0] (\"Both\"): its widgets need 198 px"), "{e}");
-        assert!(e.contains("give it rows: 5"), "{e}");
+        let layout = lay_out(&cramped).unwrap();
+        assert_eq!(layout.cards[0].rows, 5);
+        assert_eq!(layout.grown, [Grown { card: 0, given: 2, needs: 5 }]);
+    }
+
+    #[test]
+    fn a_card_made_taller_takes_its_rows_and_what_is_below_along() {
+        let stat = r#"{"type":"stat","label":"A","value":1}"#;
+        let button = r#"{"type":"button","label":"Go","action":{"say":"go"}}"#;
+        // A stat over two buttons side by side, a chart beside them: the buttons were drawn one row deep.
+        let cards: Vec<Card> = [
+            format!(r#"{{"span":2,"rows":2,"col":1,"row":1,"widgets":[{stat}]}}"#),
+            format!(r#"{{"span":1,"rows":1,"col":1,"row":3,"widgets":[{button}]}}"#),
+            format!(r#"{{"span":1,"rows":1,"col":2,"row":3,"widgets":[{button}]}}"#),
+            format!(r#"{{"span":2,"rows":3,"col":3,"row":1,"widgets":[{{"type":"chart","points":[1,2]}}]}}"#),
+            format!(r#"{{"span":4,"rows":2,"col":1,"row":4,"widgets":[{stat}]}}"#),
+            format!(r#"{{"span":4,"rows":2,"widgets":[{stat}]}}"#),
+        ]
+        .iter()
+        .map(|c| card(c))
+        .collect();
+        let layout = lay_out(&cards).unwrap();
+        let at: Vec<(u8, u8, u8)> = layout.cards.iter().map(|b| (b.col, b.row, b.rows)).collect();
+        // The third drawn row is two deep: the chart beside it stays level, the cards below move down.
+        assert_eq!(at, [(1, 1, 2), (1, 3, 2), (2, 3, 2), (3, 1, 4), (1, 5, 2), (1, 7, 2)]);
+        assert_eq!(layout.grown.len(), 2);
+        assert_eq!(layout.rows, 8);
+        // Cards placed without rows reach down to the next card, and push it down if they need more.
+        let stacked: Vec<Card> = [
+            format!(r#"{{"span":2,"col":3,"row":1,"widgets":[{{"type":"gauge","label":"T","value":1}}]}}"#),
+            format!(r#"{{"span":2,"col":3,"row":4,"widgets":[{stat}]}}"#),
+        ]
+        .iter()
+        .map(|c| card(c))
+        .collect();
+        let layout = lay_out(&stacked).unwrap();
+        assert_eq!(layout.cards.iter().map(|b| (b.row, b.rows)).collect::<Vec<_>>(), [(1, 4), (5, 2)]);
+        assert!(layout.grown.is_empty());
+        // A card that fits is left alone, and so is the arrangement.
+        assert!(lay_out(&cards[..1]).unwrap().grown.is_empty());
     }
 
     #[test]
