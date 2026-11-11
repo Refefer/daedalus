@@ -250,7 +250,7 @@ pub fn layout_guide(placing: Placing) -> String {
          The device works out the pixels. You don't measure widgets: rows says how the cards sit against each other (this one \
          twice as tall as that, these two level), and a card whose widgets need more rows than you gave is made taller, the \
          cards beside it staying level with it and the ones below moving down. Leave rows out to make a card as tall as its \
-         widgets need. Charts and the clock fill whatever card they are given. The ui_show result maps where every card went, \
+         widgets need (side by side, such cards end level). Charts and the clock fill whatever card they are given. The ui_show result maps where every card went, \
          says which were made taller and whether the scene now scrolls, and which slots are free; ui_layout shows the same for \
          what's on screen now. If a scene should fit one screen and came out deeper, show it again with less in the cards that \
          grew (fewer items, no title). At most {MAX_CARDS} cards and {MAX_WIDGETS} widgets.\n\

@@ -7,7 +7,7 @@ use voice_core::display_text::sanitize;
 use voice_core::scene::layout::{self, WidgetBox};
 use voice_core::scene::{
     Align, Chart, Color, EventState, IconName, ListItem, Resolved, Scene, Table, TableLayout, TextSize, Tone, Trend, Widget,
-    content_width, is_numeric, small_text_width,
+    content_width, small_text_width,
 };
 
 use crate::chart::{self, Palette};
@@ -481,16 +481,7 @@ fn table_data(table: &Table, width: u32, style: &Style) -> TableData {
     let colors = table.cell_colors();
     let widths = table.column_widths(width);
     let (header_height, row_heights) = layout::table_heights(table, width);
-    let aligns: Vec<Align> = columns
-        .iter()
-        .enumerate()
-        .map(|(c, (_, align))| {
-            align.unwrap_or_else(|| {
-                let figures = rows.iter().filter(|r| is_numeric(r[c])).count();
-                if figures * 2 > rows.len() { Align::End } else { Align::Start }
-            })
-        })
-        .collect();
+    let aligns = table.aligns();
     TableData {
         columns: model(
             columns

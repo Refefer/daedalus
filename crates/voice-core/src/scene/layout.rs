@@ -604,9 +604,21 @@ pub fn free_text(grid: &[[Option<usize>; COLUMNS as usize]], through: u8) -> Str
 /// Lays `cards` out. Heights first: the rows each card's widgets need at the least. Then the
 /// cards with a position, as the arrangement they draw: each row of it is as many rows of the
 /// grid as its cards need, so a card given too few makes its rows deeper and what's beside it
-/// stays level with it. Then the rest in order, each at the first free spot that fits.
+/// stays level with it; cards that start on the same row and fit their widgets end level too,
+/// and a row between cards that no card is drawn on takes no room. Then the rest in order, each at the first free
+/// spot that fits.
 pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
     let mut boxes: Vec<Option<CardBox>> = vec![None; cards.len()];
+    // The rows from a placed card's top to the nearest placed card under it.
+    let gap_below = |card: &Card| -> Option<u8> {
+        let (col, row, span) = (card.col?.get(), card.row?.get(), card.span.get());
+        cards
+            .iter()
+            .filter_map(|other| Some((other.col?.get(), other.row?.get(), other.span.get())))
+            .filter(|&(c, r, s)| r > row && c < col + span && col < c + s)
+            .map(|(_, r, _)| r - row)
+            .min()
+    };
     // Each card's span, the rows it was given (or its widgets would like), and the fewest that hold them.
     let mut sized: Vec<(u8, u8, u8)> = Vec::new();
     let mut grown = Vec::new();
@@ -622,16 +634,7 @@ pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
                 let preferred = spacing + card.widgets.iter().map(|w| need(w, span).preferred()).sum::<u32>();
                 let fits = rows_for(preferred, titled(card)).ok_or_else(|| too_much(preferred))?;
                 // Placed above another card, it's drawn down to that one (and grows from there).
-                let below = match (card.col, card.row) {
-                    (Some(col), Some(row)) => cards
-                        .iter()
-                        .filter_map(|other| Some((other.col?.get(), other.row?.get(), other.span.get())))
-                        .filter(|&(c, r, s)| r > row.get() && c < col.get() + span && col.get() < c + s)
-                        .map(|(_, r, _)| r - row.get())
-                        .min(),
-                    _ => None,
-                };
-                below.map_or(fits, |gap| fits.min(gap))
+                gap_below(card).map_or(fits, |gap| fits.min(gap))
             }
         };
         // Only a card given its rows is reported as made taller.
@@ -639,6 +642,20 @@ pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
             grown.push(Grown { card: i, given, needs });
         }
         sized.push((span, given, needs));
+    }
+    // Cards that fit their widgets and start on the same row end level: each is drawn as deep as
+    // the deepest of them, as far as the card under it allows.
+    for (i, card) in cards.iter().enumerate() {
+        let (None, Some(_), Some(row)) = (card.rows, card.col, card.row) else { continue };
+        let deepest = cards
+            .iter()
+            .zip(&sized)
+            .filter(|(other, _)| other.col.is_some() && other.row == Some(row))
+            .map(|(_, &(_, rows, _))| rows)
+            .max()
+            .unwrap_or(sized[i].1);
+        let room = gap_below(card).unwrap_or(MAX_ROWS).min(MAX_ROWS + 1 - row.get().min(MAX_ROWS));
+        sized[i].1 = sized[i].1.max(deepest.min(room));
     }
 
     // The arrangement as drawn: the cards with a position, which can't overlap.
@@ -674,7 +691,13 @@ pub fn lay_out(cards: &[Card]) -> Result<Layout, String> {
 
     // How many rows of the grid each drawn row takes: one, or more where a card needs them
     // (the cards drawn shortest first, each deepening its shallowest row, the lowest of equals).
-    let mut depth = vec![1u8; usize::from(deepest(&drawn))];
+    // A row between cards that no card is drawn on takes none.
+    let first = drawn.iter().position(|r| r.iter().any(Option::is_some)).unwrap_or(0);
+    let mut depth: Vec<u8> = drawn[..usize::from(deepest(&drawn))]
+        .iter()
+        .enumerate()
+        .map(|(r, row)| u8::from(r < first || row.iter().any(Option::is_some)))
+        .collect();
     let mut placed: Vec<usize> = (0..cards.len()).filter(|&i| cards[i].col.is_some() && cards[i].row.is_some()).collect();
     placed.sort_by_key(|&i| sized[i].1);
     for &i in &placed {
@@ -1031,6 +1054,25 @@ mod tests {
              B = cards[1]: col 3, row 1, span 2 × rows 3 (rows given); widgets use 150 of 150 px: chart \"Rain\" (plot 127 px)\n\
              Free: cols 3–4, row 4; cols 1–4, rows 5–6"
         );
+    }
+
+    #[test]
+    fn cards_side_by_side_end_level_and_empty_rows_close_up() {
+        let lines = |n: usize| (0..n).map(|i| format!(r#"{{"type":"text","text":"line {i}"}}"#)).collect::<Vec<_>>().join(",");
+        let at = |col: u8, row: u8, n: usize| card(&format!(r#"{{"span":2,"col":{col},"row":{row},"widgets":[{}]}}"#, lines(n)));
+        // Two pairs that fit their widgets, the second pair drawn well below the first.
+        let layout = lay_out(&[at(1, 1, 6), at(3, 1, 3), at(1, 14, 2), at(3, 14, 5)]).unwrap();
+        let slots: Vec<(u8, u8)> = layout.cards.iter().map(|b| (b.row, b.rows)).collect();
+        let (top, low) = (slots[0].1, slots[3].1);
+        assert!(top > lay_out(&[at(3, 1, 3)]).unwrap().cards[0].rows, "the first card is the deeper of its pair");
+        assert_eq!(slots, [(1, top), (1, top), (1 + top, low), (1 + top, low)]);
+        assert_eq!(layout.free(), "none");
+        // A card under the shorter one stops it there; rows above the first card stay.
+        let layout = lay_out(&[at(1, 2, 6), at(3, 2, 1), at(3, 3, 1)]).unwrap();
+        assert_eq!(layout.cards.iter().map(|b| (b.row, b.rows)).collect::<Vec<_>>()[1..], [(2, 1), (3, 1)]);
+        // Rows that were given are kept.
+        let given = card(&format!(r#"{{"span":2,"rows":2,"col":3,"row":1,"widgets":[{}]}}"#, lines(1)));
+        assert_eq!(lay_out(&[at(1, 1, 6), given]).unwrap().cards[1].rows, 2);
     }
 
     #[test]

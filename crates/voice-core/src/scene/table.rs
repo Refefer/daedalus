@@ -172,19 +172,39 @@ impl Table {
         self.cell_colors().into_iter().flatten().flatten().collect()
     }
 
+    /// Each column's alignment: as given, or to the end when most of its cells are figures.
+    pub fn aligns(&self) -> Vec<Align> {
+        let (columns, rows) = self.grid();
+        columns
+            .iter()
+            .enumerate()
+            .map(|(c, (_, align))| {
+                align.unwrap_or_else(|| {
+                    let figures = rows.iter().filter(|r| is_numeric(r[c])).count();
+                    if figures * 2 > rows.len() { Align::End } else { Align::Start }
+                })
+            })
+            .collect()
+    }
+
     /// Column widths that fill a card `content_width` wide, each column as wide as its longest
-    /// cell needs (shrunk evenly when they don't all fit, and the cells wrap).
+    /// cell needs (shrunk evenly when they don't all fit, and the cells wrap). Room left over
+    /// goes to the columns of text, so columns of figures sit together at the far side and
+    /// tables with the same columns line up from card to card.
     pub fn column_widths(&self, content_width: u32) -> Vec<f32> {
         let (columns, rows) = self.grid();
         let n = columns.len();
-        let available = (content_width as f32 - 2.0 * TABLE_PADDING - TABLE_GAP * (n as f32 - 1.0)).max(n as f32 * MIN_COLUMN);
+        let aligns = self.aligns();
+        // Only striped rows are inset: plain ones start level with the card's title and text.
+        let padding = if self.striped { TABLE_PADDING } else { 0.0 };
+        let available = (content_width as f32 - 2.0 * padding - TABLE_GAP * (n as f32 - 1.0)).max(n as f32 * MIN_COLUMN);
         let cells = |c: usize| rows.iter().map(move |r| r[c]).chain([columns[c].0]);
         let ems = |chars: usize| (chars as f32 * 18.0 * 0.55).max(MIN_COLUMN);
         let needs: Vec<f32> = (0..n).map(|c| ems(cells(c).map(|t| t.chars().count()).max().unwrap_or(0))).collect();
         let words: Vec<f32> = (0..n)
             .map(|c| ems(cells(c).flat_map(str::split_whitespace).map(|w| w.chars().count()).max().unwrap_or(0)))
             .collect();
-        fit_columns(&needs, &words, available)
+        fit_columns(&needs, &words, &aligns, available)
     }
 
     /// The grid has a header row (some column has a label).
@@ -203,12 +223,16 @@ impl Table {
 }
 
 /// Widths for columns needing `needs` that fill `available` exactly: extra space is shared in
-/// proportion to need; a shortfall comes out of the widest columns first, but no column goes
-/// below its longest word (`words`) while another can give way, so cells wrap between words.
-fn fit_columns(needs: &[f32], words: &[f32], available: f32) -> Vec<f32> {
+/// proportion to need among the columns of text (those `aligns` starts; among them all when
+/// none is); a
+/// shortfall comes out of the widest columns first, but no column goes below its longest word
+/// (`words`) while another can give way, so cells wrap between words.
+fn fit_columns(needs: &[f32], words: &[f32], aligns: &[Align], available: f32) -> Vec<f32> {
     let total: f32 = needs.iter().sum();
     let mut widths: Vec<f32> = if total <= available {
-        needs.iter().map(|n| n + (available - total) * n / total).collect()
+        let grows = |c: usize| aligns[c] == Align::Start || !aligns.contains(&Align::Start);
+        let growing: f32 = needs.iter().enumerate().filter(|&(c, _)| grows(c)).map(|(_, n)| n).sum();
+        needs.iter().enumerate().map(|(c, n)| if grows(c) { n + (available - total) * n / growing } else { *n }).collect()
     } else {
         // Cap every column at the same width, the largest cap that fits.
         let mut sorted = needs.to_vec();
@@ -246,10 +270,16 @@ fn fit_columns(needs: &[f32], words: &[f32], available: f32) -> Vec<f32> {
     widths
 }
 
-/// Looks like a figure ("12", "-3.5", "$4.20", "75%", "63°"), so it aligns to the end.
+/// Looks like a figure ("12", "-3.5", "$4.20", "75%", "63°") or figures with a dash between
+/// (a record "6-0", a score "21–17"), so it aligns to the end.
 pub fn is_numeric(cell: &str) -> bool {
-    let core = cell.trim().trim_start_matches(['$', '€', '£', '+', '-', '−']).trim_end_matches(['%', '°', 'F', 'C', 'k', 'K', 'M']);
-    !core.is_empty() && core.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',')) && core.chars().any(|c| c.is_ascii_digit())
+    let figure = |part: &str| {
+        let core = part.trim().trim_start_matches(['$', '€', '£', '+', '-', '−']).trim_end_matches(['%', '°', 'F', 'C', 'k', 'K', 'M']);
+        !core.is_empty() && core.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',')) && core.chars().any(|c| c.is_ascii_digit())
+    };
+    let cell = cell.trim();
+    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    figure(cell) || (cell.contains(['-', '–']) && cell.split(['-', '–']).all(digits))
 }
 
 #[cfg(test)]
@@ -263,23 +293,35 @@ mod tests {
     #[test]
     fn columns_fill_the_card() {
         for (needs, available) in [(vec![40.0, 100.0, 60.0], 400.0), (vec![300.0, 300.0, 50.0], 400.0), (vec![50.0], 120.0)] {
-            let widths = fit_columns(&needs, &vec![MIN_COLUMN; needs.len()], available);
+            let widths = fit_columns(&needs, &vec![MIN_COLUMN; needs.len()], &vec![Align::Start; needs.len()], available);
             let sum: f32 = widths.iter().sum();
             assert!((sum - available.floor()).abs() <= 1.0, "{widths:?} for {available}");
         }
-        let widths = fit_columns(&[300.0, 300.0, 50.0], &[MIN_COLUMN; 3], 400.0);
+        let widths = fit_columns(&[300.0, 300.0, 50.0], &[MIN_COLUMN; 3], &[Align::Start; 3], 400.0);
         assert_eq!(widths[2], 50.0, "the narrow column keeps its width");
         assert_eq!(widths[0], widths[1]);
     }
 
     #[test]
+    fn spare_room_goes_to_the_text_columns() {
+        assert_eq!(fit_columns(&[100.0, 40.0, 40.0], &[MIN_COLUMN; 3], &[Align::Start, Align::End, Align::End], 400.0), [320.0, 40.0, 40.0]);
+        assert_eq!(fit_columns(&[40.0, 40.0], &[MIN_COLUMN; 2], &[Align::End; 2], 400.0), [200.0, 200.0]);
+        // Two standings with different names: the records are as wide in both, and at the end.
+        let table = |team: &str| parse(&format!(r#"{{"columns":[{{"label":"Team"}},{{"label":"Conf"}},{{"label":"Ovr"}}],"rows":[["{team}","6-0","9-0"],["Iowa","4-2","7-2"]]}}"#)).unwrap();
+        let (a, b) = (table("Northwestern"), table("West Virginia Mountaineers"));
+        assert_eq!(a.aligns(), [Align::Start, Align::End, Align::End]);
+        assert_eq!(a.column_widths(357)[1..], b.column_widths(357)[1..]);
+        assert_eq!(a.column_widths(357), b.column_widths(357));
+    }
+
+    #[test]
     fn a_squeezed_column_keeps_its_longest_word() {
         // Three long columns; the first's longest word needs 200.
-        let widths = fit_columns(&[400.0, 400.0, 400.0], &[200.0, 60.0, 60.0], 450.0);
+        let widths = fit_columns(&[400.0, 400.0, 400.0], &[200.0, 60.0, 60.0], &[Align::Start; 3], 450.0);
         assert!(widths[0] >= 199.0, "{widths:?}");
         assert!((widths.iter().sum::<f32>() - 450.0).abs() <= 1.0, "{widths:?}");
         // Not enough room for every word: shrink to the shared cap, as before.
-        let widths = fit_columns(&[400.0, 400.0], &[300.0, 300.0], 400.0);
+        let widths = fit_columns(&[400.0, 400.0], &[300.0, 300.0], &[Align::Start; 2], 400.0);
         assert_eq!(widths, [200.0, 200.0]);
     }
 
@@ -330,10 +372,10 @@ mod tests {
 
     #[test]
     fn spots_figures() {
-        for yes in ["12", "-3.5", "$4.20", "75%", "63°", "1,200", "−4"] {
+        for yes in ["12", "-3.5", "$4.20", "75%", "63°", "1,200", "−4", "6-0", "21–17", "10-2-1"] {
             assert!(is_numeric(yes), "{yes}");
         }
-        for no in ["Mon", "", "n/a", "6:58", "%"] {
+        for no in ["Mon", "", "n/a", "6:58", "%", "-", "3-", "A-1"] {
             assert!(!is_numeric(no), "{no}");
         }
     }
