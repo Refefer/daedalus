@@ -65,7 +65,7 @@ pub fn request_head(
 }
 
 /// Largest response head accepted.
-pub const MAX_HEAD: usize = 8 * 1024;
+pub const MAX_HEAD: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResponseHead {

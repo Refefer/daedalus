@@ -5,7 +5,10 @@
 //! Chrome is skipped whole: by tag (`nav`, `footer`, `aside`, `form`, ...), by a `role` that names
 //! it, and by class or id words that name it ("cookie-banner", "site-nav"). A block mostly made of
 //! link text is dropped. A short block is kept only in a run next to a long one, so headings,
-//! bylines and ingredient lists beside the article survive while stray labels don't.
+//! bylines and ingredient lists beside the article survive while stray labels don't. A table row
+//! with two or more cells is kept whatever its length, its cells joined with ` | `, so a ranking or
+//! a timetable reads as its rows. A table that is one column (the names, on pages that pin them
+//! beside a scrolling table) is put back in front of the rows of the table after it.
 //!
 //! A page that is mostly links (a news front page, a search result list) has little article
 //! text; when the kept text is that short, the link-heavy blocks are returned instead, so such a
@@ -78,7 +81,8 @@ pub struct Stats {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Extract {
     pub title: Option<String>,
-    /// Blocks separated by newlines; headings start with `# `, list items with `- `.
+    /// Blocks separated by newlines; headings start with `# `, list items with `- ` or their
+    /// number (`3. `), a table row's cells are joined with ` | `.
     pub text: String,
     pub links: Vec<Link>,
     /// The page's JSON-LD scripts, as written.
@@ -88,6 +92,13 @@ pub struct Extract {
 
 /// Kept text shorter than this (characters) gives way to the link-heavy blocks.
 const LINK_LIST_BELOW: usize = 300;
+/// A table row with more text than this (characters) is page layout, not a row of data.
+const ROW_MAX: usize = 300;
+/// A table row whose link text is more than this percentage of its text is dropped.
+const ROW_LINK_DENSITY: usize = 80;
+/// Rows of a one-column table remembered for the table after it, and the characters of each.
+const COLUMN_ROWS: usize = 64;
+const COLUMN_CHARS: usize = 80;
 
 /// Elements without content.
 const VOID: &[&str] = &[
@@ -112,6 +123,8 @@ const CHROME_WORDS: &[&str] = &[
     "sharing", "social", "related", "advert", "advertisement", "ad", "ads", "promo", "newsletter", "subscribe",
     "breadcrumb", "breadcrumbs", "popup", "modal", "signup", "masthead", "skip",
 ];
+/// Words that make a class or id with a chrome word the name of what holds it or lacks it.
+const HOLDER_WORDS: &[&str] = &["has", "with", "without", "no", "layout", "wrapper", "container", "content", "page", "main"];
 /// ARIA roles that name chrome.
 const CHROME_ROLES: &[&str] = &[
     "navigation", "banner", "contentinfo", "complementary", "search", "dialog", "menu", "menubar", "alert",
@@ -122,6 +135,8 @@ enum Kind {
     Para,
     Heading,
     Item,
+    /// An item of a numbered list, with its number.
+    Numbered(u32),
 }
 
 #[derive(Debug)]
@@ -155,6 +170,20 @@ struct Skip {
     depth: u32,
 }
 
+/// The table row the current block is.
+struct Row {
+    /// Cells with text so far.
+    cells: usize,
+    /// Where the open cell starts in the block.
+    cell_from: usize,
+}
+
+/// A one-column table's rows, going in front of the next table's rows one for one.
+struct Stitch {
+    names: Vec<String>,
+    next: usize,
+}
+
 pub struct HtmlText {
     cfg: Config,
     state: State,
@@ -169,6 +198,13 @@ pub struct HtmlText {
     block_chars: usize,
     block_link_chars: usize,
     kind: Kind,
+    /// The lists open around the block: the last number given out in a numbered one.
+    lists: Vec<Option<u32>>,
+    /// The block is a table row; elements inside its cells don't break it.
+    row: Option<Row>,
+    /// The rows so far of the table being read, while every one has had at most one cell.
+    column: Option<Vec<String>>,
+    stitch: Option<Stitch>,
     last_space: bool,
     link: Option<Link>,
     /// Short blocks waiting for a long neighbour.
@@ -197,6 +233,10 @@ impl HtmlText {
             block_chars: 0,
             block_link_chars: 0,
             kind: Kind::Para,
+            lists: Vec::new(),
+            row: None,
+            column: None,
+            stitch: None,
             last_space: true,
             link: None,
             run: Vec::new(),
@@ -453,16 +493,19 @@ impl HtmlText {
             match name {
                 "a" => self.end_link(),
                 "main" | "article" => self.content_depth = self.content_depth.saturating_sub(1),
-                "td" | "th" => self.push_text(" "),
+                "td" | "th" => self.end_cell(),
+                "ul" | "ol" => drop(self.lists.pop()),
                 _ => {}
             }
-            if BLOCKS.contains(&name) {
+            if BLOCKS.contains(&name) && !self.inside_row(name) {
                 self.flush_block();
             }
             return;
         }
         if !void && !tag.self_closing && self.is_chrome(&tag) {
-            self.flush_block();
+            if !self.inside_row(name) {
+                self.flush_block();
+            }
             self.end_link();
             self.skip = Some(Skip { name: tag.name.clone(), depth: 1 });
             return;
@@ -470,7 +513,11 @@ impl HtmlText {
         match name {
             "main" | "article" => self.content_depth += 1,
             "br" => self.push_break(),
-            "td" | "th" => self.push_text(" "),
+            "td" | "th" => self.start_cell(),
+            "ul" | "ol" if self.lists.len() < 16 => {
+                let before = tag.attr("start").and_then(|s| s.trim().parse::<u32>().ok()).map_or(0, |s| s.saturating_sub(1));
+                self.lists.push((name == "ol").then_some(before));
+            }
             "a" => {
                 self.end_link();
                 if let Some(href) = tag.attr("href") {
@@ -479,11 +526,26 @@ impl HtmlText {
             }
             _ => {}
         }
-        if BLOCKS.contains(&name) {
+        if BLOCKS.contains(&name) && !self.inside_row(name) {
             self.flush_block();
+            match name {
+                "tr" => self.row = Some(Row { cells: 0, cell_from: 0 }),
+                "table" => {
+                    let names = self.column.replace(Vec::new()).unwrap_or_default();
+                    self.stitch = (names.iter().filter(|n| !n.is_empty()).count() >= 2).then_some(Stitch { names, next: 0 });
+                }
+                _ => {}
+            }
             let kind = match name {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Kind::Heading,
-                "li" | "dt" | "dd" => Kind::Item,
+                "li" => match self.lists.last_mut() {
+                    Some(Some(n)) => {
+                        *n += 1;
+                        Kind::Numbered(*n)
+                    }
+                    _ => Kind::Item,
+                },
+                "dt" | "dd" => Kind::Item,
                 _ => Kind::Para,
             };
             // A paragraph inside a list item is still the item.
@@ -501,18 +563,61 @@ impl HtmlText {
         if SKIP_TAGS.contains(&name) || (name == "header" && self.content_depth == 0) {
             return true;
         }
-        if tag.attr("hidden").is_some() || tag.attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+        // A hidden element with an id like "S:1" is a piece of the page sent late, which a script
+        // then moves into place (React's streaming); it's content.
+        let late = tag.attr("id").is_some_and(|id| id.starts_with("S:"));
+        if (tag.attr("hidden").is_some() && !late) || tag.attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
             return true;
         }
         if tag.attr("role").is_some_and(|r| CHROME_ROLES.contains(&r.trim().to_ascii_lowercase().as_str())) {
             return true;
         }
+        // Name by name: "layout--has-sidebar" is what holds the page, not the sidebar.
         let words = |v: &str| {
-            v.to_ascii_lowercase()
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| CHROME_WORDS.contains(&w))
+            v.to_ascii_lowercase().split_ascii_whitespace().any(|name| {
+                let mut words = name.split(|c: char| !c.is_ascii_alphanumeric());
+                words.clone().any(|w| CHROME_WORDS.contains(&w)) && !words.any(|w| HOLDER_WORDS.contains(&w))
+            })
         };
         tag.attr("class").is_some_and(words) || tag.attr("id").is_some_and(words)
+    }
+
+    /// Whether a block element is inside a table row's cell and so only a space in the row. A row
+    /// that has grown past [`ROW_MAX`] is page layout and stops being one.
+    fn inside_row(&mut self, name: &str) -> bool {
+        if self.row.is_none() || matches!(name, "table" | "tr") {
+            return false;
+        }
+        if self.block_chars > ROW_MAX {
+            self.row = None;
+            return false;
+        }
+        self.push_text(" ");
+        true
+    }
+
+    fn start_cell(&mut self) {
+        if self.row.is_some() && !self.block.is_empty() {
+            let trimmed = self.block.trim_end().len();
+            self.block.truncate(trimmed);
+            self.block.push_str(" | ");
+            self.last_space = true;
+        } else {
+            self.push_text(" ");
+        }
+        if let Some(row) = &mut self.row {
+            row.cell_from = self.block.len();
+        }
+    }
+
+    fn end_cell(&mut self) {
+        self.push_text(" ");
+        if let Some(row) = &mut self.row {
+            if self.block.get(row.cell_from..).is_some_and(|cell| !cell.trim().is_empty()) {
+                row.cells += 1;
+            }
+            row.cell_from = self.block.len();
+        }
     }
 
     fn end_link(&mut self) {
@@ -568,17 +673,44 @@ impl HtmlText {
 
     /// Decides the current block: dropped (mostly links), held (short), or kept.
     fn flush_block(&mut self) {
-        let text = self.block.trim().to_owned();
+        let cells = self.row.take().map(|r| r.cells);
+        let row = cells.is_some_and(|c| c >= 2);
+        let mut text = self.block.trim_matches(|c: char| c.is_whitespace() || (row && c == '|')).to_owned();
+        match cells {
+            // A row of one cell or none: the table may be a column of names.
+            Some(0 | 1) => {
+                if let Some(column) = self.column.as_mut().filter(|c| c.len() < COLUMN_ROWS) {
+                    column.push(text.chars().take(COLUMN_CHARS).collect());
+                }
+            }
+            Some(_) => self.column = None,
+            // Text outside a row ends a column and what it was for.
+            None if !text.is_empty() => (self.column, self.stitch) = (None, None),
+            None => {}
+        }
+        if let Some(stitch) = self.stitch.as_mut().filter(|_| cells.is_some()) {
+            if let Some(name) = stitch.names.get(stitch.next).filter(|n| row && !n.is_empty()) {
+                text = format!("{name} | {text}");
+            }
+            stitch.next += 1;
+        }
         let (chars, link_chars, kind) = (self.block_chars, self.block_link_chars, self.kind);
         self.block.clear();
         self.block_chars = 0;
         self.block_link_chars = 0;
         self.last_space = true;
-        if text.is_empty() {
+        // An empty block, or the label of an advertisement's place.
+        if text.is_empty() || text.eq_ignore_ascii_case("advertisement") {
             return;
         }
         self.kind = Kind::Para;
         self.out.stats.blocks_seen += 1;
+        if row && link_chars * 100 <= ROW_LINK_DENSITY * chars {
+            self.end_run(true);
+            self.emit(text);
+            self.prev_long = true;
+            return;
+        }
         if link_chars * 100 > self.cfg.max_link_density * chars {
             self.out.stats.dropped_link_dense += 1;
             if self.link_blocks.len() + text.len() < self.cfg.max_chars_out {
@@ -594,6 +726,7 @@ impl HtmlText {
         let piece = match kind {
             Kind::Heading => format!("# {text}"),
             Kind::Item => format!("- {text}"),
+            Kind::Numbered(n) => format!("{n}. {text}"),
             Kind::Para => text,
         };
         if chars >= self.cfg.min_block_chars {
@@ -717,7 +850,7 @@ impl Tag {
                         }
                     }
                 }
-                if matches!(key.as_str(), "href" | "class" | "id" | "role" | "hidden" | "aria-hidden" | "type") {
+                if matches!(key.as_str(), "href" | "class" | "id" | "role" | "hidden" | "aria-hidden" | "type" | "start") {
                     attrs.push((key, decode_entities(&value)));
                 }
             }
@@ -869,8 +1002,8 @@ mod tests {
         let expected = "# Best Bread\nBy Sam\n\
             This bread is wonderfully simple and needs only four ingredients and some patience.\n\
             # Ingredients\n- 500 g flour\n- 10 g salt\n- 7 g yeast\n- 350 ml water\n# Directions\n\
-            - Mix everything in a large bowl until a shaggy dough forms, then rest it.\n\
-            - Knead for ten minutes, shape, and bake at 230°C for 35 minutes.\n\
+            1. Mix everything in a large bowl until a shaggy dough forms, then rest it.\n\
+            2. Knead for ten minutes, shape, and bake at 230°C for 35 minutes.\n\
             Read more breads or see our sourdough guide later, and enjoy baking at home this week.";
         assert_eq!(e.text, expected);
         assert!(!e.text.contains("cookies") && !e.text.contains("Copyright") && !e.text.contains("not text"));
@@ -909,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn a_page_of_links_reads_as_its_list() {
+    fn a_page_of_links_reads_as_its_list_or_its_rows() {
         let rows: String = (1..=5)
             .map(|i| {
                 format!(
@@ -918,9 +1051,15 @@ mod tests {
                 )
             })
             .collect();
-        let e = extract(&format!("<table>{rows}</table>"));
+        // In one cell each, the rows are link-heavy blocks and the page is its list of links.
+        let e = extract(&format!("<table>{}</table>", rows.replace("</td><td><a", " <a")));
         assert!(e.stats.link_list);
         assert!(e.text.starts_with("1. Story number 1 about something (s1.example)\n10 points by user | 1 comments"), "{}", e.text);
+        assert_eq!(e.links.len(), 11);
+        // With the number in a cell of its own, each story is a table row and the rest is dropped.
+        let e = extract(&format!("<table>{rows}</table>"));
+        assert!(!e.stats.link_list);
+        assert!(e.text.starts_with("1. | Story number 1 about something (s1.example)\n2. | Story"), "{}", e.text);
         assert_eq!(e.links.len(), 11);
     }
 
@@ -960,6 +1099,56 @@ mod tests {
     #[test]
     fn line_breaks_and_table_cells() {
         let e = extract("<p>1 cup flour<br>2 eggs<br/>and a pinch of salt for the batter</p><table><tr><td>Prep</td><td>10 min</td></tr></table>");
-        assert_eq!(e.text, "1 cup flour\n2 eggs\nand a pinch of salt for the batter\nPrep 10 min");
+        assert_eq!(e.text, "1 cup flour\n2 eggs\nand a pinch of salt for the batter\nPrep | 10 min");
+    }
+
+    #[test]
+    fn a_table_reads_as_its_rows() {
+        // Short rows, a name that is a link, elements and an icon inside cells, an empty cell.
+        let e = extract(
+            "<h2>Top 25</h2><table><thead><tr><th>RK</th><th><div>Team</div></th><th>REC</th><th>TREND</th></tr></thead>\
+             <tr><td>1</td><td><div><span><a href=/t/1>Georgia</a></span> <span>(53)</span></div></td><td>8-1</td>\
+             <td><svg><path d=\"M0 0\"/></svg><div>2</div></td></tr>\
+             <tr><td>2</td><td><a href=/t/2>Utah</a></td><td>9-0</td><td></td></tr></table><p>Others</p>",
+        );
+        assert_eq!(e.text, "# Top 25\nRK | Team | REC | TREND\n1 | Georgia (53) | 8-1 | 2\n2 | Utah | 9-0\nOthers");
+        // A row that is all links is a menu; a row holding the page is layout.
+        let long = "a sentence that is clearly long enough to count as article text. ".repeat(6);
+        let e = extract(&format!(
+            "<table><tr><td><a href=/a>Home</a></td><td><a href=/b>Scores</a></td></tr>\
+             <tr><td><p>{long}</p><p>Second paragraph, also long enough to be kept as text.</p></td><td>x</td></tr></table>"
+        ));
+        assert_eq!(e.text, format!("{}\nSecond paragraph, also long enough to be kept as text.\nx", long.trim()));
+    }
+
+    #[test]
+    fn a_column_of_names_joins_the_table_after_it() {
+        let names = "<table><tr><th></th></tr><tr><td><a href=/a>Army</a></td></tr><tr><td><a href=/n>Navy</a></td></tr></table>";
+        let stats = "<table><tr><th>W-L</th><th>PCT</th></tr><tr><td>4-2</td><td>.667</td></tr><tr><td>3-3</td><td>.500</td></tr></table>";
+        let e = extract(&format!("<div>{names}</div><div>{stats}</div>"));
+        assert_eq!(e.text, "W-L | PCT\nArmy | 4-2 | .667\nNavy | 3-3 | .500");
+        // Text between the two means the column wasn't for that table.
+        let e = extract(&format!("{names}<p>Something else entirely, long enough to be kept as a paragraph.</p>{stats}"));
+        assert!(e.text.ends_with("W-L | PCT\n4-2 | .667\n3-3 | .500"), "{}", e.text);
+    }
+
+    #[test]
+    fn a_class_names_chrome_only_when_it_is_the_chrome() {
+        let long = "a sentence that is clearly long enough to count as article text";
+        let html = format!(
+            "<div class=\"layout layout--has-sidebar\"><p>one: {long}</p><div class=\"sidebar\"><p>{long}</p></div></div>\
+             <div class=\"content-with-ads\"><p>two: {long}</p></div><div class=\"body-ads\"><p>{long}</p></div>\
+             <div hidden id=\"S:1\"><p>three: {long}</p><div>Advertisement</div></div><div hidden id=\"x\"><p>{long}</p></div>"
+        );
+        assert_eq!(extract(&html).text, format!("one: {long}\ntwo: {long}\nthree: {long}"));
+    }
+
+    #[test]
+    fn numbers_ordered_lists() {
+        let e = extract(
+            "<p>The poll after week nine, in order, with the teams that moved:</p><ol><li><div><p>Miami</p></div></li>\
+             <li>Georgia<ul><li>up one</li></ul></li><li>Utah</li></ol><ol start=\"10\"><li>Texas</li></ol>",
+        );
+        assert_eq!(e.text, "The poll after week nine, in order, with the teams that moved:\n1. Miami\n2. Georgia\n- up one\n3. Utah\n10. Texas");
     }
 }

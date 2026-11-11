@@ -1033,7 +1033,9 @@ impl Agent {
             "web_fetch" => {
                 let Some(url) = text("url") else { return ToolResult::error("url is required") };
                 if self.fetches >= MAX_FETCHES {
-                    return ToolResult::error(format!("{MAX_FETCHES} pages were already read for this question"));
+                    return ToolResult::error(format!(
+                        "{MAX_FETCHES} pages were already tried for this question; answer from what was read, or say what couldn't be found"
+                    ));
                 }
                 self.fetches += 1;
                 match crate::web_fetch::fetch(url, &super::cancelled) {
