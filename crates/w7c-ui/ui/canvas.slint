@@ -152,6 +152,10 @@ export global CanvasActions {
     callback slid(int, float);
     callback item-toggled(int, int, bool);
     callback item-tapped(int, int);
+    // A swipe across the home screen: 1 for the next page, -1 for the one before.
+    callback page-swiped(int);
+    // A slider is held: its drag isn't a swipe.
+    in-out property <bool> sliding;
 }
 
 component Label inherits Text {
@@ -606,6 +610,9 @@ component WidgetView inherits Rectangle {
             }
 
             slider := Slider {
+                held(held) => {
+                    CanvasActions.sliding = held;
+                }
                 value: w.value;
                 minimum: w.minimum;
                 maximum: w.maximum;
@@ -884,17 +891,39 @@ export component Canvas inherits Rectangle {
     in property <length> content-height;
     // How far the content is scrolled (for the device, which scrolls by copying the last frame).
     out property <length> scroll: -flick.content-y;
+    // The home screen's pages and the one shown; a swipe to the side asks for the next (none
+    // while a scene is over them: `pages` is then 1).
+    in property <int> pages: 1;
+    in property <int> page;
 
-    flick := Flickable {
-        content-height: max(self.height, root.content-height);
-        mouse-drag-pan-enabled: true;
+    changed page => {
+        flick.content-y = 0;
+    }
 
-        for card in root.cards: Card {
-            x: card.x;
-            y: card.y;
-            width: card.width;
-            height: card.height;
-            card: card;
+    SwipeGestureHandler {
+        enabled: root.pages > 1 && !CanvasActions.sliding;
+        handle-swipe-left: root.page < root.pages - 1;
+        handle-swipe-right: root.page > 0;
+        swiped => {
+            // Far enough to be meant.
+            if self.current-position.x < self.pressed-position.x - 48px {
+                CanvasActions.page-swiped(1);
+            } else if self.current-position.x > self.pressed-position.x + 48px {
+                CanvasActions.page-swiped(-1);
+            }
+        }
+
+        flick := Flickable {
+            content-height: max(self.height, root.content-height);
+            mouse-drag-pan-enabled: true;
+
+            for card in root.cards: Card {
+                x: card.x;
+                y: card.y;
+                width: card.width;
+                height: card.height;
+                card: card;
+            }
         }
     }
 }

@@ -113,9 +113,11 @@ speak the text for its own microphone to hear, which tests recordings and the no
   shows.
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the
   microphone, then talk, or hold the microphone while you talk and let go to send (pauses don't
-  end a held question; it turns red while held). The assistant answers out loud, sentence by sentence, and listens for a
-  follow-up (30 s). Say "Computer" again or tap the stop button to interrupt; "goodbye" ends the
-  conversation. Swipe up for the whole transcript. A follow-up comes without the wake word, so a
+  end a held question; it turns red while held). The assistant answers out loud, sentence by sentence. If its reply
+  asked you something it listens for your answer (30 s); otherwise it stops listening until you
+  say "Computer" or use the microphone again (the conversation is remembered). Say "Computer" or
+  tap the stop button to interrupt; "goodbye" ends the
+  conversation. Swipe up for the whole transcript. An answer comes without the wake word, so a
   quick yes/no request (about 0.2 s) first asks the model whether it was meant for the assistant;
   room talk, a TV or a fragment closes the conversation silently and isn't shown. After three
   answered follow-ups (Settings → Assistant → Follow-ups without the wake word, 0–10) the wake
@@ -156,7 +158,9 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Live programs:** "Computer, keep today's calendar on the screen" — the assistant writes a
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
   uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
-  on its schedule: every so many minutes or at times of day, and when the screen wakes if it asked. Its
+  on its schedule: every so many minutes or at times of day, and when the screen wakes if it asked. Programs
+  made the home screen are pages you swipe between; the top bar's apps button (or "show the headlines", "make the
+  weather my home screen") picks which is shown, which comes first and which are cards instead. Its
   buttons, toggles, sliders, steppers, list items and tiles can call back into it (`{"event": ...}`), with tools held to what you
   allowed that program, and it can get your attention (`notify`: a line on screen, and a sound or speech
   only if its approval card said so; never at night or during a recording). The test round's result gives the assistant the map of the screen it shows,

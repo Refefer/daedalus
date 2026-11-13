@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use voice_core::chat::{Message, Role, ToolCall, build_request_once_with_tools, completion_message, function_tool};
 use voice_core::checks::{Check, grounded, leaks};
 use voice_core::live::testing::Stubs;
+use voice_core::live::store::{Changes, Shelf, StoreKey};
 use voice_core::live::{Again, Attention, Grants, Level, MAX_STATE, PRELUDE, Program, Trigger, check_state, notify_text};
 use voice_core::reminders::LocalDateTime;
 use voice_core::mcp::Access;
@@ -47,6 +48,8 @@ const MAX_CALLS: u32 = 40;
 /// Bytes of each call's result shown to the assistant in a test round.
 const SAMPLE: usize = 1500;
 const MAX_AGENT_STEPS: u64 = 6;
+/// Uses of the store in one run: each can be a read or a write of the card.
+const MAX_STORE_CALLS: u32 = 200;
 
 /// What the owner did to a widget, for `ctx.event`.
 #[derive(Clone, Debug)]
@@ -90,6 +93,11 @@ pub struct Report {
     pub llm_used: u8,
     /// State the program saved.
     pub state: Option<String>,
+    /// What isn't written to the program's store yet: this run's changes, on top of the ones
+    /// the run was given.
+    pub store: Changes,
+    /// (keys, bytes) in the store after the run, if it used the store.
+    pub store_usage: Option<(usize, usize)>,
     /// A tool the program needed but wasn't granted (on schedule).
     pub needs_permission: Option<String>,
     /// The run asked to run again in this long (`again`).
@@ -106,6 +114,8 @@ struct RunCtx {
     llm_left: u8,
     notify_left: u8,
     calls_left: u32,
+    store_left: u32,
+    shelf: Shelf,
     report: Report,
     /// Text read from private sources (MCP tools), for the outgoing-data checks.
     private: Vec<String>,
@@ -114,13 +124,15 @@ struct RunCtx {
     stubs: Option<Stubs>,
 }
 
-fn run_ctx(program: &Program, trigger: Trigger, budget: Budget, cancel: fn() -> bool) -> RunCtx {
+fn run_ctx(program: &Program, trigger: Trigger, budget: Budget, shelf: Shelf, cancel: fn() -> bool) -> RunCtx {
     RunCtx {
         program: program.clone(),
         trigger,
         llm_left: budget.llm,
         notify_left: budget.notify,
         calls_left: MAX_CALLS,
+        store_left: MAX_STORE_CALLS,
+        shelf,
         report: Report { grants: program.grants.clone(), ..Report::default() },
         private: Vec::new(),
         cancel,
@@ -132,15 +144,15 @@ fn run_ctx(program: &Program, trigger: Trigger, budget: Budget, cancel: fn() -> 
 /// failed. The owner tapped it: a tool that may delete or overwrite asks on screen, and there is
 /// no purpose check.
 pub fn tap_tool(program: &Program, name: &str, args: Value, cancel: fn() -> bool) -> Result<(String, bool), String> {
-    let ctx = RefCell::new(run_ctx(program, Trigger::Tap, Budget { llm: 0, notify: 0 }, cancel));
+    let ctx = RefCell::new(run_ctx(program, Trigger::Tap, Budget { llm: 0, notify: 0 }, Shelf::empty(), cancel));
     call_tool(&ctx, name, args)
 }
 
 /// Runs `program` once, with its saved `state` and what it may still spend this hour. `event`:
-/// the tap that caused the run. `sim`: a test's run.
-pub fn run(program: &Program, trigger: Trigger, event: Option<&Event>, state: &str, budget: Budget, sim: Option<&Sim>, cancel: fn() -> bool) -> Report {
+/// the tap that caused the run. `shelf`: its store. `sim`: a test's run.
+pub fn run(program: &Program, trigger: Trigger, event: Option<&Event>, state: &str, shelf: Shelf, budget: Budget, sim: Option<&Sim>, cancel: fn() -> bool) -> Report {
     let started = Instant::now();
-    let ctx = Rc::new(RefCell::new(RunCtx { stubs: sim.map(|s| s.stubs.clone()), ..run_ctx(program, trigger, budget, cancel) }));
+    let ctx = Rc::new(RefCell::new(RunCtx { stubs: sim.map(|s| s.stubs.clone()), ..run_ctx(program, trigger, budget, shelf, cancel) }));
     let host_ctx = ctx.clone();
     let host = move |name: &str, args: &Value| host_call(&host_ctx, name, args);
     let outcome = Js::new(MEMORY, STACK, host).map_err(|e| format!("{e:#}")).and_then(|mut js| {
@@ -156,6 +168,9 @@ pub fn run(program: &Program, trigger: Trigger, event: Option<&Event>, state: &s
         result
     });
     let mut report = std::mem::take(&mut ctx.borrow_mut().report);
+    let mut shelf = std::mem::replace(&mut ctx.borrow_mut().shelf, Shelf::empty());
+    report.store_usage = shelf.touched().then(|| shelf.usage());
+    report.store = shelf.into_changes();
     report.elapsed = started.elapsed();
     match outcome {
         Ok(Value::Null) => {}
@@ -307,6 +322,20 @@ fn host_call(ctx: &RefCell<RunCtx>, name: &str, args: &Value) -> Result<Value, S
             debug_assert!(state.len() <= MAX_STATE);
             ctx.borrow_mut().report.state = Some(state);
             Ok(Value::Null)
+        }
+        "store_get" | "store_set" | "store_remove" | "store_keys" => {
+            let mut c = ctx.borrow_mut();
+            c.store_left = c.store_left.checked_sub(1).ok_or_else(|| format!("a run can use the store at most {MAX_STORE_CALLS} times"))?;
+            let key = || StoreKey::parse(&text("key").ok_or("the store needs a key (a string)")?);
+            match name {
+                "store_get" => Ok(c.shelf.get(&key()?).unwrap_or(Value::Null)),
+                "store_set" => c.shelf.set(key()?, args.get("value").unwrap_or(&Value::Null)).map(|()| Value::Null),
+                "store_remove" => {
+                    c.shelf.remove(key()?);
+                    Ok(Value::Null)
+                }
+                _ => Ok(json!(c.shelf.keys())),
+            }
         }
         "again" => {
             let minutes = args.get("minutes").and_then(Value::as_u64).ok_or("again(minutes) needs a number of minutes")?;

@@ -152,6 +152,15 @@ pub enum Talk {
     Send,
 }
 
+/// Something the assistant may not do without a tap: what, and the details.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// Names the question in the answer ([`crate::Backend::answer`]).
+    pub id: u32,
+    pub title: String,
+    pub detail: String,
+}
+
 /// What a dictated phrase becomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dictation {
@@ -180,6 +189,7 @@ pub struct LiveRow {
     pub enabled: bool,
     /// The last run failed, or it needs a permission.
     pub failing: bool,
+    pub place: voice_core::live::Place,
 }
 
 /// What the owner did to a live program on the lists screen.
@@ -189,6 +199,7 @@ pub enum LiveAction {
     Pause(String),
     Resume(String),
     Delete(String),
+    Place(String, voice_core::live::Place),
 }
 
 #[derive(Debug)]
@@ -225,6 +236,11 @@ pub enum UiEvent {
     /// The stored settings changed elsewhere (setup portal, LAN page).
     Settings(Box<Settings>),
     Setup(SetupStatus),
+    /// Asks for a tap before the assistant does something (over whatever is on screen), until
+    /// it's answered ([`crate::Backend::answer`]) or taken down.
+    Ask(Question),
+    /// Takes that question down: answered elsewhere, or nobody tapped in time.
+    AskDone { id: u32 },
     /// A scene from the agent; `Keep::Home` replaces the idle screen.
     Scene(Box<Scene>),
     /// Back to the home scene.
@@ -232,6 +248,9 @@ pub enum UiEvent {
     /// A live program's scene: the home screen while it runs (`Placement::Home`), or cards after
     /// the home screen's own. Never stored.
     LiveScene { id: String, placement: voice_core::live::Placement, scene: Box<Scene> },
+    /// Turn the home screen to a live program (its page, or the page its cards are on), now or
+    /// when its first scene comes.
+    ShowLive { id: String },
     /// A live program stopped or was removed.
     ClearLive { id: String },
     /// Notes to show: the note taker's as they grow (opening the notes screen when a session

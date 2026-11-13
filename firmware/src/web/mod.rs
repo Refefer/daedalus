@@ -409,6 +409,7 @@ fn status() -> Value {
         "last_panic": crate::logbook::last_panic(),
         "last_frame": json!({ "render_ms": render_us / 1000, "copy_ms": copy_us / 1000, "pixels": pixels, "lines_shifted": shifted }),
         "frames": json!({ "count": frames, "render_ms": render_ms_total }),
+        "view": crate::ui::front_name(),
         "time": time,
         "wifi": crate::net::describe(),
         "battery": battery,

@@ -10,6 +10,11 @@ use notes_search, notes_list and notes_get to answer questions about them. web_s
 web_fetch reads a page. If you don't know something, say so briefly. When the user says goodbye \
 or is done, call end_conversation.";
 
+/// Added to every system prompt: when the device listens after a reply.
+pub const LISTENING_GUIDE: &str = "The microphone stays open after your reply only when the reply ends with a question. \
+End with one when you need an answer or a choice from the user; otherwise don't (no \"anything else?\"), and the \
+device waits for the user to call you again.";
+
 pub(crate) const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 pub(crate) const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",

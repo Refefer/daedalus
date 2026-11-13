@@ -1,11 +1,12 @@
-// The device UI: a top bar, the agent canvas and the conversation line, with the transcript,
-// settings and Wi-Fi setup screens over them. State lives in the exported globals, which the
-// Rust controller (w7c_ui::App) fills.
+// The device UI: a top bar, one view under it (the home screen's canvas, the notes or the lists)
+// and the conversation line; settings and Wi-Fi setup cover all of that; a question that needs a
+// tap (Status.prompt) is drawn over everything. Which view is in front is one value the Rust
+// controller (w7c_ui::App) sets; the rest of the state lives in the exported globals it fills.
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Canvas, CanvasActions, CardData, Clock, ItemData, WidgetData, WidgetKind, WidgetProbe, TextProbe } from "canvas.slint";
-import { AssistantState, ConversationLine, Speaker, Status, TimerChip, TopBar, TranscriptEntry, TranscriptSheet } from "chrome.slint";
+import { AssistantState, ConversationLine, Prompt, Speaker, Status, TimerChip, TopBar, TranscriptEntry, TranscriptSheet } from "chrome.slint";
 import { NetworkRow, SettingsModel, SettingsScreen, Setup, SetupScreen } from "settings.slint";
 import { GlyphCoverage } from "glyphs.slint";
 import { Button, IconButton } from "controls.slint";
@@ -14,12 +15,13 @@ import { ListRow, ListSection, ListsModel, ListsView, LiveEntry, ReminderEntry }
 import { Keyboard, KeyboardModel } from "keyboard.slint";
 
 export { Theme, Icons, CanvasActions, CardData, Clock, ItemData, WidgetData, WidgetKind, WidgetProbe, TextProbe }
-export { AssistantState, Speaker, Status, TimerChip, TranscriptEntry }
+export { AssistantState, Prompt, Speaker, Status, TimerChip, TranscriptEntry }
 export { NetworkRow, SettingsModel, Setup }
 export { NoteLine, NoteSection, NoteSession, NotesModel, NotesPhase }
 export { ListRow, ListSection, ListsModel, LiveEntry, ReminderEntry, KeyboardModel }
 
-export enum Screen { home, settings, setup }
+// The view in front (w7c-ui view.rs).
+export enum ViewKind { home, notes, lists, settings, setup }
 
 export component AppWindow inherits Window {
     width: 800px;
@@ -28,21 +30,17 @@ export component AppWindow inherits Window {
     default-font-size: 18px;
     background: Theme.bg;
 
-    in property <Screen> screen;
+    in property <ViewKind> view;
     in property <[CardData]> cards;
     // The card grid's height (voice-core scene/layout.rs).
     in property <length> cards-height;
     in property <[TranscriptEntry]> transcript;
     in-out property <bool> transcript-open;
-    // The notes screen is over the canvas (the agent's own scenes take precedence).
-    in property <bool> notes-visible;
-    // The lists screen, likewise.
-    in property <bool> lists-visible;
 
     // The software renderer draws everything under an opaque layer too, so layers that are
     // fully covered are hidden: scrolling the transcript would otherwise redraw the canvas.
     // A full-screen screen (settings, setup) is open.
-    property <bool> covered: root.screen != Screen.home;
+    property <bool> covered: root.view == ViewKind.settings || root.view == ViewKind.setup;
     property <bool> sheet-covers: transcript.y <= Theme.bar-height;
 
     // Where the canvas is, how far it's scrolled, and whether it's all that's drawn there (no
@@ -50,7 +48,7 @@ export component AppWindow inherits Window {
     out property <length> canvas-top: canvas.y;
     out property <length> canvas-height: canvas.height;
     out property <length> canvas-scroll: canvas.scroll;
-    out property <bool> canvas-alone: canvas.visible && !transcript.visible && !Status.capture-confirm && !Status.capture-menu && !KeyboardModel.open && Status.ringing.length == 0;
+    out property <bool> canvas-alone: canvas.visible && !transcript.visible && Status.prompt == Prompt.none && !Status.capture-menu && !KeyboardModel.open;
 
     GlyphCoverage { }
 
@@ -66,16 +64,18 @@ export component AppWindow inherits Window {
         height: root.height - Theme.bar-height - Theme.line-height;
         cards: root.cards;
         content-height: root.cards-height;
-        visible: !root.covered && !root.sheet-covers && !root.notes-visible && !root.lists-visible;
+        pages: Status.scene-shown ? 1 : Status.pages;
+        page: Status.page;
+        visible: root.view == ViewKind.home && !root.sheet-covers;
     }
 
-    if root.notes-visible && !root.covered && !root.sheet-covers: NotesView {
+    if root.view == ViewKind.notes && !root.sheet-covers: NotesView {
         y: Theme.bar-height;
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;
     }
 
-    if root.lists-visible && !root.covered && !root.sheet-covers: ListsView {
+    if root.view == ViewKind.lists && !root.sheet-covers: ListsView {
         y: Theme.bar-height;
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;
@@ -103,14 +103,31 @@ export component AppWindow inherits Window {
         animate y { duration: 220ms; easing: ease-out; }
     }
 
+    // Over everything but settings: typing a list item or name.
+    if KeyboardModel.open && !root.covered: Keyboard {
+        width: root.width;
+        height: root.height;
+    }
+
+    if root.view == ViewKind.settings: SettingsScreen {
+        width: root.width;
+        height: root.height;
+    }
+
+    if root.view == ViewKind.setup: SetupScreen {
+        width: root.width;
+        height: root.height;
+    }
+
+    // Questions that need a tap first, over every view: one at a time (Status.prompt).
     // Tapping the recording chip asks before stopping.
-    if Status.capture-confirm && !root.covered: Rectangle {
+    if Status.prompt == Prompt.stop-capture: Rectangle {
         width: root.width;
         height: root.height;
         background: #000000a0;
         TouchArea {
             clicked => {
-                Status.capture-confirm = false;
+                Status.keep-capture();
             }
         }
 
@@ -149,14 +166,13 @@ export component AppWindow inherits Window {
                         text: "Keep going";
                         primary: false;
                         clicked => {
-                            Status.capture-confirm = false;
+                            Status.keep-capture();
                         }
                     }
 
                     Button {
                         text: "Stop";
                         clicked => {
-                            Status.capture-confirm = false;
                             Status.stop-capture();
                         }
                     }
@@ -254,24 +270,74 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Over everything but settings: typing a list item or name.
-    if KeyboardModel.open && !root.covered: Keyboard {
+    // The assistant may not do this without a tap.
+    if Status.prompt == Prompt.confirm: Rectangle {
         width: root.width;
         height: root.height;
+        background: #000000c0;
+        // Taps outside the card don't answer.
+        TouchArea { }
+
+        Rectangle {
+            width: 560px;
+            height: 300px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius;
+            background: Theme.surface;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: "Allow this?";
+                    font-size: 14px;
+                    color: Theme.text-dim;
+                }
+
+                Text {
+                    text: Status.ask-title;
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    max-height: 64px;
+                }
+
+                Text {
+                    text: Status.ask-detail;
+                    font-size: 16px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    vertical-stretch: 1;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 12px;
+                    Button {
+                        text: "Cancel";
+                        primary: false;
+                        clicked => {
+                            Status.answer(false);
+                        }
+                    }
+
+                    Button {
+                        text: "Approve";
+                        clicked => {
+                            Status.answer(true);
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    if root.screen == Screen.settings: SettingsScreen {
-        width: root.width;
-        height: root.height;
-    }
-
-    if root.screen == Screen.setup: SetupScreen {
-        width: root.width;
-        height: root.height;
-    }
-
-    // A timer ran out: over everything, sounding until Dismiss (or the alarm setting's limit).
-    if Status.ringing.length > 0: Rectangle {
+    // A timer ran out: sounding until Dismiss (or the alarm setting's limit).
+    if Status.prompt == Prompt.ringing: Rectangle {
         width: root.width;
         height: root.height;
         background: #000000c0;

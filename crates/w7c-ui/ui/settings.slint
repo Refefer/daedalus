@@ -363,8 +363,8 @@ export component SettingsScreen inherits Rectangle {
                         }
 
                         SwitchRow {
-                            title: "Hands-free follow-ups";
-                            subtitle: "After an answer, listen for the next question without the wake word or button";
+                            title: "Hands-free answers";
+                            subtitle: "When the assistant asks you something, listen for your answer without the wake word or button";
                             on: SettingsModel.hands-free;
                             toggled(on) => {
                                 SettingsModel.hands-free = on;

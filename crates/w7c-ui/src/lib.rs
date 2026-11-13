@@ -12,13 +12,15 @@ mod lists_view;
 mod notes_view;
 mod qr;
 mod scene_view;
+mod view;
 
 pub use app::{App, Backend, CanvasView, Change, LocalTime, ScreenPower, WidgetInput};
 pub use events::{
-    BatteryLevel, CaptureKind, CaptureStatus, Dictation, ListAction, LiveAction, LiveRow, NoteSessionRow, NotesAction, NotesShown, NotesState, ReminderRow, SetupStatus, Talk, UiEvent, UiHandle, WebStatus,
+    BatteryLevel, CaptureKind, CaptureStatus, Dictation, ListAction, LiveAction, LiveRow, NoteSessionRow, NotesAction, NotesShown, NotesState, Question, ReminderRow, SetupStatus, Talk, UiEvent, UiHandle, WebStatus,
     WifiStatus,
 };
 pub use scene_view::probe_data;
+pub use view::Front;
 pub use slint;
 
 slint::include_modules!();

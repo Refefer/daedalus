@@ -24,7 +24,8 @@ It may look at the data first (call the tool, read the page), then drafts the pr
 3. The result shows on the screen, with **Make it the home screen**, **Add it to home as a card** and
    **Not now**. The assistant gets a report: errors with their line, `log()` lines, and the start
    of every call's result, and fixes the program until it looks right.
-4. A tap on one of the first two saves the program to the card and starts it. Only a tap can
+4. A tap on one of the first two saves the program to the card, starts it and turns the screen to
+   it. Only a tap can
    approve: the buttons carry a reserved action with a random id, answered by the UI directly.
    The approval card says when it will run, and whether it may play a sound or speak.
 
@@ -86,6 +87,23 @@ weather card fail?" (`live_list`, `live_pause`, `live_resume`, `live_run_now`, `
 "delete the recipe card" (`live_delete`, confirmed on screen) manage them; so does the web page's
 Tools tab (run log included).
 
+## Where a program shows
+
+The home screen has pages, swiped left and right (dots in the top bar show which one is up).
+Each program is in one of three places (`voice_core::live::Place`):
+
+- **the first page**: its scene is the page the home screen opens on. **Make it the home screen**
+  puts a new program here;
+- **a page**: its scene is a page of its own, after the first;
+- **a card**: its cards sit together on the last page, beside the home screen's own (the clock,
+  or whatever was pinned there).
+
+Once there is a program, the top bar has an apps button. It opens the list of programs, each
+with **Show** (turn the home screen to it), **Make it a page** / **Make it a card**, **Make it
+first**, **Run now**, **Pause** / **Resume** and **Delete**. By voice: "show the headlines"
+(`live_show`), "make the weather my home screen", "make the calendar a card" (`live_place` with
+`first_page`, `page` or `card`). The pages' order is kept on the card (`live-order.txt`).
+
 ## The program
 
 A program defines `render(ctx, state)` and returns a scene, the same JSON as `ui_show`, or
@@ -100,6 +118,7 @@ A program defines `render(ctx, state)` and returns a scene, the same JSON as `ui
 | `grounded(items, source)` | whether each item appears in the source (code, no model) | |
 | `agent(goal, {tools, max_steps})` | a model calling the program's granted tools (and `page` within its hosts) | unrestricted programs only; each step counts against `llm_per_hour`; untrusted results screened; outgoing requests checked for private data (in code, then by the checker) |
 | `log(...)`, `save(state)` | a line for the report and run log; a small object (2 KB) for the next run | |
+| `store.set(key, value)`, `store.get(key)`, `store.remove(key)`, `store.keys()` | what doesn't fit the state, kept on the card by name: fetched lists, long texts, a history. A value up to 32 KB of JSON, 64 keys, 512 KB a program; a key is 1–40 of a-z, 0-9, `_`, `-`. The state goes into every run, a stored value is read only when asked for. A draft's rounds write nothing until it is approved; a tap tried in `live_preview` sees what the round before stored. | at most 200 uses a run |
 | `again(minutes)` | run once more in this many minutes, whatever the schedule says | 1–1440; the last call wins; ignored when the run fails |
 | `notify(text, how)` | gets the owner's attention: `"notice"` (default), `"chime"` or `"speak"`; returns what happened: `"shown"`, `"chimed"`, `"spoken"` or `"dropped"` | 200 characters; 4 an hour; no more than the `attention` the owner approved |
 
@@ -229,7 +248,7 @@ axis range.
 
 ## Running
 
-Programs live on the memory card (`/sdcard/w7c/live-<id>.json`, `.state.json`, `.log`) and run
+Programs live on the memory card (`/sdcard/w7c/live-<id>.json`, `.state.json`, `.log`, and the folder `.store` with a file per stored value) and run
 on the `live` thread (core 1, priority 2) on their schedule, when the screen wakes, when a run
 asked for another and when a widget is tapped (see above):
 
@@ -239,8 +258,8 @@ asked for another and when a widget is tapped (see above):
 - a run that fails keeps the last good scene on screen and tries again sooner (2, 4, 8 … minutes,
   never later than its schedule); a run that needs a tool it wasn't granted says so on the web
   page;
-- scenes go to the canvas's live slot (`UiEvent::LiveScene`): as the home screen while it runs,
-  or as cards after the home screen's own. They are never written to the stored home scene.
+- scenes go to the canvas's live slot (`UiEvent::LiveScene`): as a page of the home screen while
+  it runs, or as cards after the home screen's own (`voice_core::live::pages`). They are never written to the stored home scene.
 
 ## Runtime
 

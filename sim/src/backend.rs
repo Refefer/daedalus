@@ -122,6 +122,14 @@ impl Backend for FakeBackend {
         println!("scene dismissed");
     }
 
+    fn answer(&self, id: u32, ok: bool) {
+        println!("question {id} answered: {ok}");
+    }
+
+    fn front_changed(&self, front: w7c_ui::Front) {
+        println!("in front: {front:?}");
+    }
+
     fn cancel_reminder(&self, id: u32) {
         println!("cancel reminder {id}");
     }

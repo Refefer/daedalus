@@ -10,6 +10,9 @@ export enum AssistantState { idle, listening, thinking, speaking, error }
 
 export enum Speaker { user, assistant, notice }
 
+// A question that needs a tap before anything else, drawn over every view (w7c-ui view.rs).
+export enum Prompt { none, ringing, confirm, stop-capture }
+
 export struct TranscriptEntry {
     speaker: Speaker,
     text: string,
@@ -35,8 +38,15 @@ export global Status {
     // A recording (1) or note taking (2) running since `capture-start-s` on Clock.now-s; 0: none.
     in property <int> capture-kind;
     in property <int> capture-start-s;
-    // Asking whether to stop it.
-    in-out property <bool> capture-confirm;
+    // The question in front, if any.
+    in property <Prompt> prompt;
+    // The confirmation asked for (Prompt.confirm): what would be done, and the details.
+    in property <string> ask-title;
+    in property <string> ask-detail;
+    callback answer(bool);
+    // The recording chip: ask whether to stop it; and the answer "keep going".
+    callback ask-stop-capture();
+    callback keep-capture();
     // The notes button's menu is open.
     in-out property <bool> capture-menu;
     // Notes are loaded (the live session's or one opened from the card): "Show notes" works.
@@ -54,8 +64,14 @@ export global Status {
     callback start-capture(int);
     callback show-notes();
     callback show-lists();
-    // The assistant's scene is up: the Home button shows, and takes it down.
+    // There are live programs: the top bar has a button for them.
+    in property <bool> apps;
+    callback show-apps();
+    // The assistant's scene is in front: the Home button shows, and takes it down.
     in property <bool> scene-shown;
+    // The home screen's pages (swiped between) and the one shown.
+    in property <int> pages: 1;
+    in property <int> page;
     callback go-home();
     callback open-settings();
     // The microphone pressed (`active`: the assistant is listening, thinking or speaking, so a tap
@@ -111,6 +127,20 @@ component Battery inherits Rectangle {
 export component TopBar inherits Rectangle {
     height: Theme.bar-height;
     background: Theme.bg;
+
+    // Which page of the home screen this is, when there are several.
+    if Status.pages > 1 && !Status.scene-shown: Rectangle {
+        y: root.height - 8px;
+        width: Status.pages * 14px;
+        height: 6px;
+        for i in Status.pages: Rectangle {
+            x: i * 14px + 4px;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: i == Status.page ? Theme.text : Theme.text-faint;
+        }
+    }
 
     HorizontalLayout {
         padding-left: 16px;
@@ -196,7 +226,7 @@ export component TopBar inherits Rectangle {
 
                 capture-touch := TouchArea {
                     clicked => {
-                        Status.capture-confirm = true;
+                        Status.ask-stop-capture();
                     }
                 }
             }
@@ -266,6 +296,20 @@ export component TopBar inherits Rectangle {
                 size: 36px;
                 clicked => {
                     Status.go-home();
+                }
+            }
+        }
+
+        if Status.apps: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.apps;
+                tint: Theme.text-dim;
+                width: 48px;
+                height: 40px;
+                size: 36px;
+                clicked => {
+                    Status.show-apps();
                 }
             }
         }

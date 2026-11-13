@@ -16,7 +16,7 @@
 pub mod js;
 mod run;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -28,9 +28,10 @@ use esp_idf_svc::sys;
 use serde_json::{Value, json};
 use voice_core::checks::Check;
 use voice_core::live::{
-    Attention, Day, Draft, Grants, NOTIFY_PER_HOUR, OnWake, Placement, Program, ProgramId, Stamp, TAP_ACTION, Tap, TimeOfDay, Trigger, bind, events,
+    Attention, Day, Draft, Grants, NOTIFY_PER_HOUR, OnWake, Place, Placement, Program, ProgramId, Stamp, TAP_ACTION, Tap, TimeOfDay, Trigger, bind, events,
     next_timer, schedule_text,
 };
+use voice_core::live::store::{Changes, Kept, Nothing, Shelf, StoreKey};
 use voice_core::live::testing::{self, Test};
 use voice_core::scene::{Action, Scene, ToolAction};
 use w7c_ui::{Speaker, UiEvent, UiHandle};
@@ -111,6 +112,8 @@ struct Pending {
     draft: Draft,
     grants: Grants,
     state: Option<String>,
+    /// What the rounds would put in the program's store, written to the card on approval.
+    store: Changes,
     /// What the round drew, to tell whether a tap tried next changes it.
     scene: Option<Scene>,
     /// What's on screen: the test round's cards and the approval card.
@@ -147,6 +150,65 @@ fn file(id: &ProgramId, suffix: &str) -> std::io::Result<std::path::PathBuf> {
     sdcard::data_file(&format!("live-{}{suffix}", id.as_str()))
 }
 
+/// A program's store on the card: the folder `live-<id>.store`, a file `<key>.json` per value.
+struct CardStore(ProgramId);
+
+impl CardStore {
+    fn value(&self, key: &StoreKey) -> std::io::Result<std::path::PathBuf> {
+        Ok(file(&self.0, ".store")?.join(format!("{}.json", key.as_str())))
+    }
+
+    /// Writes what a run (or a draft's rounds) changed.
+    fn apply(&self, changes: &Changes) -> std::io::Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(file(&self.0, ".store")?)?;
+        for (key, change) in changes {
+            let path = self.value(key)?;
+            match change {
+                Some(value) => sdcard::write_replacing(&path, value.as_bytes())?,
+                None => {
+                    for path in [path.with_extension("new"), path] {
+                        match std::fs::remove_file(path) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Kept for CardStore {
+    fn sizes(&self) -> BTreeMap<StoreKey, usize> {
+        let Ok(dir) = file(&self.0, ".store").and_then(std::fs::read_dir) else { return BTreeMap::new() };
+        dir.flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let key = StoreKey::parse(name.strip_suffix(".json")?).ok()?;
+                Some((key, entry.metadata().ok()?.len() as usize))
+            })
+            .collect()
+    }
+
+    fn read(&self, key: &StoreKey) -> Option<String> {
+        String::from_utf8(sdcard::read_replaced(&self.value(key).ok()?).ok()?).ok()
+    }
+}
+
+/// The programs' ids in the owner's order, a line each.
+const ORDER_FILE: &str = "live-order.txt";
+
+fn save_order(programs: &[Entry]) {
+    let order: String = programs.iter().map(|e| format!("{}\n", e.program.id.as_str())).collect();
+    if let Err(e) = sdcard::data_file(ORDER_FILE).and_then(|p| sdcard::write_replacing(&p, order.as_bytes())) {
+        log::warn!("live: saving the programs' order: {e}");
+    }
+}
+
 /// Loads the programs from the card and starts the `live` thread. `player`: for the sound of a
 /// notification, if there is audio.
 pub fn start(player: Option<Player>) -> Result<()> {
@@ -170,6 +232,10 @@ pub fn start(player: Option<Player>) -> Result<()> {
             }
         }
     }
+    // The owner's order: it is the order of the home screen's pages.
+    let order = sdcard::data_file(ORDER_FILE).and_then(std::fs::read_to_string).unwrap_or_default();
+    let order: Vec<&str> = order.lines().collect();
+    loaded.sort_by_key(|e| order.iter().position(|id| *id == e.program.id.as_str()).unwrap_or(usize::MAX));
     log::info!("{} live programs", loaded.len());
     *PROGRAMS.lock().expect("live lock") = loaded;
     refresh();
@@ -297,7 +363,8 @@ fn run_program(id: &ProgramId, trigger: Trigger, any_hour: bool, event: Option<E
             return postpone(NIGHT_RETRY);
         }
     }
-    let report = run::run(&program, trigger, event.as_ref(), &state, budget, None, never);
+    let shelf = Shelf::new(CardStore(program.id.clone()), Changes::new());
+    let report = run::run(&program, trigger, event.as_ref(), &state, shelf, budget, None, never);
     finish(&program, report, trigger);
 }
 
@@ -315,6 +382,9 @@ fn finish(program: &Program, report: Report, trigger: Trigger) {
         && let Err(e) = file(id, ".state.json").and_then(|p| sdcard::write_replacing(&p, state.as_bytes()))
     {
         log::warn!("live {}: saving state: {e}", id.as_str());
+    }
+    if let Err(e) = CardStore(id.clone()).apply(&report.store) {
+        log::warn!("live {}: writing its store: {e}", id.as_str());
     }
     let summary = match &report.error {
         None => format!("ok in {} ms", report.elapsed.as_millis()),
@@ -500,13 +570,16 @@ fn test_now(test: &Test) -> Result<String, String> {
     let budget = Budget { llm: draft.llm_per_hour.get().max(1), notify: NOTIFY_PER_HOUR as u8 };
     let mut session = testing::Session::default();
     let mut state = "{}".to_owned();
+    let mut store = Changes::new();
     for (step, stubs, at) in test.runs(now) {
         let event = step.why.event().map(|e| Event { name: e.name.as_str().to_owned(), args: e.args.clone(), value: e.value.clone() });
-        let report = run::run(&program, step.why.trigger(), event.as_ref(), &state, budget, Some(&run::Sim { now: at, stubs }), never);
+        let shelf = Shelf::new(Nothing, std::mem::take(&mut store));
+        let mut report = run::run(&program, step.why.trigger(), event.as_ref(), &state, shelf, budget, Some(&run::Sim { now: at, stubs }), never);
         // As on its schedule: what a run saved stays saved, even if it then failed.
         if let Some(saved) = &report.state {
             state.clone_from(saved);
         }
+        store = std::mem::take(&mut report.store);
         session.record(
             step,
             at,
@@ -527,19 +600,27 @@ fn test_now(test: &Test) -> Result<String, String> {
 fn preview_now(draft: Draft, event: Option<Event>) -> String {
     // A draft revised in the same session keeps the tools already allowed for it, and so does a
     // saved program being changed (same name).
-    let earlier = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).map(|p| (p.grants.clone(), p.state.clone(), p.draft.clone()));
+    let earlier = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).map(|p| (p.grants.clone(), p.state.clone(), p.draft.clone(), p.store.clone()));
     let before = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).and_then(|p| p.scene.clone());
     // A tap is tried on what the round before left; a plain round starts afresh.
-    let state = earlier.as_ref().and_then(|(_, state, _)| state.clone()).filter(|_| event.is_some()).unwrap_or_else(|| "{}".into());
-    let notes = draft.notes(earlier.as_ref().map(|(_, _, before)| before));
-    let grants = earlier.map(|(grants, _, _)| grants);
-    let grants = grants.or_else(|| {
+    let state = earlier.as_ref().and_then(|(_, state, _, _)| state.clone()).filter(|_| event.is_some()).unwrap_or_else(|| "{}".into());
+    let store = earlier.as_ref().map(|(_, _, _, store)| store.clone()).filter(|_| event.is_some()).unwrap_or_default();
+    let notes = draft.notes(earlier.as_ref().map(|(_, _, before, _)| before));
+    let grants = earlier.map(|(grants, _, _, _)| grants);
+    // A saved program being changed (same name) keeps its grants, and its store is read.
+    let saved = {
         let programs = PROGRAMS.lock().expect("live lock");
-        programs.iter().find(|e| e.program.name == draft.name).map(|e| e.program.grants.clone())
-    });
+        programs.iter().find(|e| e.program.name == draft.name).map(|e| (e.program.grants.clone(), e.program.id.clone()))
+    };
+    let shelf = match &saved {
+        Some((_, id)) => Shelf::new(CardStore(id.clone()), store),
+        None => Shelf::new(Nothing, store),
+    };
+    let grants = grants.or_else(|| saved.map(|(grants, _)| grants));
     let program = Program::new(ProgramId::from_name("preview"), draft.clone(), grants.unwrap_or_default(), Placement::Card);
     let budget = Budget { llm: draft.llm_per_hour.get().max(1), notify: NOTIFY_PER_HOUR as u8 };
-    let report = run::run(&program, Trigger::Preview, event.as_ref(), &state, budget, None, never);
+    let mut report = run::run(&program, Trigger::Preview, event.as_ref(), &state, shelf, budget, None, never);
+    let store = std::mem::take(&mut report.store);
     // SAFETY: hardware RNG.
     let id = unsafe { sys::esp_random() };
     let shown = show_preview(id, &program, &report);
@@ -548,7 +629,7 @@ fn preview_now(draft: Draft, event: Option<Event>) -> String {
     let state = report.state.clone().or(event.is_some().then_some(state));
     let tap = event.as_ref().filter(|_| report.error.is_none()).map(|e| (e.name.as_str(), before.is_some() && before == report.scene));
     let round = voice_core::live::round_notes(state.as_ref().map_or(0, String::len), tap);
-    *PENDING.lock().expect("pending lock") = Some(Pending { id, draft, grants: report.grants.clone(), state, scene: report.scene.clone(), shown });
+    *PENDING.lock().expect("pending lock") = Some(Pending { id, draft, grants: report.grants.clone(), state, store, scene: report.scene.clone(), shown });
     let mut out = match &report.error {
         None => format!("The test round ran in {} ms.", report.elapsed.as_millis()),
         Some(e) => format!("The test round failed: {e}"),
@@ -561,6 +642,9 @@ fn preview_now(draft: Draft, event: Option<Event>) -> String {
     }
     for note in round {
         out.push_str(&format!("\n{note}"));
+    }
+    if let Some((keys, bytes)) = report.store_usage {
+        out.push_str(&format!("\nIts store holds {keys} key(s), {bytes} of {} bytes.", voice_core::live::store::MAX_TOTAL));
     }
     match &report.scene {
         Some(scene) => {
@@ -717,7 +801,9 @@ fn approve_now(id: u32, placement: Option<Placement>) {
         return;
     };
     let saved = save_new(pending, placement);
-    let place = if placement == Placement::Home { "as the home screen" } else { "as a card on the home screen" };
+    // "Make it the home screen": the page the home screen opens on.
+    let place = if placement == Placement::Home { Place::FirstPage } else { Place::Card };
+    let place = format!("as {}", place.text());
     // The owner reads one line; the assistant is told what happened.
     let (shown, note) = match &saved {
         Ok(program) => {
@@ -732,6 +818,7 @@ fn approve_now(id: u32, placement: Option<Placement>) {
     UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: shown });
     crate::agent::send(crate::agent::Request::Note(note));
     if let Ok(program) = saved {
+        UiHandle.send(UiEvent::ShowLive { id: program.id.as_str().to_owned() });
         run_program(&program.id, Trigger::Start, false, None);
     }
 }
@@ -757,14 +844,24 @@ fn save_new(pending: Pending, placement: Placement) -> Result<Program> {
     if let Ok(p) = file(&id, ".state.json") {
         sdcard::write_replacing(&p, state.as_bytes()).ok();
     }
+    // A revision keeps what the program stored; the rounds' changes go on top.
+    if let Err(e) = CardStore(id.clone()).apply(&pending.store) {
+        log::warn!("live {}: writing its store: {e}", id.as_str());
+    }
     let entry = Entry::new(program.clone(), state, Duration::ZERO);
     match existing {
         Some(i) => {
             UiHandle.send(UiEvent::ClearLive { id: id.as_str().to_owned() });
-            programs[i] = entry;
+            programs.remove(i);
         }
-        None => programs.push(entry),
+        None => {}
     }
+    // The newest home page comes first; a card's place in the order doesn't show.
+    match placement {
+        Placement::Home => programs.insert(0, entry),
+        Placement::Card => programs.push(entry),
+    }
+    save_order(&programs);
     drop(programs);
     refresh();
     Ok(program)
@@ -782,6 +879,7 @@ pub struct Summary {
     pub on_wake: bool,
     pub attention: Attention,
     pub placement: Placement,
+    pub place: Place,
     pub level: voice_core::live::Level,
     pub enabled: bool,
     pub last: Option<String>,
@@ -791,11 +889,11 @@ pub struct Summary {
 }
 
 pub fn list() -> Vec<Summary> {
-    PROGRAMS
-        .lock()
-        .expect("live lock")
+    let programs = PROGRAMS.lock().expect("live lock");
+    programs
         .iter()
-        .map(|e| Summary {
+        .enumerate()
+        .map(|(i, e)| Summary {
             id: e.program.id.as_str().to_owned(),
             name: e.program.name.as_str().to_owned(),
             purpose: e.program.purpose.as_str().to_owned(),
@@ -805,6 +903,7 @@ pub fn list() -> Vec<Summary> {
             on_wake: e.program.on_wake == OnWake::Run,
             attention: e.program.attention,
             placement: e.program.placement,
+            place: place_of(&programs, i),
             level: e.program.level,
             enabled: e.program.enabled,
             last: e.last.clone(),
@@ -813,6 +912,15 @@ pub fn list() -> Vec<Summary> {
             hosts: e.program.fetch_hosts.iter().map(str::to_owned).collect(),
         })
         .collect()
+}
+
+/// Where a program is on the home screen: the first of the pages is the first one listed.
+fn place_of(programs: &[Entry], i: usize) -> Place {
+    match programs[i].program.placement {
+        Placement::Card => Place::Card,
+        Placement::Home if programs[..i].iter().any(|e| e.program.placement == Placement::Home) => Place::Page,
+        Placement::Home => Place::FirstPage,
+    }
 }
 
 /// The program named (by id, or by name ignoring case).
@@ -857,6 +965,42 @@ pub fn set_enabled(query: &str, enabled: bool) -> Result<String> {
     Ok(name)
 }
 
+/// Moves a program on the home screen; its name and where it is now (making the only page a
+/// page leaves it the first).
+pub fn place(query: &str, place: Place) -> Result<(String, Place)> {
+    let mut programs = PROGRAMS.lock().expect("live lock");
+    let mut i = find(&programs, query)?;
+    programs[i].program.placement = place.placement();
+    if place == Place::FirstPage {
+        let entry = programs.remove(i);
+        programs.insert(0, entry);
+        i = 0;
+    }
+    let entry = &programs[i];
+    let path = file(&entry.program.id, ".json")?;
+    sdcard::write_replacing(&path, serde_json::to_string_pretty(&entry.program)?.as_bytes())?;
+    save_order(&programs);
+    if let Some(scene) = entry.scene.clone().filter(|_| entry.program.enabled) {
+        UiHandle.send(UiEvent::LiveScene { id: entry.program.id.as_str().to_owned(), placement: entry.program.placement, scene: Box::new(scene) });
+    }
+    let done = (entry.program.name.as_str().to_owned(), place_of(&programs, i));
+    drop(programs);
+    refresh();
+    Ok(done)
+}
+
+/// Turns the home screen to a program (its page, or the page its cards are on); its name.
+pub fn show(query: &str) -> Result<String> {
+    let programs = PROGRAMS.lock().expect("live lock");
+    let entry = &programs[find(&programs, query)?];
+    let name = entry.program.name.as_str().to_owned();
+    if !entry.program.enabled {
+        bail!("{name} is paused, so it isn't on the screen; resume it first");
+    }
+    UiHandle.send(UiEvent::ShowLive { id: entry.program.id.as_str().to_owned() });
+    Ok(name)
+}
+
 /// The scenes running programs have on screen, with where they go.
 pub fn scenes() -> Vec<(Placement, Scene)> {
     PROGRAMS
@@ -878,7 +1022,11 @@ pub fn delete(query: &str) -> Result<String> {
             std::fs::remove_file(path).ok();
         }
     }
+    if let Ok(path) = file(&entry.program.id, ".store") {
+        std::fs::remove_dir_all(path).ok();
+    }
     UiHandle.send(UiEvent::ClearLive { id: entry.program.id.as_str().to_owned() });
+    save_order(&programs);
     drop(programs);
     refresh();
     Ok(entry.program.name.as_str().to_owned())
@@ -889,11 +1037,12 @@ pub fn refresh() {
     let rows = list()
         .into_iter()
         .map(|p| {
-            let mut detail = format!(
-                "{} · {}",
-                capitalized(&p.schedule),
-                if p.placement == Placement::Home { "the home screen" } else { "a card" }
-            );
+            let place = match p.place {
+                Place::Card => "a card",
+                Place::Page => "a page",
+                Place::FirstPage => "the first page",
+            };
+            let mut detail = format!("{} · {place}", capitalized(&p.schedule));
             if let Some(allows) = p.attention.allows() {
                 detail.push_str(&format!(" · {allows}"));
             }
@@ -906,7 +1055,7 @@ pub fn refresh() {
                 detail.push_str(&format!(" · last run {last}"));
             }
             let failing = p.needs_permission.is_some() || p.last.as_deref().is_some_and(|l| l.starts_with("failed"));
-            w7c_ui::LiveRow { id: p.id, name: p.name, detail, enabled: p.enabled, failing }
+            w7c_ui::LiveRow { id: p.id, name: p.name, detail, enabled: p.enabled, failing, place: p.place }
         })
         .collect();
     UiHandle.send(UiEvent::LivePrograms(rows));

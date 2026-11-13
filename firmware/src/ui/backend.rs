@@ -8,7 +8,7 @@ use voice_core::capture::SessionKind;
 use voice_core::web::RecordingId;
 use esp_idf_svc::hal::cpu::Core;
 use w7c_ui::{
-    Backend, CaptureKind, Change, Dictation, ListAction, LocalTime, NotesAction, ScreenPower, Speaker, Talk, UiEvent, UiHandle, WidgetInput,
+    Backend, CaptureKind, Change, Dictation, Front, ListAction, LocalTime, NotesAction, ScreenPower, Speaker, Talk, UiEvent, UiHandle, WidgetInput,
 };
 
 use crate::agent::{self, Request};
@@ -215,6 +215,7 @@ impl Backend for FirmwareBackend {
             LiveAction::Pause(id) => crate::live::set_enabled(id, false),
             LiveAction::Resume(id) => crate::live::set_enabled(id, true),
             LiveAction::Delete(id) => crate::live::delete(id),
+            LiveAction::Place(id, place) => crate::live::place(id, *place).map(|(name, _)| name),
         };
         match result {
             Ok(name) => log::info!("live {name}: {action:?} on the screen"),
@@ -242,9 +243,17 @@ impl Backend for FirmwareBackend {
         agent::send(Request::Stop);
     }
 
+    fn answer(&self, id: u32, ok: bool) {
+        crate::confirm::answer(id, ok);
+    }
+
+    fn front_changed(&self, front: Front) {
+        log::info!("in front: {front:?}");
+        super::set_front(front);
+    }
+
     fn scene_dismissed(&self) {
-        // A question on screen (a confirmation, a test round's buttons) counts as declined.
-        crate::confirm::answer_pending(false);
+        // A test round on screen counts as declined.
         crate::live::dismiss_preview();
         agent::send(Request::SceneDismissed);
     }
@@ -305,7 +314,7 @@ impl Backend for FirmwareBackend {
         let (action, value) = widget.used(how).map_or((None, None), |(action, value)| (Some(action), value));
         match action {
             Some(Action::Say(say)) => agent::send(Request::Text(say.say.clone())),
-            Some(Action::Tool(tool)) if crate::confirm::answer(tool) || crate::live::answer(tool, value.clone()) => {}
+            Some(Action::Tool(tool)) if crate::live::answer(tool, value.clone()) => {}
             Some(Action::Tool(tool)) => agent::send(Request::WidgetTool(tool.clone(), value)),
             // Only a live program's scene has these, and there they're bound to the program
             // (a tool action) before they reach the screen.

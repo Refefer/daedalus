@@ -76,7 +76,7 @@ pub const QUIET: &[&str] = &[
     "get_device_status", "set_volume", "set_brightness", "set_theme", "screen_off", "ui_show", "ui_update", "ui_clear", "ui_layout",
     "timer_set", "timer_list", "timer_cancel", "reminder_set", "reminder_list", "reminder_cancel", "recording_start",
     "recording_stop", "notes_start", "notes_correct", "list_add", "list_check", "list_edit", "list_remove", "list_delete",
-    "end_conversation", "live_pause", "live_resume", "live_delete",
+    "end_conversation", "live_pause", "live_resume", "live_delete", "live_show", "live_place",
 ];
 
 /// The tool definitions sent with every chat request: the device's own, then the approved tools
@@ -444,6 +444,23 @@ fn live_tools(authoring: bool) -> Vec<Value> {
         function_tool("live_pause", "Pause a live program: its cards stay as they are and it stops updating.", name()),
         function_tool("live_resume", "Resume a paused live program.", name()),
         function_tool("live_run_now", "Run a live program now, to refresh what it shows (\"update the headlines\").", name()),
+        function_tool(
+            "live_show",
+            "Put a live program in front of the user: the home screen turns to its page, or to the page its cards \
+             are on (\"show the headlines\", \"go to the weather\"). It closes a scene of yours.",
+            name(),
+        ),
+        function_tool(
+            "live_place",
+            "Move a live program on the home screen. The home screen has pages the user swipes between: each \
+             program is one page (\"page\"), or the first page, the one the home screen opens on (\"first_page\": \
+             \"make the headlines my home screen\"), or its cards sit with the others' on the home page (\"card\").",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string" }, "place": { "type": "string", "enum": ["card", "page", "first_page"] } },
+                "required": ["name", "place"],
+            }),
+        ),
         function_tool("live_delete", "Delete a live program and its cards (asks the user to confirm on screen).", name()),
         function_tool(
             "live_log",
@@ -632,14 +649,15 @@ impl Agent {
                 let live = crate::live::scenes();
                 let live: Vec<_> = live.iter().map(|(placement, scene)| (*placement, scene)).collect();
                 let preview = crate::live::preview_shown();
-                let shown = voice_core::live::on_screen(self.scene.as_ref().or(preview.as_ref()), &self.home, &live);
+                let shown = voice_core::live::on_screen(self.scene.as_ref().or(preview.as_ref()), &self.home, &live, crate::ui::home_page());
                 let what = match (&self.scene, &preview, live.is_empty()) {
                     (Some(_), _, _) => "your scene",
                     (None, Some(_), _) => "the test round of the live program being written, with its approval card",
                     (None, None, true) => "the home screen",
                     (None, None, false) => "the home screen with live programs' cards",
                 };
-                ToolResult::ok(format!("On screen: {what}.\n{}", shown.layout_map()))
+                let covering = crate::ui::covering().map(|c| format!(" The user has {c} open in front of it.")).unwrap_or_default();
+                ToolResult::ok(format!("On screen: {what}.{covering}\n{}", shown.layout_map()))
             }
             "timer_set" => {
                 let (Some(seconds), Some(label)) = (int("seconds"), text("label")) else {
@@ -905,7 +923,7 @@ impl Agent {
                          the tools it was allowed. Change what the user asked and nothing else, then call live_preview \
                          with the whole program. Its current program:\n{current}\n\nInstructions:\n{}",
                         draft.name.as_str(),
-                        if placement == voice_core::live::Placement::Home { "as the home screen" } else { "as a card on home" },
+                        if placement == voice_core::live::Placement::Home { "as a page of the home screen" } else { "as a card on the home screen" },
                         voice_core::live::AUTHORING_GUIDE
                     ),
                     // The script, the rest of the draft and the guide.
@@ -968,7 +986,7 @@ impl Agent {
                             p.id,
                             p.purpose,
                             p.schedule,
-                            if p.placement == voice_core::live::Placement::Home { "as the home screen" } else { "as a card" },
+                            format!("as {}", p.place.text()),
                             if p.enabled { "" } else { ", paused" },
                             if p.tools.is_empty() { String::new() } else { format!(", tools {}", p.tools.join(", ")) },
                             p.last.as_deref().unwrap_or("not yet"),
@@ -998,6 +1016,27 @@ impl Agent {
                 match crate::live::log_tail(name, 30) {
                     Ok(log) if log.is_empty() => ToolResult::ok("The log is empty."),
                     Ok(log) => ToolResult::ok(log),
+                    Err(e) => ToolResult::error(format!("{e:#}")),
+                }
+            }
+            "live_show" => {
+                let Some(program) = text("name") else { return ToolResult::error("name is required") };
+                match crate::live::show(program) {
+                    Ok(program) => {
+                        self.scene = None;
+                        self.ui.send(UiEvent::ClearScene);
+                        ToolResult::ok(format!("{program} is on the screen"))
+                    }
+                    Err(e) => ToolResult::error(format!("{e:#}")),
+                }
+            }
+            "live_place" => {
+                let Some(program) = text("name") else { return ToolResult::error("name is required") };
+                let Some(place) = args.get("place").and_then(|p| serde_json::from_value::<voice_core::live::Place>(p.clone()).ok()) else {
+                    return ToolResult::error("place is \"card\", \"page\" or \"first_page\"");
+                };
+                match crate::live::place(program, place) {
+                    Ok((program, place)) => ToolResult::ok(format!("{program} is now {}", place.text())),
                     Err(e) => ToolResult::error(format!("{e:#}")),
                 }
             }

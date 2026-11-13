@@ -29,6 +29,7 @@ fn programs() -> Value {
                 "on_wake": p.on_wake,
                 "attention": p.attention,
                 "placement": if p.placement == Placement::Home { "home" } else { "card" },
+                "place": p.place,
                 "level": if p.level == Level::Unrestricted { "unrestricted" } else { "restricted" },
                 "enabled": p.enabled,
                 "last": p.last,

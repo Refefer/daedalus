@@ -12,6 +12,8 @@ pub mod snapshot;
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -19,7 +21,7 @@ use esp_idf_svc::sys;
 use voice_core::scene::Scene;
 use voice_core::settings::Settings;
 use w7c_ui::slint::{self, ComponentHandle};
-use w7c_ui::{App, UiEvent};
+use w7c_ui::{App, Front, UiEvent};
 
 use crate::audio::Audio;
 use crate::board::battery::Battery;
@@ -31,6 +33,52 @@ use platform::{EspPlatform, Stats};
 
 /// The app, once created; the platform consults it for touches (screen wake) and the benchmark.
 pub type AppSlot = Rc<RefCell<Weak<App>>>;
+
+/// What the user is looking at, as the UI last reported it.
+static FRONT: Mutex<Front> = Mutex::new(Front::Home { page: 0 });
+/// The home screen's page shown, or last shown.
+static HOME_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+fn set_front(front: Front) {
+    if let Front::Home { page } = front {
+        HOME_PAGE.store(page, Ordering::Relaxed);
+    }
+    *FRONT.lock().expect("front lock") = front;
+}
+
+/// What the user is looking at.
+pub fn front() -> Front {
+    *FRONT.lock().expect("front lock")
+}
+
+/// The home screen's page shown, or last shown, as `voice_core::live::pages` counts them.
+pub fn home_page() -> usize {
+    HOME_PAGE.load(Ordering::Relaxed)
+}
+
+/// The screen the user has open over the home screen and the assistant's scene, if any, as the
+/// assistant is told of it.
+pub fn covering() -> Option<&'static str> {
+    match front() {
+        Front::Scene | Front::Home { .. } => None,
+        Front::Notes => Some("the notes screen"),
+        Front::Lists => Some("the lists screen"),
+        Front::Settings => Some("settings"),
+        Front::Setup => Some("Wi-Fi setup"),
+    }
+}
+
+/// [`front`] for the status page.
+pub fn front_name() -> String {
+    match front() {
+        Front::Scene => "scene".to_owned(),
+        Front::Home { page } => format!("home/{page}"),
+        Front::Notes => "notes".to_owned(),
+        Front::Lists => "lists".to_owned(),
+        Front::Settings => "settings".to_owned(),
+        Front::Setup => "setup".to_owned(),
+    }
+}
 
 /// How often render statistics are logged.
 const STATS_EVERY: Duration = Duration::from_secs(10);

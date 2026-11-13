@@ -8,22 +8,23 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use voice_core::display_text::sanitize;
-use voice_core::live::Placement;
+use voice_core::live::{Place, Placement};
 use voice_core::reminders::LocalDate;
 use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{AfterAnswer, NightScreen, Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString, WakeWord};
 
 use crate::events::{
-    CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesAction, NotesShown, NotesState, ReminderRow, SetupStatus, Talk, UiEvent,
-    WebStatus, WifiStatus,
+    CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesAction, NotesShown, NotesState, Question, ReminderRow, SetupStatus, Talk,
+    UiEvent, WebStatus, WifiStatus,
 };
 use crate::lists_view::Section;
 use crate::lists_view;
 use crate::notes_view::{self, NotesPage};
 use crate::scene_view::{self, Shown};
+use crate::view::{self, Base, Cover, Front, Go, NotesShowing, View};
 use crate::{
-    AppWindow, AssistantState, CanvasActions, Clock, ItemData, KeyboardModel, ListsModel, NetworkRow, NotesModel, NotesPhase, Screen, SettingsModel, Setup, Speaker,
-    Status, Theme, TimerChip, TranscriptEntry,
+    AppWindow, AssistantState, CanvasActions, Clock, ItemData, KeyboardModel, ListsModel, NetworkRow, NotesModel, NotesPhase, SettingsModel, Setup, Speaker,
+    Status, Theme, TimerChip, TranscriptEntry, ViewKind,
 };
 
 /// Wall-clock time in the configured zone.
@@ -112,6 +113,10 @@ pub trait Backend {
     fn live_action(&self, action: LiveAction);
     /// The user tapped Home over the assistant's scene: it's gone.
     fn scene_dismissed(&self);
+    /// The tap on a question asked with [`UiEvent::Ask`].
+    fn answer(&self, id: u32, ok: bool);
+    /// What the user is looking at changed.
+    fn front_changed(&self, front: Front);
     /// The microphone button: held, tapped, or let go (see [`Talk`]).
     fn talk(&self, talk: Talk);
     /// Stop speaking or listening.
@@ -192,30 +197,35 @@ pub struct App {
     backend: Rc<dyn Backend>,
     settings: RefCell<Settings>,
     home: RefCell<Scene>,
-    /// A scene shown over the home scene.
+    /// The screen in front ([`App::go`] changes it).
+    view: Cell<View>,
+    /// The view the backend was last told about.
+    front_sent: Cell<Front>,
+    /// The assistant's scene, shown in place of the home screen's pages.
     overlay: RefCell<Option<Scene>>,
+    /// The confirmation asked for ([`UiEvent::Ask`]), and whether stopping the recording is.
+    ask: RefCell<Option<Question>>,
+    stop_asked: Cell<bool>,
     /// Live programs' scenes, by program id, in the order they arrived.
     live: RefCell<Vec<(String, Placement, Scene)>>,
+    /// A live program to turn to when its scene comes ([`UiEvent::ShowLive`]).
+    turn_to: RefCell<Option<String>>,
     /// What the canvas shows: the agent's scene, a live program's home, or home with live cards.
     canvas: RefCell<Scene>,
     /// When the countdowns on the canvas end (kept across redraws).
     countdowns: RefCell<Vec<scene_view::CountdownEnd>>,
-    /// The notes on the notes screen, and whether the screen is open.
+    /// The notes on the notes screen.
     notes: RefCell<Option<NotesShown>>,
-    notes_open: Cell<bool>,
     lists: RefCell<voice_core::lists::Lists>,
     reminders: RefCell<Vec<ReminderRow>>,
     live_rows: RefCell<Vec<LiveRow>>,
-    /// The lists screen is open, and the section it shows.
-    lists_open: Cell<bool>,
+    /// The section the lists screen shows.
     lists_section: RefCell<Section>,
     /// Lists arrived from the card at least once.
     lists_loaded: Cell<bool>,
     /// The page of the notes shown, and the page each row on the left opens.
     notes_page: RefCell<NotesPage>,
     notes_pages: RefCell<Vec<NotesPage>>,
-    /// These notes were opened from All notes, so closing them goes back there.
-    notes_from_list: Cell<bool>,
     /// The to-dos picked on the notes screen (positions in `Notes::todo_items`).
     notes_picked: RefCell<BTreeSet<usize>>,
     shown: RefCell<Vec<Shown>>,
@@ -284,21 +294,23 @@ impl App {
             backend,
             settings: RefCell::new(settings),
             home: RefCell::new(home),
+            view: Cell::new(View::START),
+            front_sent: Cell::new(View::START.front()),
             overlay: RefCell::new(None),
+            ask: RefCell::new(None),
+            stop_asked: Cell::new(false),
             live: RefCell::new(Vec::new()),
+            turn_to: RefCell::new(None),
             canvas: RefCell::new(Scene::default_home()),
             countdowns: RefCell::default(),
             notes: RefCell::new(None),
-            notes_open: Cell::new(false),
             lists: RefCell::default(),
             reminders: RefCell::default(),
             live_rows: RefCell::default(),
-            lists_open: Cell::new(false),
             lists_section: RefCell::new(Section::First),
             lists_loaded: Cell::new(false),
             notes_page: RefCell::new(NotesPage::Summary),
             notes_pages: RefCell::new(Vec::new()),
-            notes_from_list: Cell::new(false),
             notes_picked: RefCell::new(BTreeSet::new()),
             shown: RefCell::new(Vec::new()),
             transcript,
@@ -413,7 +425,11 @@ impl App {
                 self.render_lists();
             }
             UiEvent::LivePrograms(rows) => {
+                self.window.global::<Status>().set_apps(!rows.is_empty());
                 *self.live_rows.borrow_mut() = rows;
+                if self.order_live() {
+                    self.render_scene();
+                }
                 self.render_lists();
             }
             UiEvent::Ringing(labels) => {
@@ -423,6 +439,23 @@ impl App {
                 }
                 let labels: Vec<SharedString> = labels.iter().map(|l| sanitize(l, false).as_ref().into()).collect();
                 status.set_ringing(ModelRc::new(VecModel::from(labels)));
+                self.show_prompt();
+            }
+            UiEvent::Ask(question) => {
+                self.last_activity.set(Instant::now());
+                self.wake();
+                status.set_ask_title(sanitize(&question.title, false).as_ref().into());
+                status.set_ask_detail(sanitize(&question.detail, false).as_ref().into());
+                *self.ask.borrow_mut() = Some(question);
+                self.show_prompt();
+            }
+            UiEvent::AskDone { id } => {
+                let mut ask = self.ask.borrow_mut();
+                if ask.as_ref().is_some_and(|q| q.id == id) {
+                    *ask = None;
+                    drop(ask);
+                    self.show_prompt();
+                }
             }
             UiEvent::Wake => {
                 self.last_activity.set(Instant::now());
@@ -467,6 +500,7 @@ impl App {
                     *self.overlay.borrow_mut() = None;
                 } else {
                     *self.overlay.borrow_mut() = Some(*scene);
+                    self.go(Go::Scene);
                 }
                 self.render_scene();
             }
@@ -484,8 +518,11 @@ impl App {
                         None => live.push((id, placement, *scene)),
                     }
                 }
+                self.order_live();
+                self.turn_to_live();
                 self.render_scene();
             }
+            UiEvent::ShowLive { id } => self.show_live(id),
             UiEvent::ClearLive { id } => {
                 let before = self.live.borrow().len();
                 self.live.borrow_mut().retain(|(i, _, _)| *i != id);
@@ -505,19 +542,14 @@ impl App {
                 }
                 *self.notes.borrow_mut() = Some(*shown);
                 if opens {
-                    self.notes_open.set(true);
-                    self.notes_from_list.set(false);
-                    self.lists_open.set(false);
-                    self.window.global::<NotesModel>().set_browsing(false);
+                    self.go(Go::Notes(NotesShowing::Session { from_all: false }));
                 }
                 self.render_notes();
             }
             UiEvent::NoteSessions(rows) => {
                 let model = self.window.global::<NotesModel>();
                 model.set_sessions(ModelRc::new(VecModel::from(notes_view::session_rows(rows))));
-                model.set_browsing(true);
-                self.notes_open.set(true);
-                self.lists_open.set(false);
+                self.go(Go::Notes(NotesShowing::All));
                 self.render_notes();
             }
             UiEvent::Web(status) => self.apply_web(status),
@@ -537,7 +569,8 @@ impl App {
                     }
                     None => {
                         status.set_capture_kind(0);
-                        status.set_capture_confirm(false);
+                        self.stop_asked.set(false);
+                        self.show_prompt();
                     }
                 }
             }
@@ -625,7 +658,7 @@ impl App {
             // Taking notes keeps the screen bright: the notes are on it.
             let busy = status.get_assistant() != AssistantState::Idle
                 || status.get_capture_kind() == 2
-                || self.window.get_screen() != Screen::Home;
+                || self.view.get().cover() != Cover::None;
             ScreenState::Awake { idle_for: if busy { Duration::ZERO } else { self.last_activity.get().elapsed() } }
         };
         match sleep_step(screen, night, sleep_after) {
@@ -652,16 +685,142 @@ impl App {
         f(&self.canvas.borrow())
     }
 
-    /// What the canvas shows ([`voice_core::live::on_screen`]).
-    fn compose_canvas(&self) -> Scene {
+    /// The home screen's pages now.
+    fn page_count(&self) -> usize {
         let live = self.live.borrow();
         let live: Vec<(Placement, &Scene)> = live.iter().map(|(_, p, s)| (*p, s)).collect();
-        voice_core::live::on_screen(self.overlay.borrow().as_ref(), &self.home.borrow(), &live)
+        voice_core::live::pages(&self.home.borrow(), &live).len()
+    }
+
+    /// Changes the screen in front ([`view::go`]); whether the canvas now shows something else
+    /// (the caller redraws it with [`App::render_scene`]).
+    fn go(&self, go: Go) -> bool {
+        let before = self.view.get();
+        let after = view::go(before, go, self.overlay.borrow().is_some(), self.page_count());
+        if after == before {
+            return false;
+        }
+        self.view.set(after);
+        let status = self.window.global::<Status>();
+        self.window.set_view(match after.front() {
+            Front::Scene | Front::Home { .. } => ViewKind::Home,
+            Front::Notes => ViewKind::Notes,
+            Front::Lists => ViewKind::Lists,
+            Front::Settings => ViewKind::Settings,
+            Front::Setup => ViewKind::Setup,
+        });
+        self.window.global::<NotesModel>().set_browsing(after.base() == Base::Notes(NotesShowing::All));
+        status.set_scene_shown(after.on_scene());
+        status.set_page(after.page() as i32);
+        // What belonged to the view left goes with it.
+        status.set_capture_menu(false);
+        if after.base() != Base::Lists {
+            self.window.global::<KeyboardModel>().set_open(false);
+        }
+        if after.cover() != Cover::None {
+            self.window.set_transcript_open(false);
+        }
+        if self.front_sent.replace(after.front()) != after.front() {
+            self.backend.front_changed(after.front());
+        }
+        (after.page(), after.on_scene()) != (before.page(), before.on_scene())
+    }
+
+    /// The question in front, if any ([`view::prompt`]).
+    fn show_prompt(&self) {
+        let status = self.window.global::<Status>();
+        status.set_prompt(view::prompt(status.get_ringing().row_count() > 0, self.ask.borrow().is_some(), self.stop_asked.get()));
+    }
+
+    /// What the canvas shows ([`voice_core::live::on_screen`]): the assistant's scene when it's
+    /// in front, else the home screen's page.
+    fn compose_canvas(&self) -> Scene {
+        // The scene or a page may be gone.
+        self.go(Go::Settle);
+        let view = self.view.get();
+        self.window.global::<Status>().set_pages(self.page_count() as i32);
+        let live = self.live.borrow();
+        let live: Vec<(Placement, &Scene)> = live.iter().map(|(_, p, s)| (*p, s)).collect();
+        let overlay = self.overlay.borrow();
+        voice_core::live::on_screen(overlay.as_ref().filter(|_| view.on_scene()), &self.home.borrow(), &live, view.page())
+    }
+
+    /// Takes the assistant's scene down (the caller redraws the canvas); the backend is told.
+    fn dismiss_scene(&self) {
+        if self.overlay.borrow_mut().take().is_some() {
+            self.backend.scene_dismissed();
+        }
+    }
+
+    /// Turns to the page of the live program asked for, once it has a scene; whether it did.
+    fn turn_to_live(&self) -> bool {
+        let live = self.live.borrow();
+        let mut turn_to = self.turn_to.borrow_mut();
+        let Some(index) = turn_to.as_ref().and_then(|id| live.iter().position(|(i, _, _)| i == id)) else { return false };
+        *turn_to = None;
+        // Its own page, or the one after the programs' pages, where the cards are.
+        let before = if live[index].1 == Placement::Home { &live[..index] } else { &live[..] };
+        let page = before.iter().filter(|(_, p, _)| *p == Placement::Home).count();
+        drop(live);
+        self.go(Go::Page(page));
+        true
+    }
+
+    /// Puts the programs' scenes in the order the programs are listed in (which is the order
+    /// of their pages); whether that changed it.
+    fn order_live(&self) -> bool {
+        let rows = self.live_rows.borrow();
+        let mut live = self.live.borrow_mut();
+        let at = |id: &String| rows.iter().position(|r| r.id == *id).unwrap_or(usize::MAX);
+        if live.is_sorted_by_key(|(id, _, _)| at(id)) {
+            return false;
+        }
+        live.sort_by_key(|(id, _, _)| at(id));
+        true
+    }
+
+    /// The live programs on the lists screen (the top bar's button).
+    fn show_apps(&self) {
+        *self.lists_section.borrow_mut() = Section::Live;
+        self.show_lists();
+    }
+
+    /// The lists screen (the top bar's button).
+    fn show_lists(&self) {
+        self.go(Go::Lists);
+        self.backend.refresh_lists();
+        self.render_lists();
+    }
+
+    /// The home screen, turned to a live program: its page once its scene is there, and the
+    /// page last shown until then. The assistant's scene makes way.
+    fn show_live(&self, id: String) {
+        self.dismiss_scene();
+        *self.turn_to.borrow_mut() = Some(id);
+        if !self.turn_to_live() {
+            self.go(Go::Page(self.view.get().page()));
+        }
+        self.render_scene();
+    }
+
+    /// The Home button: the first page of the home screen, without the assistant's scene.
+    fn go_home(&self) {
+        let had_scene = self.overlay.borrow().is_some();
+        self.dismiss_scene();
+        if self.go(Go::Home) || had_scene {
+            self.render_scene();
+        }
+    }
+
+    /// A swipe across the home screen: the page after (1) or before (-1), if there is one.
+    fn turn_page(&self, by: i32) {
+        if self.go(Go::Turn(by)) {
+            self.render_scene();
+        }
     }
 
     fn render_scene(&self) {
         self.canvas_changed();
-        self.window.global::<Status>().set_scene_shown(self.overlay.borrow().is_some());
         *self.canvas.borrow_mut() = self.compose_canvas();
         let style = self.scene_style();
         self.drawn_style.set(Some((self.window.global::<Theme>().get_dark(), style.custom_colors)));
@@ -670,7 +829,6 @@ impl App {
         self.with_scene(|scene| scene_view::anchor_countdowns(scene, &self.shown.borrow(), now_s, &mut self.countdowns.borrow_mut()));
         self.window.set_cards(cards);
         self.window.set_cards_height(height);
-        self.show_screens();
         // Restarted by each new scene: only the latest one's charts are drawn.
         self.plot_timer.start(slint::TimerMode::SingleShot, PLOT_AFTER, || with_app(App::plot_charts));
     }
@@ -688,10 +846,7 @@ impl App {
     /// Whether the canvas can be seen: the screen is on (dimmed counts) and no other screen
     /// covers it. Charts' plots are only kept while it can.
     fn canvas_seen(&self) -> bool {
-        self.power.get() != ScreenPower::Off
-            && self.window.get_screen() == Screen::Home
-            && !self.window.get_notes_visible()
-            && !self.window.get_lists_visible()
+        self.power.get() != ScreenPower::Off && matches!(self.view.get().front(), Front::Scene | Front::Home { .. })
     }
 
     /// Colours for the scene: the setting, and the theme's colours for images.
@@ -771,18 +926,10 @@ impl App {
             model.set_pickable(r.pickable as i32);
             model.set_picked(picked.len() as i32);
         }
-        self.show_screens();
-    }
-
-    /// The notes or lists screen over the canvas; the agent's own scenes go over both.
-    fn show_screens(&self) {
-        let free = self.overlay.borrow().is_none();
-        self.window.set_notes_visible(self.notes_open.get() && free);
-        self.window.set_lists_visible(self.lists_open.get() && free);
     }
 
     fn render_lists(&self) {
-        if self.lists_open.get() {
+        if self.view.get().base() == Base::Lists {
             let model = self.window.global::<ListsModel>();
             let r = lists_view::render(
                 &self.lists.borrow(),
@@ -802,7 +949,6 @@ impl App {
             model.set_message(r.message.into());
             model.set_available(self.lists_loaded.get());
         }
-        self.show_screens();
     }
 
     /// The list the lists screen shows, if it shows one.
@@ -833,38 +979,44 @@ impl App {
                 }
             }
         };
-        status.on_stop_capture(on(|app| app.backend.stop_capture()));
+        status.on_ask_stop_capture(on(|app| {
+            app.stop_asked.set(true);
+            app.show_prompt();
+        }));
+        status.on_keep_capture(on(|app| {
+            app.stop_asked.set(false);
+            app.show_prompt();
+        }));
+        status.on_stop_capture(on(|app| {
+            app.stop_asked.set(false);
+            app.show_prompt();
+            app.backend.stop_capture();
+        }));
+        let weak = Rc::downgrade(self);
+        status.on_answer(move |ok| {
+            if let Some(app) = weak.upgrade() {
+                let asked = app.ask.borrow_mut().take();
+                app.show_prompt();
+                if let Some(question) = asked {
+                    app.backend.answer(question.id, ok);
+                }
+            }
+        });
         status.on_dismiss_timers(on(|app| {
             app.window.global::<Status>().set_ringing(ModelRc::default());
+            app.show_prompt();
             app.backend.dismiss_timers();
         }));
         status.on_show_notes(on(|app| {
-            app.notes_open.set(true);
-            app.notes_from_list.set(false);
-            app.lists_open.set(false);
-            app.window.global::<NotesModel>().set_browsing(false);
+            app.go(Go::Notes(NotesShowing::Session { from_all: false }));
             app.render_notes();
         }));
-        status.on_go_home(on(|app| {
-            app.lists_open.set(false);
-            app.notes_open.set(false);
-            if app.overlay.borrow_mut().take().is_some() {
-                app.render_scene();
-                app.backend.scene_dismissed();
-            }
-            app.show_screens();
-        }));
-        status.on_show_lists(on(|app| {
-            app.lists_open.set(true);
-            app.notes_open.set(false);
-            app.backend.refresh_lists();
-            app.render_lists();
-            app.render_notes();
-        }));
+        status.on_go_home(on(|app| app.go_home()));
+        status.on_show_apps(on(|app| app.show_apps()));
+        status.on_show_lists(on(|app| app.show_lists()));
         let lists_model = self.window.global::<ListsModel>();
         lists_model.on_close(on(|app| {
-            app.lists_open.set(false);
-            app.render_lists();
+            app.go(Go::CloseLists);
         }));
         let weak = Rc::downgrade(self);
         lists_model.on_select(move |i| {
@@ -916,6 +1068,23 @@ impl App {
             if let Some(app) = weak.upgrade() {
                 let id = id.to_string();
                 app.backend.live_action(if run { LiveAction::Resume(id) } else { LiveAction::Pause(id) });
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_live_show(move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.show_live(id.to_string());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_live_place(move |id, place| {
+            if let Some(app) = weak.upgrade() {
+                let place = match place {
+                    0 => Place::Card,
+                    1 => Place::Page,
+                    _ => Place::FirstPage,
+                };
+                app.backend.live_action(LiveAction::Place(id.to_string(), place));
             }
         });
         let weak = Rc::downgrade(self);
@@ -987,21 +1156,17 @@ impl App {
                 let shown = app.notes.borrow().as_ref().is_some_and(|n| n.id == id.as_str());
                 if shown {
                     *app.notes.borrow_mut() = None;
-                    app.notes_from_list.set(false);
                 }
                 app.backend.notes_action(NotesAction::Delete { id: id.to_string() });
             }
         });
         notes_model.on_close(on(|app| {
-            let model = app.window.global::<NotesModel>();
-            if !model.get_browsing() && app.notes_from_list.get() {
+            let from_all = app.view.get().base() == Base::Notes(NotesShowing::Session { from_all: true });
+            app.go(Go::CloseNotes);
+            if from_all {
                 // Back to All notes (asked again: a title may have changed since).
-                app.notes_from_list.set(false);
                 app.backend.list_notes();
-                return;
             }
-            app.notes_open.set(false);
-            model.set_browsing(false);
             app.render_notes();
         }));
         let weak = Rc::downgrade(self);
@@ -1017,8 +1182,7 @@ impl App {
         let weak = Rc::downgrade(self);
         notes_model.on_open_session(move |id| {
             if let Some(app) = weak.upgrade() {
-                app.window.global::<NotesModel>().set_browsing(false);
-                app.notes_from_list.set(true);
+                app.go(Go::Notes(NotesShowing::Session { from_all: true }));
                 app.backend.open_notes(id.as_str());
             }
         });
@@ -1029,8 +1193,7 @@ impl App {
             }
         });
         status.on_open_settings(on(|app| {
-            app.window.set_transcript_open(false);
-            app.window.set_screen(Screen::Settings);
+            app.go(Go::Settings);
         }));
         let weak = Rc::downgrade(self);
         status.on_talk_down(move |active| {
@@ -1042,6 +1205,12 @@ impl App {
         status.on_interrupt(on(|app| app.backend.interrupt()));
 
         let actions = self.window.global::<CanvasActions>();
+        let weak = Rc::downgrade(self);
+        actions.on_page_swiped(move |by| {
+            if let Some(app) = weak.upgrade() {
+                app.turn_page(by);
+            }
+        });
         let weak = Rc::downgrade(self);
         actions.on_activated(move |index| {
             if let Some(app) = weak.upgrade() {
@@ -1084,7 +1253,9 @@ impl App {
         });
 
         let model = self.window.global::<SettingsModel>();
-        model.on_close(on(|app| app.window.set_screen(Screen::Home)));
+        model.on_close(on(|app| {
+            app.go(Go::CloseSettings);
+        }));
         let weak = Rc::downgrade(self);
         model.on_brightness_changed(move |v| {
             if let Some(app) = weak.upgrade() {
@@ -1381,8 +1552,7 @@ impl App {
                 model.set_ends_s(self.now_s().saturating_add(closes_in_s as i32));
                 model.set_status("Waiting for a phone or computer to join…".into());
                 model.set_failed(false);
-                self.window.set_transcript_open(false);
-                self.window.set_screen(Screen::Setup);
+                self.go(Go::Setup);
                 self.wake();
             }
             SetupStatus::Progress(text) => {
@@ -1394,9 +1564,7 @@ impl App {
                 model.set_failed(true);
             }
             SetupStatus::Closed => {
-                if self.window.get_screen() == Screen::Setup {
-                    self.window.set_screen(Screen::Home);
-                }
+                self.go(Go::CloseSetup);
             }
         }
     }

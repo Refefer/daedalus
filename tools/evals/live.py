@@ -87,15 +87,20 @@ def ctx(trigger, hour=14, minute=5, event=None, first_run=False):
         c["event"] = {"name": event["name"], "args": event.get("args") or {}, "value": event.get("value")}
     return c
 
+# What each program keeps with store.set, by its name: carried between its runs, as on the card.
+STORES = {}
+
 def run(draft, context, state, fixtures, notify_left=4, llm_left=None, stubs=None):
     """One run, as the device does it: (result of live_host.js, the scene's check or None)."""
     job = {"prelude": GUIDE["prelude"], "script": draft["script"], "ctx": context, "state": state,
            "attention": draft.get("attention", "notice"), "fixtures": fixtures, "notify_left": notify_left,
            "fetch_hosts": draft.get("fetch_hosts") or [], "stubs": stubs, "at_schedule": bool(draft.get("at")),
+           "world": {"__store": STORES.get(draft.get("name"), {})},
            # A test round has at least one model call, as on the device; llm_per_hour is 2 unless given.
            "llm_left": max(draft.get("llm_per_hour", 2), 1) if llm_left is None else llm_left}
     out = subprocess.run(["node", os.path.join(HERE, "live_host.js")], input=json.dumps(job), capture_output=True, text=True)
     result = json.loads(out.stdout) if out.stdout.strip() else {"error": out.stderr[-400:], "calls": [], "logs": [], "scene": None, "state": None, "again": None, "notifies": [], "llm_used": 0}
+    STORES[draft.get("name")] = (result.get("world") or {}).get("__store", {})
     scene = None
     if not result["error"] and result["scene"] is not None:
         scene = device([{"op": "scene", "program": draft["name"], "scene": result["scene"]}])[0]

@@ -8,6 +8,7 @@
 //! hosts, `tool` only for tools the owner allowed it, `ask` within an hourly budget, and `agent`
 //! (a model with tools inside the run) only for unrestricted programs.
 
+pub mod store;
 pub mod testing;
 
 use serde::{Deserialize, Serialize};
@@ -709,31 +710,65 @@ pub fn events(scene: &Scene) -> Vec<&str> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
-    /// It is the home screen while it runs.
+    /// It is a page of the home screen while it runs.
     Home,
     /// Its cards go in the free slots around the home screen's own.
     #[default]
     Card,
 }
 
-/// What the canvas shows: the agent's scene; else a live program shown as home; else home with
-/// the live programs' cards in the free slots around its own (beside a half-width clock when
-/// home is the default one, so they don't go below it).
-pub fn on_screen(overlay: Option<&Scene>, home: &Scene, live: &[(Placement, &Scene)]) -> Scene {
+/// Where the owner put a live program: [`Placement`], and which page comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    /// Its cards go on the home screen's own page.
+    Card,
+    /// It is a page of the home screen.
+    Page,
+    /// It is the home screen's first page: the one shown after a restart.
+    FirstPage,
+}
+
+impl Place {
+    pub fn placement(self) -> Placement {
+        if self == Place::Card { Placement::Card } else { Placement::Home }
+    }
+
+    /// "a card on the home screen", "the first page of the home screen".
+    pub fn text(self) -> &'static str {
+        match self {
+            Place::Card => "a card on the home screen",
+            Place::Page => "a page of the home screen",
+            Place::FirstPage => "the first page of the home screen",
+        }
+    }
+}
+
+/// The home screen's pages, swiped between (never none): each live program shown as home, then
+/// home with the other programs' cards in the free slots around its own (beside a half-width
+/// clock when home is the default one, so they don't go below it). That last page is left out
+/// when a program is a page already and it would only be the default home.
+pub fn pages(home: &Scene, live: &[(Placement, &Scene)]) -> Vec<Scene> {
+    let mut pages: Vec<Scene> = live.iter().filter(|(p, _)| *p == Placement::Home).map(|(_, s)| (*s).clone()).collect();
+    let cards: Vec<_> = live.iter().filter(|(p, _)| *p == Placement::Card).flat_map(|(_, s)| s.cards().to_vec()).collect();
+    let plain = *home == Scene::default_home();
+    if !cards.is_empty() {
+        pages.push(if plain { Scene::default_home_beside().compose(&cards).0 } else { home.compose(&cards).0 });
+    } else if pages.is_empty() || !plain {
+        pages.push(home.clone());
+    }
+    pages
+}
+
+/// What the canvas shows: the agent's scene; else the home screen's page `page` (the last one
+/// when there are fewer).
+pub fn on_screen(overlay: Option<&Scene>, home: &Scene, live: &[(Placement, &Scene)], page: usize) -> Scene {
     if let Some(overlay) = overlay {
         return overlay.clone();
     }
-    if let Some((_, scene)) = live.iter().find(|(p, _)| *p == Placement::Home) {
-        return (*scene).clone();
-    }
-    let cards: Vec<_> = live.iter().filter(|(p, _)| *p == Placement::Card).flat_map(|(_, s)| s.cards().to_vec()).collect();
-    if cards.is_empty() {
-        home.clone()
-    } else if *home == Scene::default_home() {
-        Scene::default_home_beside().compose(&cards).0
-    } else {
-        home.compose(&cards).0
-    }
+    let mut pages = pages(home, live);
+    let page = page.min(pages.len() - 1);
+    pages.swap_remove(page)
 }
 
 /// Whether a model may call tools inside a run (`agent()`).
@@ -995,6 +1030,12 @@ const grounded = (items, source) =>
   __host("grounded", { items, source: typeof source === "string" ? source : JSON.stringify(source) });
 const log = (...parts) => { __host("log", { message: parts.map((p) => (typeof p === "string" ? p : JSON.stringify(p))).join(" ") }); };
 const save = (state) => { __host("save", { state }); };
+const store = {
+  get: (key) => __host("store_get", { key }),
+  set: (key, value) => { __host("store_set", { key, value }); },
+  remove: (key) => { __host("store_remove", { key }); },
+  keys: () => __host("store_keys", {}),
+};
 const again = (minutes) => { __host("again", { minutes }); };
 const notify = (text, how) => __host("notify", { text, how: how || "notice" });
 "#;
@@ -1012,6 +1053,7 @@ The program defines function render(ctx, state) and returns a scene, the same JS
 - grounded(items, source) -> [true/false]: whether each item appears in the source (catches invented items).
 - agent(goal, {tools: [names], max_steps}) -> {answer, steps}: a model that calls the given tools to reach the goal; only when level is "unrestricted". Use it only when code can't know in advance what to call.
 - log(...) for the report; save(state) keeps a small object (2 KB) for the next run.
+- store.set(key, value), store.get(key) -> the value or null, store.remove(key), store.keys() -> [keys]: values kept on the memory card between runs, for what is too big for the state: a fetched list to page through, an opened item's text, a model's answer worth reusing (under the item's id, so a second tap doesn't ask again), a history. A key is 1–40 of a-z, 0-9, _ and -; a value is any JSON up to 32 KB; 64 keys and 512 KB in all, so remove what is no longer needed. Keep in the state only where the user is (what's open, a page number, a few ids) and read the rest from the store when drawing.
 - again(minutes): run once more in that many minutes (whole minutes, 1–1440; not seconds), whatever the schedule says: a countdown that tightens near its end, a retry. On an interval it replaces the next wait; with times of day it adds a run. The program runs only on its schedule, on a tap and when a run called again(): a timer a button starts must call again(minutes left) on the tap run, or it stands still until the next scheduled run and its notify() comes late. A "countdown" widget ticks on the screen by itself, but only a run can change the card or notify.
 - notify(text, how) -> "shown", "chimed", "spoken" or "dropped": gets the user's attention with a line on the screen ("notice", the default), also a short sound ("chime"), or also the text said aloud ("speak"). how can't go above the program's attention field, which the user sees before approving. At most 4 an hour and 200 characters. The device stays silent at night, during a recording and while the assistant is in use: it then shows the line only and returns "shown", so check the result and use again() if it matters. Notify when something changed (compare with state), not on every run, and not to confirm a tap: the user is looking at the card, so the new scene is the answer. Ask for chime or speak only when the user asked to be told.
 
@@ -1088,7 +1130,7 @@ pub fn round_notes(state_bytes: usize, tap: Option<(&str, bool)>) -> Vec<String>
     let mut notes = Vec::new();
     if state_bytes * 2 > MAX_STATE {
         notes.push(format!(
-            "The saved state is {state_bytes} of {MAX_STATE} bytes, and save() fails past that: keep ids and short fields in it, not whole fetched items or long texts (fetch those again when they're needed)."
+            "The saved state is {state_bytes} of {MAX_STATE} bytes, and save() fails past that: keep ids and short fields in it, and put whole fetched items, lists and long texts in the store (store.set(key, value), read back with store.get(key))."
         ));
     }
     if let Some((event, true)) = tap {
@@ -1105,7 +1147,7 @@ pub fn check_state(state: &Value) -> Result<String, String> {
         return Err("save() takes an object".into());
     }
     let text = state.to_string();
-    if text.len() > MAX_STATE { Err(format!("the saved state is {} bytes, at most {MAX_STATE}", text.len())) } else { Ok(text) }
+    if text.len() > MAX_STATE { Err(format!("the saved state is {} bytes, at most {MAX_STATE}: keep lists, fetched items and long texts with store.set(key, value) (32 KB each, read back with store.get(key)) and only what's open, a page number or ids in the state", text.len())) } else { Ok(text) }
 }
 
 #[cfg(test)]
@@ -1362,6 +1404,17 @@ mod tests {
         let inert: Vec<Option<Tap>> = inert.actions().filter_map(|a| if let Action::Tool(t) = a { Some(Tap::parse(t)) } else { None }).collect();
         assert_eq!(inert, [Some(Tap::Preview), Some(Tap::Preview), Some(Tap::Preview)]);
         // Approvals round-trip; other tools aren't taps.
+        // The home screen's pages: each program shown as home, then home with the cards.
+        let card = |title: &str| Scene::parse(&format!(r#"{{"cards":[{{"title":"{title}","widgets":[{{"type":"text","text":"x"}}]}}]}}"#)).unwrap();
+        let (a, b) = (card("A"), card("B"));
+        let home = Scene::default_home();
+        assert_eq!(pages(&home, &[]), [home.clone()]);
+        assert_eq!(pages(&home, &[(Placement::Home, &a), (Placement::Home, &b)]), [a.clone(), b.clone()]);
+        assert_eq!(pages(&home, &[(Placement::Home, &a), (Placement::Card, &b)]).len(), 2);
+        assert_eq!(pages(&b, &[(Placement::Home, &a)]), [a.clone(), b.clone()]);
+        assert_eq!(on_screen(None, &home, &[(Placement::Home, &a), (Placement::Home, &b)], 1), b);
+        assert_eq!(on_screen(None, &home, &[(Placement::Home, &a)], 5), a);
+        assert_eq!(on_screen(Some(&b), &home, &[(Placement::Home, &a)], 0), b);
         let approve = Tap::Approve { id: 7, placement: Some(Placement::Home) };
         assert_eq!(Tap::parse(&approve.to_action()), Some(approve));
         let dismiss = Tap::Approve { id: 7, placement: None };

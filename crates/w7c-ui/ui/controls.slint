@@ -248,6 +248,8 @@ export component Slider inherits Rectangle {
     in property <float> maximum: 100;
     callback changed(float);
     callback released(float);
+    // Pressed (true), let go or taken away (false).
+    callback held(bool);
 
     height: 48px;
     property <float> fraction: (root.value - root.minimum) / (root.maximum - root.minimum);
@@ -288,9 +290,13 @@ export component Slider inherits Rectangle {
         }
         pointer-event(event) => {
             if event.kind == PointerEventKind.down {
+                root.held(true);
                 self.set-from(self.mouse-x);
             } else if event.kind == PointerEventKind.up {
+                root.held(false);
                 root.released(root.value);
+            } else if event.kind == PointerEventKind.cancel {
+                root.held(false);
             }
         }
         moved => {

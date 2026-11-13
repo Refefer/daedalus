@@ -36,6 +36,8 @@ export struct LiveEntry {
     detail: string,
     enabled: bool,
     failing: bool,
+    // 0: a card on the home screen; 1: a page of it; 2: its first page.
+    place: int,
 }
 
 export global ListsModel {
@@ -59,6 +61,8 @@ export global ListsModel {
     callback live-run(string);
     callback live-toggle(string, bool);
     callback live-delete(string);
+    callback live-show(string);
+    callback live-place(string, int);
     callback close();
 }
 
@@ -169,6 +173,35 @@ component LiveRowView inherits Rectangle {
             font-size: 14px;
             color: root.program.failing ? Theme.danger : Theme.text-dim;
             wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            padding-top: 6px;
+            Button {
+                text: "Show";
+                enabled: root.program.enabled;
+                clicked => {
+                    ListsModel.live-show(root.program.id);
+                }
+            }
+
+            Button {
+                text: root.program.place == 0 ? "Make it a page" : "Make it a card";
+                primary: false;
+                clicked => {
+                    ListsModel.live-place(root.program.id, root.program.place == 0 ? 1 : 0);
+                }
+            }
+
+            if root.program.place == 1: Button {
+                text: "Make it first";
+                primary: false;
+                clicked => {
+                    ListsModel.live-place(root.program.id, 2);
+                }
+            }
         }
 
         HorizontalLayout {

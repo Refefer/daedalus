@@ -135,7 +135,7 @@ pub fn render(
         reminders.iter().map(|r| ReminderEntry { id: r.id as i32, label: text(&r.label), when: text(&r.when) }).collect();
     let programs: Vec<LiveEntry> = live
         .iter()
-        .map(|p| LiveEntry { id: p.id.as_str().into(), name: text(&p.name), detail: text(&p.detail), enabled: p.enabled, failing: p.failing })
+        .map(|p| LiveEntry { id: p.id.as_str().into(), name: text(&p.name), detail: text(&p.detail), enabled: p.enabled, failing: p.failing, place: p.place as i32 })
         .collect();
     let message = match &*shown {
         _ if !available => "Lists, reminders and live programs are kept on the memory card, and there isn't one.".to_owned(),
@@ -206,13 +206,13 @@ mod tests {
         assert_eq!((r.kind, r.selected, r.reminders[0].id), (1, 1, 7));
         assert!(r.message.is_empty());
 
-        let live = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: true };
+        let live = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: true, place: voice_core::live::Place::Card };
         let mut shown = section_at(&lists, 2);
         let r = render(&lists, &[], &[live], &mut shown, true, None, WakeWord::On);
         assert_eq!((r.kind, r.selected, r.live.len()), (2, 2, 1));
         assert_eq!(r.sections[2].detail, "1 need attention");
-        let paused = LiveRow { id: "clock".into(), name: "Clock".into(), detail: "Every 1 min".into(), enabled: false, failing: false };
-        let fine = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: false };
+        let paused = LiveRow { id: "clock".into(), name: "Clock".into(), detail: "Every 1 min".into(), enabled: false, failing: false, place: voice_core::live::Place::Card };
+        let fine = LiveRow { id: "news".into(), name: "News".into(), detail: "Every 15 min".into(), enabled: true, failing: false, place: voice_core::live::Place::Card };
         let r = render(&lists, &[], &[paused.clone()], &mut Section::Live, true, None, WakeWord::On);
         assert_eq!(r.sections[2].detail, "1 paused");
         let r = render(&lists, &[], &[paused, fine], &mut Section::Live, true, None, WakeWord::On);

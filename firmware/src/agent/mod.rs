@@ -3,8 +3,10 @@
 //! A wake word (or the microphone button) opens a session: the speech thread listens and hands
 //! over each utterance. A turn transcribes it, streams a chat completion (running tool calls),
 //! and speaks the reply sentence by sentence, each sentence's audio requested while the previous
-//! one plays. Then it listens again, until `assistant.listen_for` passes without speech (said
-//! on screen, and out loud with `assistant.say_idle`), the user says goodbye
+//! one plays. A reply that asked the user something (`voice_core::checks::asks_question`) is
+//! followed by listening for the answer, until `assistant.listen_for` passes without speech (said
+//! on screen, and out loud with `assistant.say_idle`); after any other reply the microphone
+//! closes until the wake word or the button, as it does when the user says goodbye
 //! (`end_conversation`) or taps stop. Speech heard after a reply comes without the wake word, so
 //! a quick check (`crate::checker`) first asks whether it was meant for the assistant (people
 //! talk to each other, TVs talk); if not, the conversation closes silently. With a limit set,
@@ -31,7 +33,7 @@ use serde_json::json;
 use voice_core::audio::Piece;
 use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, add_narration, build_request, take_narration};
 use voice_core::checks::{Check, asks_question};
-use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, NARRATION_GUIDE, time_line};
+use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, LISTENING_GUIDE, NARRATION_GUIDE, time_line};
 use voice_core::scene::{Scene, ToolAction};
 use voice_core::settings::{AfterAnswer, Settings, WakeWord};
 use voice_core::sse::SseParser;
@@ -529,8 +531,9 @@ impl Agent {
         }
     }
 
-    /// After an answer (or a hold with nothing said): listen for a follow-up, or wait for the wake
-    /// word or button (`assistant.after_answer`; the conversation is remembered either way).
+    /// After a reply that asked something (or a hold with nothing said): listen for the answer, or
+    /// wait for the wake word or button (`assistant.after_answer`; the conversation is remembered
+    /// either way).
     fn listen_or_wait(&mut self) {
         match crate::settings::current().assistant.after_answer {
             AfterAnswer::Listen => {
@@ -719,7 +722,7 @@ impl Agent {
         }
         let follow_ups = crate::settings::current().assistant.follow_ups.map(|f| f.get());
         // A reply that asks the user something waits for the answer, whatever else says to close.
-        let asked = outcome.answered && asks_question(&self.last_reply);
+        let asked = outcome.answered && !self.spoken.is_empty() && asks_question(&self.last_reply);
         if let Some(error) = outcome.error {
             self.fail_session(&error);
         } else if !self.session {
@@ -727,6 +730,13 @@ impl Agent {
         } else if outcome.close && !asked {
             log::info!("closing the conversation: {}", if outcome.answered { "end_conversation" } else { "not meant for me" });
             self.close_session();
+        } else if outcome.answered && !asked {
+            // Done, and nothing asked: an open microphone would only hear the room.
+            log::info!("answered without a question; waiting for the wake word or button");
+            // A test round still on screen is still being worked on: its guide stays.
+            let testing = self.authoring && crate::live::preview_shown().is_some();
+            self.close_session();
+            self.authoring = testing;
         } else if let Some(limit) = follow_ups
             && outcome.answered
             && !self.authoring
@@ -1253,6 +1263,8 @@ fn system_prompt(settings: &Settings, scene: Option<&Scene>, home: &Scene) -> St
         settings.assistant.system_prompt.as_ref().map_or(DEFAULT_SYSTEM_PROMPT, |p| p.as_str()).to_owned();
     prompt.push_str("\n\n");
     prompt.push_str(NARRATION_GUIDE);
+    prompt.push_str("\n\n");
+    prompt.push_str(LISTENING_GUIDE);
     if let Some(t) = crate::clock::local_time() {
         prompt.push_str("\n\n");
         prompt.push_str(&time_line(t.year, t.month, t.day, t.weekday, t.hour, t.minute));
@@ -1273,8 +1285,7 @@ fn system_prompt(settings: &Settings, scene: Option<&Scene>, home: &Scene) -> St
         .into_iter()
         .filter(|p| p.enabled)
         .map(|p| {
-            let place = if p.placement == voice_core::live::Placement::Home { "the home screen" } else { "a card on the home screen" };
-            format!("\"{}\" ({place}: {})", p.name, p.purpose)
+            format!("\"{}\" ({}: {})", p.name, p.place.text(), p.purpose)
         })
         .collect();
     if !running.is_empty() {
@@ -1304,9 +1315,15 @@ fn system_prompt(settings: &Settings, scene: Option<&Scene>, home: &Scene) -> St
                 "\n\nOn screen now is the home screen{}: {}\n{}",
                 if running.is_empty() { "" } else { ", with the live programs' cards in the free slots around its own" },
                 home.to_compact_json(),
-                voice_core::live::on_screen(None, home, &live).layout_map()
+                voice_core::live::on_screen(None, home, &live, crate::ui::home_page()).layout_map()
             ))
         }
+    }
+    if let Some(covering) = crate::ui::covering() {
+        prompt.push_str(&format!(
+            "\n\nThe user has {covering} open in front of that, and sees it again when they close {covering}. A scene you \
+             show (ui_show) comes in front of the notes and lists screens, but not of settings."
+        ));
     }
     prompt
 }

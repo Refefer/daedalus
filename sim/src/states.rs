@@ -8,7 +8,7 @@ use voice_core::scene::Scene;
 use voice_core::settings::{Settings, Theme, WifiNetwork};
 use w7c_ui::slint::{ComponentHandle, Model, ModelRc, VecModel};
 use w7c_ui::{
-    App, AssistantState, BatteryLevel, Screen, SettingsModel, SetupStatus, Speaker, Status, TimerChip, UiEvent,
+    App, AssistantState, BatteryLevel, Question, SettingsModel, SetupStatus, Speaker, Status, TimerChip, UiEvent,
     CaptureKind, CaptureStatus, KeyboardModel, ListsModel, NoteSessionRow, NotesModel, NotesShown, NotesState, ReminderRow, WebStatus,
     WifiStatus,
 };
@@ -24,6 +24,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("timers-ringing", "two timers ran out at once"),
     ("live-card", "a live program's card after the home screen's clock"),
     ("live-actions", "a live program's card whose widgets call back into it, and its notice"),
+    ("live-pages", "two live programs as home screens: the second page, after a swipe (dots in the top bar)"),
     ("live-narrow", "a live home screen of four narrow cards: values shrink to fit"),
     ("listening", "after the wake word"),
     ("holding", "the microphone held: listening until it's let go"),
@@ -60,6 +61,14 @@ pub const ALL: &[(&str, &str)] = &[
     ("settings-web", "settings: web page, access code shown"),
     ("recording", "a recording running, a timer, and the stop dialog"),
     ("notes", "the note taker's live notes: the summary"),
+    ("notes-over-scene", "note taking started while the assistant's scene was up: the notes come to the front"),
+    ("lists-over-scene", "the lists button tapped while the assistant's scene was up: the lists come to the front"),
+    ("notes-then-home", "Home from the notes with the assistant's scene behind them: the home screen"),
+    ("notes-closed-over-scene", "the notes closed with the assistant's scene behind them: the scene"),
+    ("ask-over-scene", "a confirmation over the assistant's scene"),
+    ("ask-over-settings", "a confirmation while settings is open"),
+    ("stop-over-settings", "the stop dialog while settings is open"),
+    ("ringing-over-ask", "a timer rings while a confirmation waits: the timer first"),
     ("notes-topic", "the notes screen: one topic"),
     ("notes-finishing", "the notes screen after Stop: writing the final notes"),
     ("notes-final", "final notes: the summary"),
@@ -235,9 +244,17 @@ fn light(app: &App) {
     app.handle(UiEvent::Settings(Box::new(s)));
 }
 
+fn sample_question() -> Question {
+    Question {
+        id: 7,
+        title: "Delete the event \"Dentist\" from your calendar?".into(),
+        detail: "calendar.delete_event on the server \"home\", asked for by the assistant. It can't be undone.".into(),
+    }
+}
+
 fn settings_section(app: &App, section: i32) {
     app.window().global::<SettingsModel>().set_section(section);
-    app.window().set_screen(Screen::Settings);
+    app.window().global::<Status>().invoke_open_settings();
 }
 
 fn setup(app: &App) {
@@ -305,6 +322,11 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             let scene = Box::new(voice_core::live::bind(*scene(LIVE_ACTIONS), Some(&id)));
             app.handle(UiEvent::LiveScene { id: "laundry".into(), placement: voice_core::live::Placement::Card, scene });
             say(app, Speaker::Notice, "Laundry: The washer is done");
+        }
+        "live-pages" => {
+            app.handle(UiEvent::LiveScene { id: "weekly-weather".into(), placement: voice_core::live::Placement::Home, scene: scene(LIVE_NARROW) });
+            app.handle(UiEvent::LiveScene { id: "todays-calendar".into(), placement: voice_core::live::Placement::Home, scene: scene(LIVE_CALENDAR) });
+            app.handle(UiEvent::ShowLive { id: "todays-calendar".into() });
         }
         "live-narrow" => app.handle(UiEvent::LiveScene {
             id: "weekly-weather".into(),
@@ -378,11 +400,49 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
         "recording" => {
             app.handle(UiEvent::Timers(vec![("Tea".into(), 185)]));
             app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
-            app.window().global::<Status>().set_capture_confirm(true);
+            app.window().global::<Status>().invoke_ask_stop_capture();
         }
         "notes" => {
             app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
             app.handle(UiEvent::Notes(Box::new(sample_notes())));
+        }
+        "notes-over-scene" => {
+            app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS)));
+            app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 3 })));
+            app.handle(UiEvent::Notes(Box::new(sample_notes())));
+        }
+        "notes-then-home" => {
+            // Home from the notes takes the scene down too: the first page of the home screen.
+            app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS)));
+            app.handle(UiEvent::Notes(Box::new(sample_notes())));
+            app.window().global::<Status>().invoke_go_home();
+        }
+        "notes-closed-over-scene" => {
+            app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS)));
+            app.handle(UiEvent::Notes(Box::new(sample_notes())));
+            app.window().global::<NotesModel>().invoke_close();
+        }
+        "ask-over-scene" => {
+            app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS)));
+            app.handle(UiEvent::Ask(sample_question()));
+        }
+        "ask-over-settings" => {
+            settings_section(app, 0);
+            app.handle(UiEvent::Ask(sample_question()));
+        }
+        "stop-over-settings" => {
+            app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Recording, elapsed_s: 61 })));
+            app.window().global::<Status>().invoke_ask_stop_capture();
+            settings_section(app, 0);
+        }
+        "ringing-over-ask" => {
+            app.handle(UiEvent::Ask(sample_question()));
+            app.handle(UiEvent::Ringing(vec!["Pasta".into()]));
+        }
+        "lists-over-scene" => {
+            app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS)));
+            app.handle(UiEvent::Lists(Box::new(sample_lists())));
+            app.window().global::<Status>().invoke_show_lists();
         }
         "notes-topic" => {
             app.handle(UiEvent::Notes(Box::new(sample_notes())));
@@ -552,23 +612,26 @@ pub fn sample_live() -> Vec<w7c_ui::LiveRow> {
         w7c_ui::LiveRow {
             id: "todays-calendar".into(),
             name: "Today's calendar".into(),
-            detail: "Every 15 min · a card · last run ok in 820 ms".into(),
+            detail: "Every 15 min · the first page · last run ok in 820 ms".into(),
             enabled: true,
             failing: false,
+            place: voice_core::live::Place::FirstPage,
         },
         w7c_ui::LiveRow {
             id: "recipe-of-the-hour".into(),
             name: "Recipe of the hour".into(),
-            detail: "Every 60 min · the home screen · failed: the site is busy (429)".into(),
+            detail: "Every 60 min · a card · failed: the site is busy (429)".into(),
             enabled: true,
             failing: true,
+            place: voice_core::live::Place::Card,
         },
         w7c_ui::LiveRow {
             id: "hn-top".into(),
             name: "Top of Hacker News".into(),
-            detail: "Every 30 min · a card · paused".into(),
+            detail: "Every 30 min · a page · paused".into(),
             enabled: false,
             failing: false,
+            place: voice_core::live::Place::Page,
         },
     ]
 }

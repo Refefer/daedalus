@@ -351,7 +351,8 @@ pub struct Assistant {
     pub say_idle: bool,
     /// Whether saying "Computer" starts a question (off: only the microphone button does).
     pub wake_word: WakeWord,
-    /// What happens after an answer: listen for a follow-up, or wait for the wake word or button.
+    /// What happens after a reply that asked something: listen for the answer, or wait for the
+    /// wake word or button. (After any other reply the device waits.)
     pub after_answer: AfterAnswer,
     /// The assistant gives only each card's size and the device places the cards in order;
     /// off, the assistant gives positions too (`scene::layout::Placing`).
@@ -857,7 +858,8 @@ pub enum WakeWord {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AfterAnswer {
-    /// Listen for a follow-up without the wake word or button (for `listen_for` seconds).
+    /// When the reply asked the user something, listen for the answer without the wake word or
+    /// button (for `listen_for` seconds).
     #[default]
     Listen,
     /// Stop listening until the wake word or the button; the conversation is still remembered.
