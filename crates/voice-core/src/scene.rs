@@ -38,7 +38,7 @@ pub const MAX_SPARK_POINTS: usize = 32;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Keep {
-    /// Until the user taps Home, or the assistant replaces or clears it. (Scenes once kept only
+    /// Until the user closes it (✕), or the assistant replaces or clears it. (Scenes once kept only
     /// for a turn or a session load as this.)
     #[default]
     #[serde(alias = "turn", alias = "session")]
@@ -1564,7 +1564,7 @@ pub fn schema(custom_colors: bool, placing: layout::Placing) -> serde_json::Valu
             "keep": {
                 "type": "string",
                 "enum": ["shown", "home"],
-                "description": "shown (default): stays until the user taps Home or you replace or clear it; home: pin as the idle screen."
+                "description": "shown (default): stays open until the user closes it or you replace or clear it; home: pin as the idle screen."
             },
             "cards": {
                 "type": "array",

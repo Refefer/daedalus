@@ -1,14 +1,12 @@
 //! The notes screen's contents: on the left, tabs (the summary, every to-do, every decision) over
 //! the outline (each topic in order); on the right, the lines of the page picked.
 
-use std::collections::BTreeSet;
-
 use voice_core::display_text::sanitize;
-use voice_core::notes::{ActionItem, Notes, Topic, timestamp};
+use voice_core::notes::{ActionItem, Notes, Topic, Tracking, timestamp};
 use voice_core::reminders::LocalDate;
 
-use crate::events::{NoteSessionRow, NotesState};
-use crate::{NoteLine, NoteSection, NoteSession};
+use crate::events::{NoteContext, NoteSessionRow, NotesState};
+use crate::{ContextLine, NoteLine, NoteSection, NoteSession};
 
 const HEADING: i32 = 0;
 const PARAGRAPH: i32 = 1;
@@ -22,10 +20,10 @@ const HINT: i32 = 7;
 /// A page of the notes screen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum NotesPage {
-    /// The summary and the open questions.
+    /// The summary, the participants and the open questions.
     #[default]
     Summary,
-    /// Every to-do, across topics (picked here or on their topic's page).
+    /// Every to-do, across topics.
     Todos,
     /// Every decision, across topics.
     Decisions,
@@ -39,12 +37,12 @@ fn line(kind: i32, text: &str, detail: &str) -> NoteLine {
         text: sanitize(text, false).as_ref().into(),
         detail: sanitize(detail, false).as_ref().into(),
         todo: -1,
-        selected: false,
-        added: false,
+        decision: -1,
+        tracking: 0,
     }
 }
 
-/// The notes' to-dos with their positions in `todo_items` (what picking refers to).
+/// The notes' to-dos with their positions in `todo_items` (what a tap refers to).
 fn todos(notes: &Notes) -> Vec<(usize, Option<&str>, &ActionItem)> {
     notes.todo_items().into_iter().enumerate().map(|(i, (topic, a))| (i, topic, a)).collect()
 }
@@ -53,20 +51,37 @@ fn in_topic(topic: Option<&str>, t: &Topic) -> bool {
     topic.is_some_and(|name| name.eq_ignore_ascii_case(&t.title))
 }
 
-/// A to-do at `index` in `todo_items`: its text, and below it whether it's on the To-do list
-/// already, who, when, and (`topic`, where every to-do is listed) the topic.
-fn todo_line(index: usize, topic: Option<&str>, a: &ActionItem, picked: &BTreeSet<usize>, today: Option<LocalDate>) -> NoteLine {
-    let mut detail: Vec<String> = Vec::new();
-    if a.added {
-        detail.push("On your To-do list".into());
-    }
-    detail.extend(a.owner.clone());
-    detail.extend(a.due.map(|due| match today {
+/// `due Fri Nov 6`, relative to `today` once the clock is set.
+pub fn due_text(due: LocalDate, today: Option<LocalDate>) -> String {
+    match today {
         Some(today) => format!("due {}", due.describe(today)),
         None => format!("due {due}"),
-    }));
+    }
+}
+
+/// A to-do at `index` in `todo_items`: its text, and below it who, when, (`topic`, where every
+/// to-do is listed) the topic, and in the final notes whether it was taken off the To-do list.
+fn todo_line(index: usize, topic: Option<&str>, a: &ActionItem, state: NotesState, today: Option<LocalDate>) -> NoteLine {
+    let mut detail: Vec<String> = Vec::new();
+    match (state, a.tracking) {
+        (NotesState::Done, Tracking::Dismissed) => detail.push("Taken off your To-do list".into()),
+        (NotesState::Done, Tracking::Untracked) => detail.push("Not on your To-do list".into()),
+        _ => {}
+    }
+    detail.extend(a.owner.clone());
+    detail.extend(a.due.map(|due| due_text(due, today)));
     detail.extend(topic.map(str::to_owned));
-    NoteLine { todo: index as i32, selected: picked.contains(&index), added: a.added, ..line(ACTION, &a.text, &detail.join(" · ")) }
+    let tracking = match a.tracking {
+        Tracking::Untracked => 0,
+        Tracking::Listed => 1,
+        Tracking::Dismissed => 2,
+    };
+    NoteLine { todo: index as i32, tracking, ..line(ACTION, &a.text, &detail.join(" · ")) }
+}
+
+/// A decision, `index` in `Notes::decisions`.
+fn decision_line(index: usize, text: &str, detail: &str) -> NoteLine {
+    NoteLine { decision: index as i32, ..line(DECISION, text, detail) }
 }
 
 /// The tabs over the outline: Summary, To-dos, Decisions.
@@ -81,8 +96,6 @@ pub struct Rendered {
     pub pages: Vec<NotesPage>,
     pub selected: i32,
     pub lines: Vec<NoteLine>,
-    /// To-dos that can be added to the To-do list (final notes only).
-    pub pickable: usize,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -103,12 +116,10 @@ fn short_time(ms: u64) -> String {
 }
 
 /// The tabs and outline on the left, the page shown and its lines. A page that no longer exists
-/// (a topic gone, no to-dos or decisions left) falls back to the summary. The final notes' to-dos
-/// (`state` done) can be picked; `picked` are those picked.
-pub fn render(notes: &Notes, page: &mut NotesPage, state: NotesState, picked: &BTreeSet<usize>, today: Option<LocalDate>) -> Rendered {
+/// (a topic gone, no to-dos or decisions left) falls back to the summary.
+pub fn render(notes: &Notes, page: &mut NotesPage, state: NotesState, today: Option<LocalDate>) -> Rendered {
     let todos = todos(notes);
     let decisions = notes.decisions().count();
-    let pickable = if state == NotesState::Done { todos.iter().filter(|(_, _, a)| !a.added).count() } else { 0 };
     let tabs = vec![
         section("Summary", plural(notes.topics.len(), "topic", "topics"), true),
         section("To-dos", todos.len().to_string(), !todos.is_empty()),
@@ -126,25 +137,30 @@ pub fn render(notes: &Notes, page: &mut NotesPage, state: NotesState, picked: &B
         NotesPage::Summary => summary(notes),
         NotesPage::Todos => {
             let mut lines = Vec::new();
-            if pickable > 0 {
-                lines.push(line(HINT, "Tap the to-dos you want on your To-do list, then tap Add. Due dates come along, with a reminder that morning.", ""));
+            if state == NotesState::Done {
+                lines.push(line(HINT, "These are on your To-do list, due dates and all. Untick the ones you don't want there. Tap one to see what was said.", ""));
             }
-            lines.extend(todos.iter().map(|&(i, topic, a)| todo_line(i, topic, a, picked, today)));
+            lines.extend(todos.iter().map(|&(i, topic, a)| todo_line(i, topic, a, state, today)));
             lines
         }
-        NotesPage::Decisions => notes.decisions().map(|(t, d)| line(DECISION, d, &t.title)).collect(),
+        NotesPage::Decisions => notes.decisions().enumerate().map(|(i, (t, d))| decision_line(i, d, &t.title)).collect(),
         NotesPage::Topic(title) => {
-            let t = notes.topics.iter().find(|t| &t.title == title).expect("checked above");
-            topic_lines(t, &todos, picked, today)
+            let at = notes.topics.iter().position(|t| &t.title == title).expect("checked above");
+            let before: usize = notes.topics[..at].iter().map(|t| t.decisions.len()).sum();
+            topic_lines(&notes.topics[at], before, &todos, state, today)
         }
     };
-    Rendered { tabs, topics, pages, selected, lines, pickable }
+    Rendered { tabs, topics, pages, selected, lines }
 }
 
 fn summary(notes: &Notes) -> Vec<NoteLine> {
     let mut lines = Vec::new();
     if !notes.summary.is_empty() {
         lines.push(line(PARAGRAPH, &notes.summary, ""));
+    }
+    if !notes.participants.is_empty() {
+        lines.push(line(HEADING, "Participants", ""));
+        lines.push(line(PARAGRAPH, &notes.participants.join(", "), ""));
     }
     let questions: Vec<_> = notes.open_questions().collect();
     if !questions.is_empty() {
@@ -154,18 +170,65 @@ fn summary(notes: &Notes) -> Vec<NoteLine> {
     lines
 }
 
-/// A topic's page: what was said, then its decisions, to-dos (pickable as on the To-dos page)
-/// and questions.
-fn topic_lines(t: &Topic, todos: &[(usize, Option<&str>, &ActionItem)], picked: &BTreeSet<usize>, today: Option<LocalDate>) -> Vec<NoteLine> {
+/// A topic's page: what was said, then its decisions (the first is `first_decision` in
+/// `Notes::decisions`), to-dos (as on the To-dos page) and questions.
+fn topic_lines(t: &Topic, first_decision: usize, todos: &[(usize, Option<&str>, &ActionItem)], state: NotesState, today: Option<LocalDate>) -> Vec<NoteLine> {
     let mut lines = Vec::new();
     if let Some(ms) = t.at_ms {
         lines.push(line(HEADING, &format!("From {}", timestamp(ms)), ""));
     }
     lines.extend(t.points.iter().map(|p| line(POINT, p, "")));
-    lines.extend(t.decisions.iter().map(|d| line(DECISION, d, "")));
-    lines.extend(todos.iter().filter(|(_, topic, _)| in_topic(*topic, t)).map(|&(i, _, a)| todo_line(i, None, a, picked, today)));
+    lines.extend(t.decisions.iter().enumerate().map(|(i, d)| decision_line(first_decision + i, d, "")));
+    lines.extend(todos.iter().filter(|(_, topic, _)| in_topic(*topic, t)).map(|&(i, _, a)| todo_line(i, None, a, state, today)));
     lines.extend(t.questions.iter().map(|q| line(if q.answered { ANSWERED } else { QUESTION }, &q.text, "")));
     lines
+}
+
+/// "Weekly sync · Fri Nov 6": a session by its title and day.
+pub fn session_label(title: &str, date: Option<LocalDate>, today: Option<LocalDate>) -> String {
+    match (date, today) {
+        (Some(date), Some(today)) => format!("{title} · {}", date.describe(today)),
+        (Some(date), None) => format!("{title} · {date}"),
+        (None, _) => title.to_owned(),
+    }
+}
+
+const CONTEXT_HEADING: i32 = 0;
+const CONTEXT_POINT: i32 = 1;
+const CONTEXT_SAID: i32 = 2;
+
+/// The context sheet for a to-do or a decision.
+pub struct ContextShown {
+    /// Who, when, the topic, the session.
+    pub detail: String,
+    /// Shown when there are no lines: why.
+    pub message: String,
+    /// What was said around it (the line it was said in marked), then what the notes say under
+    /// its topic.
+    pub lines: Vec<ContextLine>,
+}
+
+pub fn context(found: &NoteContext, today: Option<LocalDate>) -> ContextShown {
+    let row = |kind: i32, time: String, text: &str, focus: bool| ContextLine { kind, time: time.into(), text: sanitize(text, false).as_ref().into(), focus };
+    let Some(context) = &found.context else {
+        return ContextShown { detail: String::new(), message: "The notes this came from aren't on the memory card any more.".into(), lines: Vec::new() };
+    };
+    let mut detail: Vec<String> = context.owner.iter().cloned().collect();
+    detail.extend(context.due.map(|due| due_text(due, today)));
+    detail.extend(context.topic.clone());
+    detail.push(session_label(&found.session, found.date, today));
+    let mut lines = Vec::new();
+    if !context.said.is_empty() {
+        lines.push(row(CONTEXT_HEADING, String::new(), "What was said", false));
+        lines.extend(context.said.iter().map(|l| row(CONTEXT_SAID, short_time(l.at_ms), &l.text, l.focus)));
+    }
+    if !context.points.is_empty() {
+        let heading = context.topic.as_deref().map_or("In the notes".to_owned(), |t| format!("In the notes: {t}"));
+        lines.push(row(CONTEXT_HEADING, String::new(), &heading, false));
+        lines.extend(context.points.iter().map(|p| row(CONTEXT_POINT, String::new(), p, false)));
+    }
+    let message = if lines.is_empty() { "The transcript doesn't show where this was said.".to_owned() } else { String::new() };
+    ContextShown { detail: sanitize(&detail.join(" · "), false).into_owned(), message, lines }
 }
 
 pub fn session_rows(rows: Vec<NoteSessionRow>) -> Vec<NoteSession> {
@@ -190,7 +253,8 @@ mod tests {
              "todos": [{"text": "Send the deck", "owner": "Sam", "due": "2026-11-06", "due_said": "by Friday"}]},
             {"topic": "Room", "at": "00:05:00", "todos": ["Book the room"]}]}"#;
         let mut notes = Notes::from_final(vec![FinalNotes::parse(answer, "[00:01:00] Sam sends it by Friday").unwrap()], None);
-        notes.mark_added(&[1]);
+        notes.set_tracking(0, Tracking::Listed);
+        notes.set_tracking(1, Tracking::Dismissed);
         notes
     }
 
@@ -203,14 +267,14 @@ mod tests {
         let notes = final_notes();
         let today = LocalDate::parse("2026-11-02");
         let mut page = NotesPage::Summary;
-        let r = render(&notes, &mut page, NotesState::Done, &BTreeSet::new(), today);
+        let r = render(&notes, &mut page, NotesState::Done, today);
         assert_eq!(titles(&r.tabs), [("Summary", "2 topics"), ("To-dos", "2"), ("Decisions", "1")]);
         assert_eq!(titles(&r.topics), [("Dates", "01:00"), ("Room", "05:00")]);
         assert_eq!(r.pages[TABS + 1], NotesPage::Topic("Room".into()), "the topics' pages follow the tabs'");
 
         let mut page = NotesPage::Decisions;
-        let r = render(&notes, &mut page, NotesState::Done, &BTreeSet::new(), today);
-        assert_eq!((r.selected, r.lines[0].text.as_str(), r.lines[0].detail.as_str()), (2, "Ship on the 19th", "Dates"));
+        let r = render(&notes, &mut page, NotesState::Done, today);
+        assert_eq!((r.selected, r.lines[0].text.as_str(), r.lines[0].detail.as_str(), r.lines[0].decision), (2, "Ship on the 19th", "Dates", 0));
     }
 
     #[test]
@@ -219,45 +283,67 @@ mod tests {
         let mut notes = final_notes();
         notes.topics.iter_mut().for_each(|t| t.decisions.clear());
         let mut page = NotesPage::Decisions;
-        let r = render(&notes, &mut page, NotesState::Done, &BTreeSet::new(), None);
+        let r = render(&notes, &mut page, NotesState::Done, None);
         assert!(!r.tabs[2].enabled && r.tabs[1].enabled);
         assert_eq!((page, r.selected), (NotesPage::Summary, 0), "an empty tab's page isn't shown");
     }
 
     #[test]
-    fn final_todos_can_be_picked_on_their_page_or_their_topics() {
+    fn final_todos_show_whether_they_are_on_the_list() {
         let notes = final_notes();
         let today = LocalDate::parse("2026-11-02");
-        let picked = BTreeSet::from([0]);
         let mut page = NotesPage::Todos;
-        let r = render(&notes, &mut page, NotesState::Done, &picked, today);
-        assert_eq!(r.pickable, 1, "the added one can't be picked again");
+        let r = render(&notes, &mut page, NotesState::Done, today);
         assert_eq!(r.lines[0].kind, HINT);
         let todos: Vec<&NoteLine> = r.lines.iter().filter(|l| l.todo >= 0).collect();
-        assert_eq!((todos[0].text.as_str(), todos[0].detail.as_str()), ("Send the deck", "Sam · due Fri Nov 6 · Dates"));
-        assert!(todos[0].selected && !todos[0].added);
-        assert_eq!((todos[1].detail.as_str(), todos[1].added), ("On your To-do list · Room", true));
+        assert_eq!((todos[0].text.as_str(), todos[0].detail.as_str(), todos[0].tracking), ("Send the deck", "Sam · due Fri Nov 6 · Dates", 1));
+        assert_eq!((todos[1].detail.as_str(), todos[1].tracking), ("Taken off your To-do list · Room", 2));
 
-        // The same to-do on its topic's page: the same position, so picking it there is the same.
+        // The same to-do on its topic's page: the same position, so a tap there is the same.
+        // The topic's decision is the one the Decisions tab has.
         let mut page = NotesPage::Topic("Dates".into());
-        let r = render(&notes, &mut page, NotesState::Done, &picked, today);
+        let r = render(&notes, &mut page, NotesState::Done, today);
         let todo = r.lines.iter().find(|l| l.todo >= 0).unwrap();
-        assert_eq!((todo.todo, todo.selected, todo.detail.as_str()), (0, true, "Sam · due Fri Nov 6"));
+        assert_eq!((todo.todo, todo.tracking, todo.detail.as_str()), (0, 1, "Sam · due Fri Nov 6"));
+        assert_eq!(r.lines.iter().find(|l| l.kind == DECISION).map(|l| l.decision), Some(0));
 
-        // Nothing to pick while notes are being taken or finished.
+        // While notes are being taken or finished nothing is on the list yet, and nothing says so.
+        let mut live = final_notes();
+        live.set_tracking(0, Tracking::Untracked);
         let mut page = NotesPage::Todos;
-        let r = render(&notes, &mut page, NotesState::Finishing, &picked, today);
-        assert_eq!(r.pickable, 0);
+        let r = render(&live, &mut page, NotesState::Finishing, today);
         assert!(r.lines.iter().all(|l| l.kind != HINT));
+        assert_eq!(r.lines[0].detail.as_str(), "Sam · due Fri Nov 6 · Dates");
+    }
+
+    #[test]
+    fn context_shows_what_was_said_then_the_notes() {
+        use voice_core::notes::{Context, Noted, SaidLine};
+        let said = vec![SaidLine { at_ms: 125_000, text: "Ana, can you let sales know?".into(), focus: true }];
+        let context = Context { text: "Tell sales".into(), owner: Some("Ana".into()), due: LocalDate::parse("2026-11-06"), topic: Some("Launch".into()), points: vec!["QA wants a week".into()], said };
+        let mut found = NoteContext { id: "rec".into(), noted: Noted::Todo(0), session: "Weekly sync".into(), date: LocalDate::parse("2026-11-02"), context: Some(context) };
+        let shown = context_shown(&found);
+        assert_eq!(shown.detail, "Ana · due Fri Nov 6 · Launch · Weekly sync · today");
+        let lines: Vec<(i32, &str, &str, bool)> = shown.lines.iter().map(|l| (l.kind, l.time.as_str(), l.text.as_str(), l.focus)).collect();
+        assert_eq!(lines, [(0, "", "What was said", false), (2, "02:05", "Ana, can you let sales know?", true), (0, "", "In the notes: Launch", false), (1, "", "QA wants a week", false)]);
+        found.context.as_mut().unwrap().said.clear();
+        found.context.as_mut().unwrap().points.clear();
+        assert!(context_shown(&found).message.contains("transcript"));
+        found.context = None;
+        assert!(context_shown(&found).message.contains("memory card"));
+    }
+
+    fn context_shown(found: &NoteContext) -> ContextShown {
+        context(found, LocalDate::parse("2026-11-02"))
     }
 
     #[test]
     fn a_page_that_is_gone_falls_back_to_the_summary() {
         let mut page = NotesPage::Topic("Gone".into());
-        let r = render(&final_notes(), &mut page, NotesState::Done, &BTreeSet::new(), None);
+        let r = render(&final_notes(), &mut page, NotesState::Done, None);
         assert_eq!((page, r.selected), (NotesPage::Summary, 0));
         let mut page = NotesPage::Todos;
-        render(&Notes::default(), &mut page, NotesState::Taking, &BTreeSet::new(), None);
+        render(&Notes::default(), &mut page, NotesState::Taking, None);
         assert_eq!(page, NotesPage::Summary);
     }
 }

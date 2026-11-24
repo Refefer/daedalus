@@ -13,12 +13,14 @@ import { Button, IconButton } from "controls.slint";
 import { NoteLine, NoteSection, NoteSession, NotesModel, NotesPhase, NotesView } from "notes.slint";
 import { ListRow, ListSection, ListsModel, ListsView, LiveEntry, ReminderEntry } from "lists.slint";
 import { Keyboard, KeyboardModel } from "keyboard.slint";
+import { ContextLine, ContextModel, ContextSheet } from "context.slint";
 
 export { Theme, Icons, CanvasActions, CardData, Clock, ItemData, WidgetData, WidgetKind, WidgetProbe, TextProbe }
 export { AssistantState, Prompt, Speaker, Status, TimerChip, TranscriptEntry }
 export { NetworkRow, SettingsModel, Setup }
 export { NoteLine, NoteSection, NoteSession, NotesModel, NotesPhase }
 export { ListRow, ListSection, ListsModel, LiveEntry, ReminderEntry, KeyboardModel }
+export { ContextLine, ContextModel }
 
 // The view in front (w7c-ui view.rs).
 export enum ViewKind { home, notes, lists, settings, setup }
@@ -76,6 +78,13 @@ export component AppWindow inherits Window {
     }
 
     if root.view == ViewKind.lists && !root.sheet-covers: ListsView {
+        y: Theme.bar-height;
+        width: root.width;
+        height: root.height - Theme.bar-height - Theme.line-height;
+    }
+
+    // What was said around a to-do or a decision, over the notes or the lists it was opened from.
+    if ContextModel.open && (root.view == ViewKind.notes || root.view == ViewKind.lists) && !root.sheet-covers: ContextSheet {
         y: Theme.bar-height;
         width: root.width;
         height: root.height - Theme.bar-height - Theme.line-height;

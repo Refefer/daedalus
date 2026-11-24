@@ -24,26 +24,76 @@ const MAX_PER_LIST: usize = 100;
 const MAX_ITEM: usize = 300;
 const MAX_TOPIC_NAME: usize = 80;
 const MAX_TITLE: usize = 60;
+const MAX_PARTICIPANTS: usize = 30;
+const MAX_NAME: usize = 60;
 /// Topics whose latest points are shown to the model each update (the rest by name only).
 const CONTEXT_TOPICS: usize = 10;
 const CONTEXT_POINTS: usize = 4;
 /// Where topics go once there are too many to start another.
 const OVERFLOW_TOPIC: &str = "Other";
 
+/// Whether a to-do of the notes is on the user's To-do list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tracking {
+    /// Not put there (the notes aren't final, or the list had no room).
+    #[default]
+    Untracked,
+    /// Put on the list (and maybe done and cleared since).
+    Listed,
+    /// Taken off by the user: not to be put back.
+    Dismissed,
+}
+
+impl Tracking {
+    fn is_untracked(&self) -> bool {
+        *self == Tracking::Untracked
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ActionItemFile")]
 pub struct ActionItem {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// When it's due, if a date was said.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<LocalDate>,
     /// The topic it came up under (the final notes' to-dos).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
-    /// Added to the user's To-do list.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub added: bool,
+    /// Where in the conversation it was taken on (ms from the start), when the model said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Tracking::is_untracked")]
+    pub tracking: Tracking,
+}
+
+/// An [`ActionItem`] as `notes.json` has it: older notes say `"added": true` for a to-do put on
+/// the list.
+#[derive(Deserialize)]
+struct ActionItemFile {
+    text: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    due: Option<LocalDate>,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    at_ms: Option<u64>,
+    #[serde(default)]
+    tracking: Option<Tracking>,
+    #[serde(default)]
+    added: bool,
+}
+
+impl From<ActionItemFile> for ActionItem {
+    fn from(f: ActionItemFile) -> ActionItem {
+        let tracking = f.tracking.unwrap_or(if f.added { Tracking::Listed } else { Tracking::Untracked });
+        ActionItem { text: f.text, owner: f.owner, due: f.due, topic: f.topic, at_ms: f.at_ms, tracking }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +130,10 @@ pub struct Notes {
     pub title: Option<String>,
     #[serde(default)]
     pub summary: String,
+    /// The people who took part, by name, as far as the conversation says (speakers aren't
+    /// labelled, so someone never named isn't here).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
     #[serde(default)]
     pub topics: Vec<Topic>,
     /// The conversation's to-dos, once the notes were written from the whole transcript.
@@ -95,8 +149,9 @@ pub struct Notes {
 }
 
 const SYSTEM: &str = r#"You keep notes on a conversation (often a meeting) that a microphone is transcribing. The notes are grouped by topic. You get the summary so far, the topics so far (recent ones with their latest points) and the newest transcript lines. Reply with only a JSON object:
-{"summary": "...", "topics": [{"topic": "...", "at": "hh:mm:ss", "points": ["..."], "decisions": ["..."], "actions": [{"text": "...", "owner": "..."}], "questions": ["..."], "answered": ["..."]}]}
+{"summary": "...", "participants": ["..."], "topics": [{"topic": "...", "at": "hh:mm:ss", "points": ["..."], "decisions": ["..."], "actions": [{"text": "...", "owner": "..."}], "questions": ["..."], "answered": ["..."]}]}
 - summary: a few sentences on the whole conversation so far, not just the newest lines; keep what the summary so far says unless it changed.
+- participants: the names of people taking part that the newest lines show and the notes don't have yet: someone the others speak to by name ("thanks, Sam") or who gives their name. Not people who are only talked about. Leave it out when there are none.
 - topics: only what the newest lines add. To add to a topic that exists, use its exact name; a new name starts a new topic, with "at" set to the time of the line where it starts. Leave out topics the newest lines don't touch, and empty lists.
 - points are short facts, proposals or arguments; decisions; actions (with an owner if someone took it on); questions raised and still open; answered lists open questions (their exact text) that the newest lines answer.
 - Don't repeat what the notes already say. Don't invent names, numbers or decisions. Speech-to-text makes mistakes; read through them. Speakers aren't labelled."#;
@@ -105,15 +160,16 @@ const SYSTEM: &str = r#"You keep notes on a conversation (often a meeting) that 
 const ASK_TITLE: &str = "\n- title: also give \"title\", a short name (2–6 words) for what the conversation is about, e.g. \"Q3 launch planning\", once that's clear; leave it out until then.";
 
 const FINAL_SYSTEM: &str = r#"You write the notes on a conversation (often a meeting) from its transcript, which a microphone and speech-to-text made. Each line starts with its time from the start, [hh:mm:ss]. Reply with only a JSON object:
-{"title": "...", "summary": "...", "topics": [{"topic": "...", "at": "hh:mm:ss", "points": ["..."], "decisions": ["..."], "questions": ["..."], "todos": [{"text": "...", "owner": "...", "due": "YYYY-MM-DD", "due_said": "..."}]}]}
+{"title": "...", "summary": "...", "participants": ["..."], "topics": [{"topic": "...", "at": "hh:mm:ss", "points": ["..."], "decisions": ["..."], "questions": ["..."], "todos": [{"text": "...", "owner": "...", "at": "hh:mm:ss", "due": "YYYY-MM-DD", "due_said": "..."}]}]}
 - title: a short name (2–6 words) for what the conversation was about, e.g. "Q3 launch planning".
 - summary: 2–4 sentences: what the conversation was for and what came out of it.
+- participants: the people who took part, each by the name the transcript has for them: someone the others speak to by name ("thanks, Sam"), who gives their name, or who is said to be there. Not people who are only talked about. Speakers aren't labelled, so list only those the transcript shows; leave it out when it shows none.
 - topics: an outline of the conversation from its first line to its last, one topic for each stretch about one subject, in the order they happened. A new subject starts a new topic; a subject that comes back later is a new topic too ("Pricing, again"). Every stretch belongs to exactly one topic, and none is left out, the last minutes included. Small talk and logistics get a short topic of their own.
 - topic: a specific name (2–6 words) for what that stretch was about, not a generic one like "Discussion" or "Next steps".
 - at: the time of the topic's first line, copied exactly from the transcript.
 - points: what was said in that stretch (facts, proposals, arguments, conclusions), as short sentences someone who missed it could follow.
 - decisions: each thing the people agreed on or settled in that stretch ("we'll split the deck in two", "push it all today"); most conversations settle a few things, so look for them, but don't make them up. questions: questions raised there and left open.
-- todos: the concrete tasks someone took on or was asked to do in that stretch ("I'll send it", "can you look at…"), each once. owner: the person's name, only if the transcript says who; speakers aren't labelled, so "I'll do it" alone has no owner. due: only if a day or date was said for that task, worked out from the conversation's date ("by Friday" is the Friday after it), with due_said, the words that said it, copied from the transcript ("today", "by Friday"); else leave both out.
+- todos: the concrete tasks someone took on or was asked to do in that stretch ("I'll send it", "can you look at…"), each once. owner: the person's name, only if the transcript says who; speakers aren't labelled, so "I'll do it" alone has no owner. at: the time of the line where the task was taken on, copied exactly from the transcript. due: only if a day or date was said for that task, worked out from the conversation's date ("by Friday" is the Friday after it), with due_said, the words that said it, copied from the transcript ("today", "by Friday"); else leave both out.
 - Leave out empty lists. Don't invent names, numbers, dates or decisions. Speech-to-text makes mistakes; read through them."#;
 
 const COMBINE_SYSTEM: &str = r#"A long conversation's notes were written in parts. From the parts' summaries and the topics, write the whole conversation's title and summary. Reply with only a JSON object: {"title": "...", "summary": "..."}
@@ -146,7 +202,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         .iter()
         .filter_map(|v| match v {
             Value::String(s) => Some(s.clone()),
-            Value::Object(o) => ["text", "point", "decision", "question"]
+            Value::Object(o) => ["text", "point", "decision", "question", "name"]
                 .iter()
                 .find_map(|k| o.get(*k).and_then(Value::as_str))
                 .map(str::to_owned),
@@ -175,6 +231,27 @@ impl Said {
             (Some(_), None) => false,
         }
     }
+
+    /// Whether a participant's `name` may stand: for the final notes, only a name the transcript
+    /// has.
+    fn names(&self, name: &str) -> bool {
+        match &self.0 {
+            None => true,
+            Some(text) => text.contains(&format!(" {} ", key(name))),
+        }
+    }
+}
+
+/// The participants in a model's answer, each once.
+fn participants(value: Option<&Value>, said: &Said) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in strings(value).into_iter().map(|name| clip(&name, MAX_NAME)) {
+        let k = key(&name);
+        if !k.is_empty() && said.names(&name) && names.len() < MAX_PARTICIPANTS && !names.iter().any(|n| key(n) == k) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn actions(value: Option<&Value>, said: &Said) -> Vec<ActionItem> {
@@ -191,7 +268,8 @@ fn actions(value: Option<&Value>, said: &Said) -> Vec<ActionItem> {
                     .and_then(LocalDate::parse)
                     .filter(|_| said.allows(field(&["due_said", "said"])));
                 let topic = field(&["topic"]).map(|s| clip(s, MAX_TOPIC_NAME)).filter(|s| !s.is_empty());
-                Some(ActionItem { text: clip(text, MAX_ITEM), owner, due, topic, added: false })
+                let at_ms = field(&["at", "time"]).and_then(parse_at);
+                Some(ActionItem { text: clip(text, MAX_ITEM), owner, due, topic, at_ms, tracking: Tracking::Untracked })
             }
             _ => None,
         })
@@ -200,7 +278,7 @@ fn actions(value: Option<&Value>, said: &Said) -> Vec<ActionItem> {
 }
 
 /// `hh:mm:ss` or `mm:ss` to milliseconds.
-fn parse_at(at: &str) -> Option<u64> {
+pub fn parse_at(at: &str) -> Option<u64> {
     let parts: Vec<u64> = at.trim().trim_matches(['[', ']']).split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
     let seconds = match parts.as_slice() {
         [h, m, s] => h * 3600 + m * 60 + s,
@@ -215,6 +293,8 @@ fn parse_at(at: &str) -> Option<u64> {
 pub struct Update {
     pub title: Option<String>,
     pub summary: Option<String>,
+    /// People the new lines show taking part.
+    pub participants: Vec<String>,
     pub topics: Vec<Topic>,
     /// Open questions the new lines answer (as the model quoted them).
     pub answered: Vec<String>,
@@ -230,6 +310,7 @@ impl Update {
     fn from_value(value: &Value, said: &Said) -> Update {
         let text = |key: &str, max: usize| value.get(key).and_then(Value::as_str).map(|s| clip(s, max)).filter(|s| !s.is_empty());
         let mut update = Update { title: text("title", MAX_TITLE), summary: text("summary", MAX_SUMMARY), ..Update::default() };
+        update.participants = participants(value.get("participants").or_else(|| value.get("attendees")), said);
         if let Some(Value::Array(topics)) = value.get("topics") {
             for t in topics {
                 let title = ["topic", "title", "name"].iter().find_map(|k| t.get(*k).and_then(Value::as_str)).unwrap_or("");
@@ -305,6 +386,7 @@ fn closed(text: &str) -> Option<String> {
 pub struct FinalNotes {
     pub title: Option<String>,
     pub summary: Option<String>,
+    pub participants: Vec<String>,
     pub topics: Vec<Topic>,
     pub todos: Vec<ActionItem>,
 }
@@ -312,7 +394,8 @@ pub struct FinalNotes {
 impl FinalNotes {
     /// As leniently as [`Update::parse`]; a topic's own to-dos become to-dos under it. A due date
     /// is kept only when it's a date and the words that said it (`due_said`) are in `transcript`,
-    /// the part the notes are on, so a date the model made up is left out.
+    /// the part the notes are on, so a date the model made up is left out; a participant is kept
+    /// only when the name is in `transcript`.
     pub fn parse(answer: &str, transcript: &str) -> Result<FinalNotes, String> {
         let value = object(answer)?;
         let said = Said::of(transcript);
@@ -325,7 +408,7 @@ impl FinalNotes {
                 todos.push(action);
             }
         }
-        Ok(FinalNotes { title: update.title, summary: update.summary, topics, todos })
+        Ok(FinalNotes { title: update.title, summary: update.summary, participants: update.participants, topics, todos })
     }
 }
 
@@ -465,6 +548,8 @@ impl Notes {
         if let Some(summary) = update.summary {
             self.summary = summary;
         }
+        add(&mut self.participants, update.participants, |s| s.as_str());
+        self.participants.truncate(MAX_PARTICIPANTS);
         for incoming in update.topics {
             let k = key(&incoming.title);
             let index = match self.topics.iter().position(|t| key(&t.title) == k) {
@@ -527,6 +612,7 @@ impl Notes {
         if let Some(title) = self.title.as_mut() {
             fix(title);
         }
+        self.participants.iter_mut().for_each(&mut fix);
         for a in &mut self.todos {
             fix(&mut a.text);
             a.owner.iter_mut().chain(a.topic.iter_mut()).for_each(&mut fix);
@@ -543,6 +629,10 @@ impl Notes {
             }
             t.questions.iter_mut().for_each(|q| fix(&mut q.text));
         }
+        // Participants that now share a name are one.
+        let mut names: Vec<String> = Vec::new();
+        add(&mut names, std::mem::take(&mut self.participants), |s| s.as_str());
+        self.participants = names;
         // Topics that now share a name become one, the first keeping its place.
         let mut i = 0;
         while i < self.topics.len() {
@@ -585,23 +675,51 @@ impl Notes {
         }
     }
 
-    /// Marks the to-dos at these positions (in [`todo_items`](Self::todo_items)) as added to the
-    /// user's list.
-    pub fn mark_added(&mut self, picked: &[usize]) {
-        let todos: Vec<&mut ActionItem> = if self.whole {
-            self.todos.iter_mut().collect()
-        } else {
-            self.topics.iter_mut().flat_map(|t| t.actions.iter_mut()).collect()
+    /// A to-do or a decision with what was noted and said around it; `transcript`: the
+    /// session's transcript lines.
+    pub fn context_of(&self, noted: Noted, transcript: impl IntoIterator<Item = String>) -> Option<Context> {
+        let source = self.source(noted)?;
+        Some(Context {
+            text: source.text.to_owned(),
+            owner: source.action.and_then(|a| a.owner.clone()),
+            due: source.action.and_then(|a| a.due),
+            topic: source.topic.map(|t| t.title.clone()).or_else(|| source.action.and_then(|a| a.topic.clone())),
+            points: source.topic.map(|t| t.points.clone()).unwrap_or_default(),
+            said: said_around(transcript, source.text, source.moment),
+        })
+    }
+
+    /// Records whether the to-do at `index` (in [`todo_items`](Self::todo_items)) is on the
+    /// user's list; whether that changed anything.
+    pub fn set_tracking(&mut self, index: usize, tracking: Tracking) -> bool {
+        let todo = if self.whole { self.todos.get_mut(index) } else { self.topics.iter_mut().flat_map(|t| t.actions.iter_mut()).nth(index) };
+        todo.is_some_and(|a| std::mem::replace(&mut a.tracking, tracking) != tracking)
+    }
+
+    /// Where a to-do or a decision came from: its topic, and when it was said as far as the
+    /// notes know. `None` when there's no such to-do or decision.
+    pub fn source(&self, noted: Noted) -> Option<Source<'_>> {
+        // A topic's stretch: from its start until the next topic starts.
+        let stretch = |topic: Option<&Topic>| match topic.and_then(|t| t.at_ms) {
+            Some(from) => Moment::Within { from, until: self.topics.iter().filter_map(|t| t.at_ms).filter(|&at| at > from).min() },
+            None => Moment::Unknown,
         };
-        for (i, a) in todos.into_iter().enumerate() {
-            if picked.contains(&i) {
-                a.added = true;
+        match noted {
+            Noted::Todo(index) => {
+                let (name, action) = self.todo_items().into_iter().nth(index)?;
+                let topic = name.map(key).and_then(|k| self.topics.iter().find(|t| key(&t.title) == k));
+                let moment = action.at_ms.map_or_else(|| stretch(topic), Moment::At);
+                Some(Source { text: &action.text, action: Some(action), topic, moment })
+            }
+            Noted::Decision(index) => {
+                let (topic, decision) = self.decisions().nth(index)?;
+                Some(Source { text: decision, action: None, topic: Some(topic), moment: stretch(Some(topic)) })
             }
         }
     }
 
     /// The notes written from a whole transcript, in `parts`: their topics merged by name (as
-    /// updates are), their to-dos once each, and the title and summary from `combined` when the
+    /// updates are), their participants and to-dos once each, and the title and summary from `combined` when the
     /// parts were combined (else the first part's).
     pub fn from_final(parts: Vec<FinalNotes>, combined: Option<(Option<String>, Option<String>)>) -> Notes {
         let mut notes = Notes { whole: true, ..Notes::default() };
@@ -609,7 +727,7 @@ impl Notes {
         for part in parts {
             title = title.or(part.title);
             summary = summary.or(part.summary);
-            notes.merge(Update { topics: part.topics, ..Update::default() });
+            notes.merge(Update { topics: part.topics, participants: part.participants, ..Update::default() });
             add(&mut notes.todos, part.todos, |a| a.text.as_str());
         }
         if let Some((combined_title, combined_summary)) = combined {
@@ -643,6 +761,7 @@ impl Notes {
         let (shown, named) = recent.split_at(recent.len().min(CONTEXT_TOPICS));
         json!({
             "summary": self.summary,
+            "participants": self.participants,
             "topics": shown.iter().map(|t| json!({
                 "topic": t.title,
                 "latest_points": t.points.iter().rev().take(CONTEXT_POINTS).rev().collect::<Vec<_>>(),
@@ -669,7 +788,7 @@ impl Notes {
         vec![Message::new(Role::System, system), Message::new(Role::User, user)]
     }
 
-    /// The notes as Markdown (`notes.md`): summary, every decision, action and open question,
+    /// The notes as Markdown (`notes.md`): summary, participants, every decision, action and open question,
     /// then each topic in full.
     pub fn to_markdown(&self, title: &str, started: Option<&str>) -> String {
         let mut out = format!("# {title}\n\n");
@@ -678,6 +797,9 @@ impl Notes {
         }
         if !self.summary.is_empty() {
             out.push_str(&format!("## Summary\n\n{}\n\n", self.summary));
+        }
+        if !self.participants.is_empty() {
+            out.push_str(&format!("## Participants\n\n{}\n\n", self.participants.join(", ")));
         }
         let section = |out: &mut String, name: &str, items: Vec<String>| {
             if !items.is_empty() {
@@ -694,9 +816,9 @@ impl Notes {
             "Action items",
             self.todo_items()
                 .into_iter()
-                .map(|(_, a)| match a.added {
-                    true => format!("[x] {} _(on the To-do list)_", action_text(a)),
-                    false => format!("[ ] {}", action_text(a)),
+                .map(|(_, a)| match a.tracking {
+                    Tracking::Listed => format!("[x] {} _(on the To-do list)_", action_text(a)),
+                    Tracking::Untracked | Tracking::Dismissed => format!("[ ] {}", action_text(a)),
                 })
                 .collect(),
         );
@@ -800,20 +922,25 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 pub struct NoteHit {
     /// `None` for the summary.
     pub topic: Option<String>,
-    /// "summary", "point", "decision", "action", "question" or "answered question".
+    /// "summary", "participant", "point", "decision", "action", "question" or "answered question".
     pub kind: &'static str,
     pub text: String,
     pub score: usize,
 }
 
 impl Notes {
-    /// The summary sentences and topic items that match, best first. A topic's name counts
+    /// The summary sentences, participants and topic items that match, best first. A topic's name counts
     /// toward its items' matches (so "launch date" finds the points under "Launch").
     pub fn search(&self, query: &Query) -> Vec<NoteHit> {
         let mut hits = Vec::new();
         for sentence in self.summary.split_inclusive(['.', '!', '?']).map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(score) = query.matches(sentence) {
                 hits.push(NoteHit { topic: None, kind: "summary", text: sentence.to_owned(), score });
+            }
+        }
+        for name in &self.participants {
+            if let Some(score) = query.matches(name) {
+                hits.push(NoteHit { topic: None, kind: "participant", text: name.clone(), score });
             }
         }
         for t in &self.topics {
@@ -844,6 +971,149 @@ impl Notes {
 pub fn timestamp(ms: u64) -> String {
     let s = ms / 1000;
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// A to-do (its position in [`Notes::todo_items`]) or a decision (in [`Notes::decisions`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Noted {
+    Todo(usize),
+    Decision(usize),
+}
+
+/// When in the conversation something noted was said (ms from the start).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    At(u64),
+    /// Somewhere in its topic's stretch: from the topic's start until the next topic's.
+    Within { from: u64, until: Option<u64> },
+    /// The notes don't say.
+    Unknown,
+}
+
+/// Where a to-do or a decision came from ([`Notes::source`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Source<'a> {
+    pub text: &'a str,
+    /// The to-do, when it is one.
+    pub action: Option<&'a ActionItem>,
+    pub topic: Option<&'a Topic>,
+    pub moment: Moment,
+}
+
+/// What the notes and the transcript have on a to-do or a decision ([`Notes::context_of`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub text: String,
+    /// A to-do's owner (as named in the conversation) and due date.
+    pub owner: Option<String>,
+    pub due: Option<LocalDate>,
+    pub topic: Option<String>,
+    /// What the notes say under its topic.
+    pub points: Vec<String>,
+    /// What was said around it; empty when the transcript doesn't tell.
+    pub said: Vec<SaidLine>,
+}
+
+/// A transcript line shown as the context of something noted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaidLine {
+    pub at_ms: u64,
+    pub text: String,
+    /// The line it was (most likely) said in.
+    pub focus: bool,
+}
+
+/// How long before and after the moment the context runs.
+const SAID_BEFORE_MS: u64 = 30_000;
+const SAID_AFTER_MS: u64 = 45_000;
+/// A line that started this long before the moment may still be the one it was said in.
+const SAID_LINE_MS: u64 = 120_000;
+const MAX_SAID: usize = 12;
+
+/// The transcript lines around where `text` (a to-do, a decision) was said. With only a stretch
+/// to go by, the line sharing the most words with it is taken as the one; when none shares
+/// enough, the stretch's first lines are given, with none in focus.
+pub fn said_around(transcript: impl IntoIterator<Item = String>, text: &str, moment: Moment) -> Vec<SaidLine> {
+    let (from, until) = match moment {
+        Moment::At(at) => (at.saturating_sub(SAID_LINE_MS), Some(at + SAID_AFTER_MS + 1)),
+        Moment::Within { from, until } => (from, until.map(|u| u + SAID_AFTER_MS)),
+        Moment::Unknown => return Vec::new(),
+    };
+    let lines: Vec<SaidLine> = transcript
+        .into_iter()
+        .filter_map(|line| {
+            let (at, said) = line.strip_prefix('[')?.split_once(']')?;
+            let at_ms = parse_at(at)?;
+            (at_ms >= from && until.is_none_or(|u| at_ms < u)).then(|| SaidLine { at_ms, text: said.trim().to_owned(), focus: false })
+        })
+        .collect();
+    let focus = match moment {
+        Moment::At(at) => lines.iter().rposition(|l| l.at_ms <= at).or((!lines.is_empty()).then_some(0)),
+        _ => Query::parse(text).and_then(|query| {
+            let enough = query.terms.len().min(2);
+            // The first of the best: `max_by_key` would give the last.
+            let best = lines.iter().enumerate().filter(|(_, l)| until.is_none_or(|u| l.at_ms + SAID_AFTER_MS < u)).map(|(i, l)| (query.score(&l.text), i));
+            best.fold(None, |best: Option<(usize, usize)>, (score, i)| if score >= enough && best.is_none_or(|(b, _)| score > b) { Some((score, i)) } else { best })
+                .map(|(_, i)| i)
+        }),
+    };
+    let Some(focus) = focus else {
+        // Nothing to go by but the stretch: how it starts.
+        let stretch_end = match moment {
+            Moment::Within { until: Some(until), .. } => until,
+            _ => u64::MAX,
+        };
+        return lines.into_iter().filter(|l| l.at_ms < stretch_end).take(MAX_SAID).collect();
+    };
+    let at = lines[focus].at_ms;
+    let first = lines.iter().position(|l| l.at_ms + SAID_BEFORE_MS >= at).unwrap_or(focus).max(focus.saturating_sub(MAX_SAID / 3));
+    lines
+        .into_iter()
+        .enumerate()
+        .skip(first)
+        .take_while(|(_, l)| l.at_ms <= at + SAID_AFTER_MS)
+        .take(MAX_SAID)
+        .map(|(i, l)| SaidLine { focus: i == focus, ..l })
+        .collect()
+}
+
+/// A stretch of a transcript, as the assistant reads it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Excerpt {
+    /// The lines of the stretch, as the transcript has them.
+    pub lines: Vec<String>,
+    /// How many lines the transcript has in all.
+    pub total: usize,
+    /// The time of the first line after the stretch (ms), when it stops short of the end.
+    pub next_ms: Option<u64>,
+    /// The time of the transcript's last line (ms).
+    pub last_ms: Option<u64>,
+}
+
+/// The transcript's lines from `from_ms` on (from its start when `None`), as many as fit in
+/// `max` bytes: at least one, and a line longer than that is cut.
+pub fn excerpt(transcript: impl IntoIterator<Item = String>, from_ms: Option<u64>, max: usize) -> Excerpt {
+    let mut out = Excerpt::default();
+    let (mut started, mut full, mut bytes) = (from_ms.is_none(), false, 0);
+    for line in transcript {
+        out.total += 1;
+        let at = line.strip_prefix('[').and_then(|l| l.split_once(']')).and_then(|(at, _)| parse_at(at));
+        out.last_ms = at.or(out.last_ms);
+        // A line without a time belongs with the one before it.
+        started = started || at.is_some_and(|at| Some(at) >= from_ms);
+        if !started || full {
+            continue;
+        }
+        if !out.lines.is_empty() && bytes + line.len() > max {
+            full = true;
+            out.next_ms = at.or(out.last_ms);
+            continue;
+        }
+        let line = if line.len() > max { clip(&line, max.max(1)) } else { line };
+        bytes += line.len() + 1;
+        out.lines.push(line);
+    }
+    out
 }
 
 /// `[hh:mm:ss] text` for a transcript line at `ms` into the capture.
@@ -1017,6 +1287,49 @@ mod tests {
     }
 
     #[test]
+    fn participants_are_the_names_the_transcript_has() {
+        let answer = r#"{"summary": "s", "participants": ["Sam", {"name": "Ana Ruiz"}, "sam", "Priya", ""]}"#;
+        let transcript = "[00:00:10] Thanks, Sam.\n[00:00:20] Ana Ruiz here. Samuel can't make it.";
+        let first = FinalNotes::parse(answer, transcript).unwrap();
+        assert_eq!(first.participants, vec!["Sam", "Ana Ruiz"], "once each; a name the transcript doesn't have is left out");
+        let second = FinalNotes::parse(r#"{"participants": ["Ana Ruiz", "Desi"]}"#, "[00:20:00] Ana Ruiz, Desi, over to you.").unwrap();
+        let mut notes = Notes::from_final(vec![first, second], None);
+        assert_eq!(notes.participants, vec!["Sam", "Ana Ruiz", "Desi"]);
+        assert!(notes.to_markdown("t", None).contains("## Participants\n\nSam, Ana Ruiz, Desi\n\n"));
+        let hits = notes.search(&Query::parse("Ruiz").unwrap());
+        assert_eq!((hits[0].kind, hits[0].text.as_str()), ("participant", "Ana Ruiz"));
+        let back: Notes = serde_json::from_str(&serde_json::to_string(&notes).unwrap()).unwrap();
+        assert_eq!(back, notes);
+        // The live notes collect them as they come, and the model is shown the ones it has.
+        let mut live = Notes::default();
+        live.merge(update(json!({ "participants": ["Sam"] })));
+        live.merge(update(json!({ "participants": ["Sam", "Desi"] })));
+        assert_eq!(live.participants, vec!["Sam", "Desi"]);
+        assert_eq!(live.context()["participants"], json!(["Sam", "Desi"]));
+        // A corrected name that's already there isn't listed twice.
+        let fixes: Corrections = serde_json::from_value(json!([{ "heard": "Desi", "correct": "Sam" }])).unwrap();
+        notes.correct(&fixes);
+        assert_eq!(notes.participants, vec!["Sam", "Ana Ruiz"]);
+    }
+
+    #[test]
+    fn a_transcript_is_read_a_stretch_at_a_time() {
+        let transcript = || (0..10).map(|i| transcript_line(i * 60_000, &format!("line {i} of the talk")));
+        let all = excerpt(transcript(), None, 10_000);
+        assert_eq!((all.lines.len(), all.total, all.next_ms, all.last_ms), (10, 10, None, Some(540_000)));
+        // From a time on (the line at or after it), stopping when it's full and saying where.
+        let some = excerpt(transcript(), parse_at("02:30"), 70);
+        assert_eq!(some.lines, vec!["[00:03:00] line 3 of the talk", "[00:04:00] line 4 of the talk"]);
+        assert_eq!((some.total, some.next_ms), (10, Some(300_000)));
+        // One line always comes, cut if it must be; past the end, none.
+        let one = excerpt(transcript(), None, 12);
+        assert_eq!((one.lines.len(), one.next_ms), (1, Some(60_000)));
+        assert!(one.lines[0].chars().count() <= 12);
+        let none = excerpt(transcript(), Some(3_600_000), 1000);
+        assert!(none.lines.is_empty() && none.last_ms == Some(540_000));
+    }
+
+    #[test]
     fn due_dates_stand_only_when_the_transcript_says_them() {
         let answer = json!({ "topics": [{ "topic": "Deck", "todos": [
             { "text": "Said", "due": "2026-11-06", "due_said": "By Friday," },
@@ -1104,18 +1417,65 @@ mod tests {
         live.merge(update(json!({ "topics": [{ "topic": "Launch", "actions": [{ "text": "Tell sales", "owner": "Ana" }, "Book room"] }] })));
         let items: Vec<(Option<&str>, String)> = live.todo_items().into_iter().map(|(t, a)| (t, action_text(a))).collect();
         assert_eq!(items, vec![(Some("Launch"), "Tell sales (Ana)".into()), (Some("Launch"), "Book room".into())]);
-        live.mark_added(&[1]);
-        assert!(!live.topics[0].actions[0].added && live.topics[0].actions[1].added);
+        assert!(live.set_tracking(1, Tracking::Listed) && !live.set_tracking(1, Tracking::Listed) && !live.set_tracking(9, Tracking::Listed));
+        assert_eq!(live.topics[0].actions.iter().map(|a| a.tracking).collect::<Vec<_>>(), vec![Tracking::Untracked, Tracking::Listed]);
 
         let mut whole = Notes::from_final(vec![FinalNotes::parse(r#"{"todos": [{"text": "Send the deck", "due": "2026-11-06", "due_said": "Friday"}, "Ask finance"]}"#, "by Friday").unwrap()], None);
-        whole.mark_added(&[0]);
+        whole.set_tracking(0, Tracking::Listed);
+        whole.set_tracking(1, Tracking::Dismissed);
         let md = whole.to_markdown("Launch", None);
         assert!(md.contains("## Action items\n\n- [x] Send the deck (due Fri 2026-11-06) _(on the To-do list)_\n- [ ] Ask finance\n"), "{md}");
         let back: Notes = serde_json::from_str(&serde_json::to_string(&whole).unwrap()).unwrap();
         assert_eq!(back, whole);
         let old: Notes = serde_json::from_str(r#"{"summary": "s", "topics": [{"title": "t", "actions": [{"text": "a"}]}], "updates": 3}"#).unwrap();
         assert_eq!((old.whole, old.todo_items().len(), old.title), (false, 1, None));
+        // Notes from before to-dos could be dismissed: "added" is on the list.
+        let old: ActionItem = serde_json::from_str(r#"{"text": "a", "added": true}"#).unwrap();
+        assert_eq!(old.tracking, Tracking::Listed);
         assert_eq!(whole.search(&Query::parse("finance").unwrap())[0].kind, "action");
+    }
+
+    #[test]
+    fn what_was_noted_is_found_in_the_transcript() {
+        let answer = json!({ "topics": [
+            { "topic": "Launch date", "at": "00:01:00", "decisions": ["Launch on the 19th"],
+              "todos": [{ "text": "Tell sales about the new date", "owner": "Ana", "at": "00:02:10" }, "Book the room"] },
+            { "topic": "Budget", "at": "00:05:00", "decisions": ["Hire a contractor for the tests"] }
+        ]});
+        let notes = Notes::from_final(vec![FinalNotes::parse(&answer.to_string(), "").unwrap()], None);
+        let said = |ms: u64, text: &str| transcript_line(ms, text);
+        let transcript = vec![
+            said(30_000, "Morning everyone."),
+            said(62_000, "So the twelfth was the plan."),
+            said(95_000, "QA wants a week more, so let's launch on the 19th then."),
+            said(125_000, "Ana, can you let sales know?"),
+            said(140_000, "Sure, I will tell them today."),
+            said(200_000, "And someone should book the big room for the dry run."),
+            said(301_000, "On budget, we are over."),
+            said(360_000, "A contractor could write the tests."),
+        ];
+        let around = |noted: Noted| {
+            let source = notes.source(noted).unwrap();
+            let lines = said_around(transcript.clone(), source.text, source.moment);
+            (source.moment, lines.iter().map(|l| l.at_ms / 1000).collect::<Vec<_>>(), lines.iter().find(|l| l.focus).map(|l| l.at_ms / 1000))
+        };
+        // A to-do with its time: the line it was said in, and what was said around it.
+        assert_eq!(around(Noted::Todo(0)), (Moment::At(130_000), vec![95, 125, 140], Some(125)));
+        assert_eq!(notes.source(Noted::Todo(0)).unwrap().topic.map(|t| t.title.as_str()), Some("Launch date"));
+        // Without one: the line of its topic's stretch that shares the most words with it.
+        assert_eq!(around(Noted::Todo(1)), (Moment::Within { from: 60_000, until: Some(300_000) }, vec![200], Some(200)));
+        assert_eq!(around(Noted::Decision(0)).2, Some(95));
+        // The last topic runs to the end.
+        assert_eq!(around(Noted::Decision(1)), (Moment::Within { from: 300_000, until: None }, vec![360], Some(360)));
+        // Nothing in the stretch says it: how the stretch starts, with no line in focus.
+        let source = notes.source(Noted::Decision(0)).unwrap();
+        let lines = said_around(transcript.clone(), "Postpone everything", source.moment);
+        assert_eq!((lines.len(), lines.iter().any(|l| l.focus), lines[0].at_ms), (5, false, 62_000));
+        assert!(notes.source(Noted::Todo(2)).is_none() && notes.source(Noted::Decision(2)).is_none());
+        let context = notes.context_of(Noted::Todo(0), transcript.clone()).unwrap();
+        assert_eq!((context.owner.as_deref(), context.topic.as_deref(), context.said.len()), (Some("Ana"), Some("Launch date"), 3));
+        assert!(notes.context_of(Noted::Todo(2), transcript.clone()).is_none());
+        assert!(said_around(transcript, "x", Moment::Unknown).is_empty());
     }
 
     #[test]

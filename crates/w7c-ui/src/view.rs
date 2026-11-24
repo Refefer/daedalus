@@ -9,7 +9,7 @@ use crate::Prompt;
 /// What fills the screen under the top bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Base {
-    /// The home screen: the assistant's scene when it's in front, else a page.
+    /// The home screen: the open view (a scene) when it's in front, else a page.
     Home,
     Notes(NotesShowing),
     Lists,
@@ -38,16 +38,17 @@ pub struct View {
     cover: Cover,
     /// The home screen's page shown, or last shown.
     page: usize,
-    /// The assistant's scene is in front of the home screen's pages.
+    /// The open view (a scene) is in front of the home screen's pages.
     on_scene: bool,
 }
 
 /// What can change the view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Go {
-    /// The Home button: the first page of the home screen, from anywhere.
-    Home,
-    /// The assistant showed a scene.
+    /// The Home button: from the open view to the page behind it, from that page back to the
+    /// view, and from any other screen to the first page.
+    HomeButton,
+    /// A scene was shown: the open view comes in front.
     Scene,
     Notes(NotesShowing),
     Lists,
@@ -68,7 +69,7 @@ pub enum Go {
 /// What the user is looking at, for the device ([`crate::Backend::front_changed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Front {
-    /// The assistant's scene (or a live program's test round).
+    /// The open view: what the assistant showed, a saved view, or a live program's test round.
     Scene,
     /// The home screen's page `page`, as [`voice_core::live::pages`] counts them.
     Home { page: usize },
@@ -95,7 +96,7 @@ impl View {
         self.page
     }
 
-    /// The home screen shows the assistant's scene, not a page.
+    /// The home screen shows the open view, not a page.
     pub fn on_scene(self) -> bool {
         self.on_scene
     }
@@ -112,15 +113,19 @@ impl View {
     }
 }
 
-/// The view after `go`. `has_scene`: the assistant has a scene up; `pages`: the home screen's
+/// The view after `go`. `has_scene`: a view (a scene) is open; `pages`: the home screen's
 /// pages now (at least one). The result never names a scene or page that isn't there.
 pub fn go(view: View, go: Go, has_scene: bool, pages: usize) -> View {
     let mut v = view;
     match go {
-        Go::Home => {
-            v.base = Base::Home;
-            v.page = 0;
-            v.on_scene = false;
+        Go::HomeButton => {
+            if v.base == Base::Home {
+                v.on_scene = !v.on_scene;
+            } else {
+                v.base = Base::Home;
+                v.page = 0;
+                v.on_scene = false;
+            }
         }
         Go::Scene => {
             v.base = Base::Home;
@@ -215,13 +220,34 @@ mod tests {
     }
 
     #[test]
-    fn home_is_the_first_page_from_anywhere() {
+    fn the_home_button_is_the_first_page_from_another_screen() {
         let home = Front::Home { page: 0 };
-        for steps in [&[Go::Scene][..], &[Go::Turn(2)], &[Go::Notes(SESSION)], &[Go::Lists], &[Go::Scene, Go::Lists], &[Go::Turn(1), Go::Notes(NotesShowing::All)]] {
+        for steps in [&[Go::Notes(SESSION)][..], &[Go::Lists], &[Go::Scene, Go::Lists], &[Go::Turn(1), Go::Notes(NotesShowing::All)]] {
             let mut steps = steps.to_vec();
-            steps.push(Go::Home);
+            steps.push(Go::HomeButton);
             assert_eq!(after(&steps).front(), home, "{steps:?}");
         }
+    }
+
+    #[test]
+    fn the_home_button_flips_between_the_view_and_the_page_behind_it() {
+        // From the view to the page last shown, and back.
+        let v = after(&[Go::Turn(2), Go::Scene, Go::HomeButton]);
+        assert_eq!((v.front(), v.on_scene()), (Front::Home { page: 2 }, false));
+        assert_eq!(after(&[Go::Turn(2), Go::Scene, Go::HomeButton, Go::HomeButton]).front(), Front::Scene);
+        assert_eq!(after(&[Go::Turn(2), Go::Scene, Go::HomeButton, Go::HomeButton, Go::HomeButton]).front(), Front::Home { page: 2 });
+        // Pages turn behind the view once it's behind, and the view comes back over the new one.
+        let v = after(&[Go::Scene, Go::HomeButton, Go::Turn(1)]);
+        assert_eq!(v.front(), Front::Home { page: 1 });
+        assert_eq!(go(v, Go::HomeButton, true, 3).front(), Front::Scene);
+        // From another screen: the first page, whatever was under it.
+        assert_eq!(after(&[Go::Turn(1), Go::Lists, Go::HomeButton]).front(), Front::Home { page: 0 });
+        assert_eq!(after(&[Go::Scene, Go::Notes(SESSION), Go::HomeButton]).front(), Front::Home { page: 0 });
+        // Nothing to flip to.
+        let home = go(View::START, Go::Turn(1), false, 3);
+        assert_eq!(go(home, Go::HomeButton, false, 3), home);
+        // Under settings nothing shows until settings closes.
+        assert_eq!(after(&[Go::Scene, Go::Settings, Go::HomeButton]).front(), Front::Settings);
     }
 
     #[test]

@@ -35,6 +35,7 @@ const OAUTH_KEY: &str = "oauth_tokens";
 const WEB_CERT_KEY: &str = "web_cert";
 const WEB_PRIVATE_KEY: &str = "web_key";
 const WEB_TOKEN_KEY: &str = "web_token";
+const MCP_TOKEN_KEY: &str = "mcp_token";
 /// Writes wait this long for further changes.
 const DEBOUNCE: Duration = Duration::from_secs(2);
 
@@ -53,6 +54,9 @@ pub struct WebKeys {
     pub cert: String,
     pub key: String,
     pub token: Token,
+    /// The MCP server's access code (reading only); `None` until the page first starts after
+    /// an update from firmware without one.
+    pub mcp: Option<Token>,
 }
 
 /// The web page's credentials, once made.
@@ -146,8 +150,10 @@ pub fn apply(new: Settings) -> Settings {
     if old.wifi != applied.wifi {
         crate::net::networks_changed();
     }
-    if old.web != applied.web {
+    if old.web.enabled != applied.web.enabled {
         crate::net::web_changed();
+    } else if old.web != applied.web {
+        crate::web::report();
     }
     if old.providers != applied.providers {
         crate::certificates::check_new(&applied);
@@ -242,7 +248,8 @@ impl Store {
         let cert = self.read_text(WEB_CERT_KEY)?;
         let key = self.read_text(WEB_PRIVATE_KEY)?;
         let token = Token::parse(&self.read_text(WEB_TOKEN_KEY)?)?;
-        Some(WebKeys { cert, key, token })
+        let mcp = self.read_text(MCP_TOKEN_KEY).and_then(|text| Token::parse(&text));
+        Some(WebKeys { cert, key, token, mcp })
     }
 
     fn write_web(&mut self, keys: &WebKeys) -> Result<()> {
@@ -252,6 +259,9 @@ impl Store {
             self.nvs.set_blob(WEB_PRIVATE_KEY, keys.key.as_bytes())?;
         }
         self.nvs.set_blob(WEB_TOKEN_KEY, keys.token.as_str().as_bytes())?;
+        if let Some(mcp) = &keys.mcp {
+            self.nvs.set_blob(MCP_TOKEN_KEY, mcp.as_str().as_bytes())?;
+        }
         Ok(())
     }
 

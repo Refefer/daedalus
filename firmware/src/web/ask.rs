@@ -256,13 +256,14 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
             break;
         }
     }
+    let usage = api.count_usage(chat.usage_or_estimate(body.len()));
     api.log("reply", || {
         serde_json::json!({
             "ms": started.elapsed().as_millis() as u64,
             "content": sent,
             "reasoning": (!reasoning.is_empty()).then_some(&reasoning),
             "finish_reason": chat.finish_reason(),
-            "usage": chat.usage(),
+            "usage": usage,
             "complete": chat.done(),
             "error": stream_error,
         })

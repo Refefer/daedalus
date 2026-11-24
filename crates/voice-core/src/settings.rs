@@ -903,6 +903,63 @@ impl NightMode {
     }
 }
 
+/// How often the home screen turns to its next page while nobody is using the device. Stored as
+/// seconds, 0 = it doesn't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub enum TurnPages {
+    #[default]
+    Off,
+    Every(NonZeroU16),
+}
+
+impl TurnPages {
+    pub const MIN_SECONDS: u16 = 5;
+    pub const MAX_SECONDS: u16 = 3600;
+    /// The choices the device offers, in seconds (0: off); the web page can store any.
+    pub const CHOICES: [u16; 5] = [0, 15, 30, 60, 300];
+
+    pub fn seconds(self) -> Option<u16> {
+        match self {
+            Self::Off => None,
+            Self::Every(s) => Some(s.get()),
+        }
+    }
+
+    /// The choice after this one, round again (the first for a value that isn't a choice).
+    pub fn next_choice(self) -> TurnPages {
+        let at = Self::CHOICES.iter().position(|&s| s == u16::from(self)).map_or(0, |i| (i + 1) % Self::CHOICES.len());
+        Self::try_from(Self::CHOICES[at]).unwrap_or_default()
+    }
+
+    /// "Off", "Every 15 s", "Every minute", "Every 5 min".
+    pub fn text(self) -> String {
+        match self.seconds() {
+            None => "Off".to_owned(),
+            Some(60) => "Every minute".to_owned(),
+            Some(s) if s % 60 == 0 => format!("Every {} min", s / 60),
+            Some(s) => format!("Every {s} s"),
+        }
+    }
+}
+
+impl TryFrom<u16> for TurnPages {
+    type Error = Invalid;
+    fn try_from(seconds: u16) -> Result<Self, Invalid> {
+        match NonZeroU16::new(seconds) {
+            None => Ok(Self::Off),
+            Some(s) if (Self::MIN_SECONDS..=Self::MAX_SECONDS).contains(&s.get()) => Ok(Self::Every(s)),
+            Some(_) => invalid(format!("turning the pages must be 0 (off) or every {} to {} seconds", Self::MIN_SECONDS, Self::MAX_SECONDS)),
+        }
+    }
+}
+
+impl From<TurnPages> for u16 {
+    fn from(value: TurnPages) -> u16 {
+        value.seconds().unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Display {
@@ -913,6 +970,8 @@ pub struct Display {
     /// The assistant may colour widgets with any `#rrggbb`; otherwise only theme tones (see
     /// `scene::Color::resolve`).
     pub custom_colors: bool,
+    /// The home screen turns to its next page while nobody is using the device.
+    pub turn_pages: TurnPages,
 }
 
 impl Default for Display {
@@ -923,6 +982,7 @@ impl Default for Display {
             sleep_after: SleepAfter::default(),
             night: NightMode::default(),
             custom_colors: false,
+            turn_pages: TurnPages::Off,
         }
     }
 }
@@ -970,11 +1030,15 @@ impl Default for Time {
 #[serde(default, deny_unknown_fields)]
 pub struct Web {
     pub enabled: bool,
+    /// Also serve an MCP server at `/mcp` (with an access code of its own), through which an
+    /// agent can read the notes, transcripts, lists, reminders and saved views. Nothing can be
+    /// changed through it.
+    pub mcp: bool,
 }
 
 impl Default for Web {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, mcp: false }
     }
 }
 
@@ -1776,6 +1840,14 @@ mod tests {
         assert!(Percent::try_from(101).is_err());
         assert!(SleepAfter::try_from(241).is_err());
         assert_eq!(SleepAfter::try_from(0).unwrap(), SleepAfter::Never);
+        assert_eq!(TurnPages::try_from(0).unwrap(), TurnPages::Off);
+        assert!(TurnPages::try_from(4).is_err() && TurnPages::try_from(3601).is_err());
+        let texts: Vec<String> = TurnPages::CHOICES.iter().map(|&s| TurnPages::try_from(s).unwrap().text()).collect();
+        assert_eq!(texts, ["Off", "Every 15 s", "Every 30 s", "Every minute", "Every 5 min"]);
+        assert_eq!(TurnPages::try_from(300).unwrap().next_choice(), TurnPages::Off);
+        assert_eq!(TurnPages::Off.next_choice().seconds(), Some(15));
+        // One set on the web page that the device doesn't offer.
+        assert_eq!(TurnPages::try_from(45).unwrap().next_choice(), TurnPages::Off);
         assert!(TzString::try_from("rm -rf").is_err());
         assert!(Hostname::try_from("-bad.example").is_err());
         assert!(Hostname::try_from("192.168.1.1").is_ok());

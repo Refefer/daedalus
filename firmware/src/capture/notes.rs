@@ -12,7 +12,10 @@
 //!   transcript, with a title and the conversation's to-dos (owners and due dates when said).
 //!
 //! The notes are saved whole at each update as `notes.json` and `notes.md`, and shown on the
-//! notes screen, where the final notes' to-dos can be added to the To-do list ([`add_todos`]).
+//! notes screen. The finished notes' to-dos go on the To-do list by themselves ([`Writer::finish`]),
+//! each knowing the notes it's from; unticking one in the notes or taking it off the list is
+//! remembered in the notes ([`track`], [`dismissed`]), and the screen can ask what was said around
+//! a to-do or a decision ([`context`]).
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -21,18 +24,19 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use esp_idf_svc::hal::cpu::Core;
 use voice_core::capture::{RecordingMeta, Segment};
 use voice_core::chat::{build_request, build_request_once};
-use voice_core::lists::NewItem;
+use voice_core::lists::{FromNotes, NewItem};
 use voice_core::notes::{
-    FinalNotes, Notes, Query, Update, action_label, combine_messages, final_messages, parse_combined, split_transcript,
-    transcript_line,
+    ActionItem, FinalNotes, Noted, Notes, Query, Tracking, Update, combine_messages, excerpt, final_messages, parse_at,
+    parse_combined, split_transcript, timestamp, transcript_line,
 };
 use voice_core::reminders::LocalDate;
 use voice_core::settings::{Correction, Corrections};
 use voice_core::text::{is_noise, normalize_transcript};
 use voice_core::web::RecordingId;
-use w7c_ui::{NoteSessionRow, NotesShown, NotesState, Speaker, UiEvent, UiHandle};
+use w7c_ui::{NoteContext, NoteSessionRow, NotesShown, NotesState, Speaker, UiEvent, UiHandle};
 
 use super::{RecordingFile, path};
 use crate::agent::api::Api;
@@ -85,6 +89,9 @@ enum Phase {
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// Held while a transcript is appended to or rewritten (a correction while notes are taken).
 static TRANSCRIPT: Mutex<()> = Mutex::new(());
+/// Held while a saved session's `notes.json` is read, changed and saved again (never while the
+/// lists are changed: taking a to-do off them comes back here, [`dismissed`]).
+static SAVED: Mutex<()> = Mutex::new(());
 
 /// Development console: typed lines stand in for the microphone, so the note taker can be tested
 /// silently (`/notes-text`, `/line`).
@@ -213,7 +220,7 @@ const SEARCH_NOTE_HITS: usize = 8;
 const SEARCH_LINE_HITS: usize = 6;
 const SEARCH_MAX: usize = 6 * 1024;
 
-/// The saved notes on the card, for the agent: id, title, date, length and topics.
+/// The saved notes on the card, for the agent: id, title, date, length, participants and topics.
 pub fn list_saved() -> String {
     let all = saved();
     if all.is_empty() {
@@ -222,7 +229,11 @@ pub fn list_saved() -> String {
     let mut out = format!("{} saved sessions, newest first:\n", all.len());
     for (id, meta) in all.iter().take(LIST_MAX) {
         out.push_str(&format!("- id {}: \"{}\", {}", id.as_str(), title_of(meta), when_of(id, meta)));
-        let topics: Vec<String> = read_notes(id).map(|n| n.topics.into_iter().map(|t| t.title).collect()).unwrap_or_default();
+        let notes = read_notes(id).unwrap_or_default();
+        if !notes.participants.is_empty() {
+            out.push_str(&format!("; with: {}", notes.participants.join(", ")));
+        }
+        let topics: Vec<String> = notes.topics.into_iter().map(|t| t.title).collect();
         if !topics.is_empty() {
             out.push_str(&format!("; topics: {}", topics.join(", ")));
         }
@@ -250,7 +261,56 @@ pub fn read_saved(id: Option<&str>) -> Result<String, String> {
         None => format!("# {}\n\n_{}_\n\n(No notes were written.)\n", title_of(&meta), when_of(&id, &meta)),
     };
     clip(&mut out, DESCRIBE_MAX);
-    out.push_str(&format!("\n(id {}; the transcript has {lines} lines: notes_search finds what was said)", id.as_str()));
+    out.push_str(&format!(
+        "\n(id {}; the transcript has {lines} lines: notes_search finds what was said, notes_transcript reads it)",
+        id.as_str()
+    ));
+    Ok(out)
+}
+
+/// What one `notes_transcript` call returns at most.
+const TRANSCRIPT_MAX: usize = 6 * 1024;
+
+/// A stretch of a session's transcript as it was said, for the agent: from `from` (`hh:mm:ss` or
+/// `mm:ss`; the start without it), as much as one call holds. With no id, the most recent session
+/// (the one running, if one is).
+pub fn read_transcript(id: Option<&str>, from: Option<&str>) -> Result<String, String> {
+    let from_ms = match from {
+        Some(from) => Some(parse_at(from).ok_or_else(|| format!("\"{from}\" isn't a time: give from as hh:mm:ss or mm:ss, e.g. 00:12:30"))?),
+        None => None,
+    };
+    let all = saved();
+    let (id, meta) = match id {
+        Some(id) => match all.iter().position(|(i, _)| i.as_str() == id) {
+            Some(at) => all.into_iter().nth(at).expect("found"),
+            None => return Err(unknown_id(id, &all)),
+        },
+        None => all.into_iter().next().ok_or("there are no saved notes on the memory card")?,
+    };
+    let read = {
+        let _transcript = TRANSCRIPT.lock().expect("transcript lock");
+        let file = std::fs::File::open(path(&id, RecordingFile::Transcript)).map_err(|_| format!("session {} has no transcript", id.as_str()))?;
+        excerpt(std::io::BufReader::new(file).lines().map_while(Result::ok), from_ms, TRANSCRIPT_MAX)
+    };
+    let ends = read.last_ms.map(timestamp).unwrap_or_else(|| "00:00:00".into());
+    if read.lines.is_empty() {
+        return Err(match read.total {
+            0 => format!("the transcript of session {} is empty", id.as_str()),
+            _ => format!("nothing was said that late: the transcript's last line is at {ends}"),
+        });
+    }
+    let mut out = format!(
+        "Transcript of \"{}\" (id {}, {}; {} lines, to {ends}). Speakers aren't labelled.\n{}\n",
+        title_of(&meta),
+        id.as_str(),
+        when_of(&id, &meta),
+        read.total,
+        read.lines.join("\n")
+    );
+    match read.next_ms {
+        Some(next) => out.push_str(&format!("(it goes on: call again with from {} for what comes next)", timestamp(next))),
+        None => out.push_str("(that is the end of the transcript)"),
+    }
     Ok(out)
 }
 
@@ -272,7 +332,7 @@ pub fn search_saved(query: &str, id: Option<&str>) -> Result<String, String> {
             for hit in notes.search(&query).into_iter().take(SEARCH_NOTE_HITS) {
                 section.push(match &hit.topic {
                     Some(topic) => format!("- {} under \"{topic}\": {}", hit.kind, hit.text),
-                    None => format!("- summary: {}", hit.text),
+                    None => format!("- {}: {}", hit.kind, hit.text),
                 });
             }
         }
@@ -354,6 +414,7 @@ pub fn correct_session(id: Option<&str>, correction: &Correction) -> Result<(Str
             }
         }
     }
+    let _saved = SAVED.lock().expect("saved notes lock");
     if let Ok(bytes) = std::fs::read(path(&id, RecordingFile::NotesData))
         && let Ok(mut notes) = serde_json::from_slice::<Notes>(&bytes)
     {
@@ -737,6 +798,7 @@ impl Writer {
     /// transcript (or, if that fails, the live notes with the last lines added).
     fn finish(self, id: &RecordingId, mut notes: Notes, pending: &[String]) {
         let had_lines = with_live(|l| l.lines > 0).unwrap_or(false);
+        let mut listed = Ok(0);
         if had_lines {
             change_live(&self.meta.id, |l| l.phase = Phase::Writing);
             match self.final_notes(id) {
@@ -747,7 +809,18 @@ impl Writer {
                 }
             }
             let title = self.title(&notes);
-            save_notes(id, &notes, &title, self.meta.started.as_deref());
+            // Its to-dos go on the To-do list, to be taken off there or unticked in the notes.
+            let entries = todo_entries(&self.meta.id, &title, self.meta.started.as_deref(), &notes, |_, a| a.tracking == Tracking::Untracked);
+            listed = put_on_list(&entries);
+            if listed.is_ok() {
+                for (todo, _) in &entries {
+                    notes.set_tracking(*todo, Tracking::Listed);
+                }
+            }
+            {
+                let _saved = SAVED.lock().expect("saved notes lock");
+                save_notes(id, &notes, &title, self.meta.started.as_deref());
+            }
             // The model's name for it, for "All notes" (the recorder has finished with meta.json).
             if self.meta.title.is_none()
                 && let Some(named) = &notes.title
@@ -774,8 +847,14 @@ impl Writer {
                 notes,
             })));
         }
-        let line = if had_lines { "The final notes are ready." } else { "Nothing was said, so there are no notes." };
-        UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line.into() });
+        let line = match (had_lines, listed) {
+            (false, _) => "Nothing was said, so there are no notes.".to_owned(),
+            (true, Ok(0)) => "The final notes are ready.".to_owned(),
+            (true, Ok(1)) => "The final notes are ready, and their to-do is on your To-do list.".to_owned(),
+            (true, Ok(n)) => format!("The final notes are ready, and their {n} to-dos are on your To-do list."),
+            (true, Err(e)) => format!("The final notes are ready. Their to-dos aren't on your To-do list: {e}."),
+        };
+        UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line });
         log::info!("notes {}: done (stack left {} B)", self.meta.id, crate::task::stack_left());
         #[cfg(feature = "dev-console")]
         typed::end();
@@ -827,47 +906,155 @@ impl Writer {
         let mut notes = Notes::from_final(written, combined);
         notes.correct(&fixes);
         log::info!(
-            "notes {}: final notes from {} lines ({} KB, {} parts) in {} ms: {} topics, {} to-dos",
+            "notes {}: final notes from {} lines ({} KB, {} parts) in {} ms: {} topics, {} to-dos, {} participants",
             self.meta.id,
             transcript.lines().count(),
             transcript.len() / 1024,
             parts.len(),
             started.elapsed().as_millis(),
             notes.topics.len(),
-            notes.todos.len()
+            notes.todos.len(),
+            notes.participants.len()
         );
         Ok(notes)
     }
 }
 
-/// Adds the to-dos at `picked` (positions in the final notes' `todo_items`) to the To-do list
-/// (made if missing), with their due dates; marks them added in the notes. How many were added
-/// (ones already open on the list aren't added twice, but are marked).
-pub fn add_todos(id: &str, picked: &[usize]) -> Result<usize, String> {
+/// The to-dos `which` picks (by position in the notes' `todo_items`) as items for the To-do list,
+/// each saying where it's from.
+fn todo_entries(
+    id: &str,
+    title: &str,
+    started: Option<&str>,
+    notes: &Notes,
+    which: impl Fn(usize, &ActionItem) -> bool,
+) -> Vec<(usize, NewItem)> {
+    let date = started.and_then(|s| s.get(..10)).and_then(LocalDate::parse);
+    notes
+        .todo_items()
+        .into_iter()
+        .enumerate()
+        .filter(|(todo, (_, a))| which(*todo, a))
+        .map(|(todo, (topic, a))| {
+            let from = FromNotes {
+                session: id.to_owned(),
+                todo,
+                title: title.to_owned(),
+                date,
+                topic: topic.map(str::to_owned),
+                owner: a.owner.clone(),
+            };
+            (todo, NewItem { text: a.text.clone(), due: a.due, from: Some(from) })
+        })
+        .collect()
+}
+
+/// Puts them on the To-do list (made if missing), with their due dates, so their reminders
+/// follow: all or none. How many were added (one already on a list isn't added twice).
+fn put_on_list(entries: &[(usize, NewItem)]) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let items: Vec<NewItem> = entries.iter().map(|(_, item)| item.clone()).collect();
+    let (_, added) = crate::lists::change(|lists| lists.add_entries(TODO_LIST, &items))?;
+    log::info!("notes {}: {added} to-dos added to {TODO_LIST}", items[0].from.as_ref().map_or("", |f| f.session.as_str()));
+    Ok(added)
+}
+
+/// A saved session's `notes.json`, changed by `f` and saved (with `notes.md`) if `f` says it
+/// changed anything; the notes after. `None`: there are no such notes.
+fn change_saved(id: &RecordingId, f: impl FnOnce(&mut Notes) -> bool) -> Option<Notes> {
+    let _saved = SAVED.lock().expect("saved notes lock");
+    let bytes = std::fs::read(path(id, RecordingFile::NotesData)).ok()?;
+    let mut notes: Notes = serde_json::from_slice(&bytes).ok()?;
+    if f(&mut notes) {
+        let meta = super::read_meta(id);
+        let title = title_for(meta.as_ref().and_then(|m| m.title.as_deref()), &notes);
+        save_notes(id, &notes, &title, meta.as_ref().and_then(|m| m.started.as_deref()));
+    }
+    Some(notes)
+}
+
+/// Shows a saved session's notes again where the notes screen has them.
+fn show_saved(id: &RecordingId) {
+    if let Some(shown) = load(id.as_str()) {
+        UiHandle.send(UiEvent::NotesUpdated(Box::new(shown)));
+    }
+}
+
+/// Puts a finished session's to-do (its position in the notes' `todo_items`) on the To-do list,
+/// or takes it off for good; the notes remember which.
+pub fn track(id: &str, todo: usize, on: bool) -> Result<(), String> {
     if with_live(|l| l.id == id).unwrap_or(false) {
         return Err("these notes are still being taken".into());
     }
     let id = RecordingId::parse(id).ok_or("there are no such notes")?;
-    let bytes = std::fs::read(path(&id, RecordingFile::NotesData)).map_err(|e| format!("reading the notes: {e}"))?;
-    let mut notes: Notes = serde_json::from_slice(&bytes).map_err(|e| format!("reading the notes: {e}"))?;
-    let items: Vec<NewItem> = notes
-        .todo_items()
-        .into_iter()
-        .enumerate()
-        .filter(|(i, (_, a))| picked.contains(i) && !a.added)
-        .map(|(_, (_, a))| NewItem { text: action_label(a), due: a.due })
-        .collect();
-    if items.is_empty() {
-        return Ok(0);
+    if on {
+        let notes = read_notes(&id).ok_or("there are no such notes")?;
+        let meta = super::read_meta(&id);
+        let title = title_for(meta.as_ref().and_then(|m| m.title.as_deref()), &notes);
+        let entries = todo_entries(id.as_str(), &title, meta.as_ref().and_then(|m| m.started.as_deref()), &notes, |i, _| i == todo);
+        if entries.is_empty() {
+            return Err("those notes no longer have that to-do".into());
+        }
+        put_on_list(&entries)?;
+    } else {
+        crate::lists::change(|lists| Ok(lists.remove_from_notes(id.as_str(), todo)))?;
     }
-    let (_, added) = crate::lists::change(|lists| lists.add_entries(TODO_LIST, &items))?;
-    notes.mark_added(picked);
-    let meta = super::read_meta(&id);
-    let title = title_for(meta.as_ref().and_then(|m| m.title.as_deref()), &notes);
-    save_notes(&id, &notes, &title, meta.as_ref().and_then(|m| m.started.as_deref()));
-    if let Some(shown) = load(id.as_str()) {
-        UiHandle.send(UiEvent::Notes(Box::new(shown)));
+    let tracking = if on { Tracking::Listed } else { Tracking::Dismissed };
+    change_saved(&id, |notes| notes.set_tracking(todo, tracking)).ok_or("there are no such notes")?;
+    show_saved(&id);
+    Ok(())
+}
+
+/// To-dos from notes (session, to-do) were taken off the lists while still to do: their notes
+/// remember it, so they aren't offered as tracked again. On a task of its own: the lists are
+/// changed from the UI thread, whose stack is small. Sessions since deleted are passed over.
+pub fn dismissed(gone: Vec<(String, usize)>) {
+    if gone.is_empty() {
+        return;
     }
-    log::info!("notes {}: {added} to-dos added to {TODO_LIST}", id.as_str());
-    Ok(added)
+    let spawned = crate::task::spawn(c"notes-off", Core::Core1, 3, crate::task::Stack::Psram(16 * 1024), move || {
+        crate::alloc::prefer_psram();
+        let mut sessions: Vec<&str> = gone.iter().map(|(session, _)| session.as_str()).collect();
+        sessions.sort_unstable();
+        sessions.dedup();
+        for session in sessions {
+            let Some(id) = RecordingId::parse(session) else { continue };
+            let changed = change_saved(&id, |notes| {
+                let mut changed = false;
+                for (_, todo) in gone.iter().filter(|(s, _)| s == session) {
+                    changed |= notes.set_tracking(*todo, Tracking::Dismissed);
+                }
+                changed
+            });
+            if changed.is_some() {
+                show_saved(&id);
+            }
+        }
+        // SAFETY: plain query of the running task, which is about to end.
+        crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
+    });
+    if let Err(e) = spawned {
+        log::warn!("notes: remembering to-dos taken off the list: {e:#}");
+    }
+}
+
+/// What a session's notes and transcript have on one of its to-dos or decisions.
+pub fn context(id: &str, noted: Noted) -> NoteContext {
+    let session = RecordingId::parse(id);
+    let meta = session.as_ref().and_then(super::read_meta);
+    let notes = session.as_ref().and_then(read_notes);
+    let title = match &notes {
+        Some(notes) => title_for(meta.as_ref().and_then(|m| m.title.as_deref()), notes),
+        None => title_of(&meta),
+    };
+    let date = meta.as_ref().and_then(|m| m.started.as_deref()).and_then(|s| s.get(..10)).and_then(LocalDate::parse);
+    let context = session.as_ref().zip(notes.as_ref()).and_then(|(session, notes)| {
+        let _transcript = TRANSCRIPT.lock().expect("transcript lock");
+        // Line by line: an afternoon's transcript needn't be in memory at once.
+        let lines = std::fs::File::open(path(session, RecordingFile::Transcript)).ok().map(std::io::BufReader::new);
+        notes.context_of(noted, lines.into_iter().flat_map(|file| file.lines().map_while(Result::ok)))
+    });
+    NoteContext { id: id.to_owned(), noted, session: title, date, context }
 }

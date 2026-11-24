@@ -3,7 +3,9 @@
 use std::rc::Rc;
 
 use anyhow::{Result, bail};
-use voice_core::notes::{FinalNotes, Notes, Update};
+use voice_core::lists::{FromNotes, NewItem};
+use voice_core::notes::{FinalNotes, Noted, Notes, Tracking, Update};
+use voice_core::reminders::LocalDate;
 use voice_core::scene::Scene;
 use voice_core::settings::{Settings, Theme, WifiNetwork};
 use w7c_ui::slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -62,7 +64,11 @@ pub const ALL: &[(&str, &str)] = &[
     ("recording", "a recording running, a timer, and the stop dialog"),
     ("notes", "the note taker's live notes: the summary"),
     ("notes-over-scene", "note taking started while the assistant's scene was up: the notes come to the front"),
-    ("lists-over-scene", "the lists button tapped while the assistant's scene was up: the lists come to the front"),
+    ("lists-over-scene", "the browse button tapped while a view was up: the browse screen comes to the front"),
+    ("view-unsaved", "a view from the assistant: an outline bookmark, the close button, and Home"),
+    ("view-saved", "the view after its bookmark was tapped: saved, with the notice"),
+    ("view-behind-home", "Home tapped on a view: the home screen, the button now leading back to the view"),
+    ("test-round", "a live program's test round: no bookmark, the close button declines it"),
     ("notes-then-home", "Home from the notes with the assistant's scene behind them: the home screen"),
     ("notes-closed-over-scene", "the notes closed with the assistant's scene behind them: the scene"),
     ("ask-over-scene", "a confirmation over the assistant's scene"),
@@ -72,16 +78,23 @@ pub const ALL: &[(&str, &str)] = &[
     ("notes-topic", "the notes screen: one topic"),
     ("notes-finishing", "the notes screen after Stop: writing the final notes"),
     ("notes-final", "final notes: the summary"),
-    ("notes-todos", "final notes: every to-do, one picked (the Add bar), one already added"),
+    ("notes-todos", "final notes: every to-do, ticked while on the To-do list, one taken off"),
     ("notes-decisions", "final notes: every decision"),
-    ("notes-final-topic", "final notes: one topic of the outline, its to-dos pickable there too"),
+    ("notes-final-topic", "final notes: one topic of the outline, with its to-dos"),
+    ("notes-context", "final notes: a decision tapped: what was said around it, and the topic's notes"),
     ("notes-all", "the notes screen: every saved session"),
     ("notes-menu", "the notes button's choice"),
     ("notes-delete", "all notes, the first one's bin tapped (Delete to confirm)"),
     ("lists", "the lists screen: a list with items done and to do"),
-    ("lists-due", "the lists screen: to-dos with due dates, one overdue"),
+    ("lists-due", "the lists screen: to-dos with due dates, one overdue; those from notes grouped by meeting"),
+    ("lists-by-owner", "the To-do list grouped by who was named for each to-do"),
+    ("lists-by-due", "the To-do list grouped by due date"),
+    ("lists-context", "a to-do from notes tapped on the lists screen: what was said around it"),
     ("lists-reminders", "the lists screen: the reminders"),
     ("lists-live", "the lists screen: the live programs, one failing"),
+    ("browse-views", "the browse screen: the saved views"),
+    ("browse-views-empty", "the browse screen: no saved views yet"),
+    ("browse-views-delete", "the saved views, the first one's bin tapped (Delete to confirm)"),
     ("keyboard", "the on-screen keyboard, adding an item"),
     ("setup", "Wi-Fi setup hotspot"),
     ("setup-failed", "Wi-Fi setup after a wrong password"),
@@ -326,6 +339,8 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
         "live-pages" => {
             app.handle(UiEvent::LiveScene { id: "weekly-weather".into(), placement: voice_core::live::Placement::Home, scene: scene(LIVE_NARROW) });
             app.handle(UiEvent::LiveScene { id: "todays-calendar".into(), placement: voice_core::live::Placement::Home, scene: scene(LIVE_CALENDAR) });
+            app.handle(UiEvent::LiveRefreshed { id: "weekly-weather".into(), at: w7c_ui::LocalTime { hour: 6, minute: 0, ..SCREENSHOT_TIME } });
+            app.handle(UiEvent::LiveRefreshed { id: "todays-calendar".into(), at: w7c_ui::LocalTime { hour: 14, minute: 17, ..SCREENSHOT_TIME } });
             app.handle(UiEvent::ShowLive { id: "todays-calendar".into() });
         }
         "live-narrow" => app.handle(UiEvent::LiveScene {
@@ -391,7 +406,14 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
         }
         "settings-time" => settings_section(app, 2),
         "settings-wifi" => settings_section(app, 3),
-        "settings-assistant" => settings_section(app, 4),
+        "settings-assistant" => {
+            app.handle(UiEvent::Usage(vec![
+                ("chat".into(), "today 13.5k (0.04) · month 1.35M (4.09)".into()),
+                ("quick".into(), "today ~3.4k · month ~93.4k".into()),
+                ("a-model-with-a-long-name".into(), "today 0 (0.00) · month 12.20M (112.40)".into()),
+            ]));
+            settings_section(app, 4);
+        }
         "timer-ringing" => {
             app.handle(UiEvent::Timers(vec![("Eggs".into(), 185)]));
             app.handle(UiEvent::Ringing(vec!["Pasta".into()]));
@@ -444,6 +466,34 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.handle(UiEvent::Lists(Box::new(sample_lists())));
             app.window().global::<Status>().invoke_show_lists();
         }
+        "view-unsaved" => app.handle(UiEvent::Scene(scene(SAVED_VIEW))),
+        "view-saved" => {
+            app.handle(UiEvent::Scene(scene(SAVED_VIEW)));
+            app.window().global::<Status>().invoke_save_view();
+            app.handle(UiEvent::ViewSaved { id: 9, name: "Kitchen plan".into(), scene: scene(SAVED_VIEW) });
+        }
+        "view-behind-home" => {
+            app.handle(UiEvent::Scene(scene(SAVED_VIEW)));
+            app.window().global::<Status>().invoke_go_home();
+        }
+        "test-round" => app.handle(UiEvent::TestRound(scene(LIVE_CALENDAR))),
+        "browse-views" | "browse-views-empty" | "browse-views-delete" => {
+            app.handle(UiEvent::Lists(Box::new(sample_lists())));
+            app.handle(UiEvent::Reminders(sample_reminders()));
+            app.handle(UiEvent::LivePrograms(sample_live()));
+            if name != "browse-views-empty" {
+                app.handle(UiEvent::Views(sample_views()));
+            }
+            app.window().global::<Status>().invoke_show_lists();
+            app.window().global::<ListsModel>().invoke_select(sample_lists().iter().count() as i32 + 2);
+            if name == "browse-views-delete" {
+                // The first view's bin.
+                let at = w7c_ui::slint::LogicalPosition::new(760.0, 128.0);
+                let window = app.window().window();
+                window.dispatch_event(w7c_ui::slint::platform::WindowEvent::PointerPressed { position: at, button: w7c_ui::slint::platform::PointerEventButton::Left });
+                window.dispatch_event(w7c_ui::slint::platform::WindowEvent::PointerReleased { position: at, button: w7c_ui::slint::platform::PointerEventButton::Left });
+            }
+        }
         "notes-topic" => {
             app.handle(UiEvent::Notes(Box::new(sample_notes())));
             select_notes_page(app, "Launch date");
@@ -455,15 +505,17 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             app.handle(UiEvent::Notes(Box::new(shown)));
             app.window().global::<Status>().invoke_show_notes();
         }
-        "notes-final" | "notes-todos" | "notes-decisions" | "notes-final-topic" => {
+        "notes-final" | "notes-todos" | "notes-decisions" | "notes-final-topic" | "notes-context" => {
             app.handle(UiEvent::Notes(Box::new(final_notes())));
             app.window().global::<Status>().invoke_show_notes();
             match name {
-                "notes-todos" => {
-                    select_notes_page(app, "To-dos");
-                    app.window().global::<NotesModel>().invoke_toggle_todo(1);
-                }
+                "notes-todos" => select_notes_page(app, "To-dos"),
                 "notes-decisions" => select_notes_page(app, "Decisions"),
+                "notes-context" => {
+                    select_notes_page(app, "Decisions");
+                    app.window().global::<NotesModel>().invoke_show_decision(0);
+                    app.handle(UiEvent::NoteContext(Box::new(sample_context(FINAL_ID, Noted::Decision(0)))));
+                }
                 "notes-final-topic" => select_notes_page(app, "Launch date"),
                 _ => {}
             }
@@ -477,13 +529,27 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             window.dispatch_event(w7c_ui::slint::platform::WindowEvent::PointerPressed { position: at, button: w7c_ui::slint::platform::PointerEventButton::Left });
             window.dispatch_event(w7c_ui::slint::platform::WindowEvent::PointerReleased { position: at, button: w7c_ui::slint::platform::PointerEventButton::Left });
         }
-        "lists" | "lists-due" | "lists-reminders" | "lists-live" | "keyboard" => {
+        "lists" | "lists-due" | "lists-by-owner" | "lists-by-due" | "lists-context" | "lists-reminders" | "lists-live" | "keyboard" => {
             app.handle(UiEvent::Lists(Box::new(sample_lists())));
             app.handle(UiEvent::Reminders(sample_reminders()));
             app.handle(UiEvent::LivePrograms(sample_live()));
             app.window().global::<Status>().invoke_show_lists();
-            if name == "lists-due" {
-                app.window().global::<ListsModel>().invoke_select(1);
+            let lists = app.window().global::<ListsModel>();
+            if name.starts_with("lists-") && !matches!(name, "lists-reminders" | "lists-live") {
+                lists.invoke_select(1);
+            }
+            // By meeting, topic, owner, due date.
+            for _ in 0..match name {
+                "lists-by-owner" => 2,
+                "lists-by-due" => 3,
+                _ => 0,
+            } {
+                lists.invoke_group_next();
+            }
+            if name == "lists-context" {
+                // The first to-do from the final notes: #4 on the list.
+                lists.invoke_show_context(4);
+                app.handle(UiEvent::NoteContext(Box::new(sample_context(FINAL_ID, Noted::Todo(0)))));
             }
             if name == "lists-reminders" {
                 app.window().global::<ListsModel>().invoke_select(sample_lists().iter().count() as i32);
@@ -504,10 +570,12 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
                 url: "https://w7c-59ec.local".into(),
                 ip_url: "https://192.168.1.57".into(),
                 token: "K7MP-2X9Q-RABC-DEFG-HJKL".into(),
+                mcp_token: Some("T4WN-6YBD-MNPQ-RSTU-VWXY".into()),
                 fingerprint: "3F:A2:9C:01:5E:77:D4:B8:00:11:22:33".into(),
             }));
             settings_section(app, 5);
             app.window().global::<SettingsModel>().set_web_revealed(true);
+            app.window().global::<SettingsModel>().set_web_mcp(true);
         }
         "setup" => setup(app),
         "setup-failed" => {
@@ -525,7 +593,7 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
 pub fn sample_notes() -> NotesShown {
     let mut notes = Notes::default();
     let update = |json: &str| Update::parse(json).expect("sample notes");
-    notes.merge(update(r#"{"summary": "Planning the app launch. The payment bug is fixed, but older phones need another week of testing, so the launch moves from November 12th to the 19th. Marketing needs final screenshots; a press release is undecided.",
+    notes.merge(update(r#"{"summary": "Planning the app launch. The payment bug is fixed, but older phones need another week of testing, so the launch moves from November 12th to the 19th. Marketing needs final screenshots; a press release is undecided.", "participants": ["Sam", "Ana"],
         "topics": [
           {"topic": "Launch date", "at": "00:00:25", "points": ["The 12th was the plan", "QA needs another week on older phones", "Support asked for two days' notice"],
            "decisions": ["Launch on November 19th instead of the 12th"], "questions": ["Does the app store review add delay?"]},
@@ -555,26 +623,56 @@ fn select_notes_page(app: &App, title: &str) {
 
 /// The notes written from the whole transcript once the session ended, with its to-dos.
 pub fn final_notes() -> NotesShown {
-    let answer = r#"{"title": "App launch planning and marketing review", "summary": "The payment bug is fixed, but older phones need another week of testing, so the launch moves from November 12th to the 19th. Marketing needs final screenshots by next Friday; a press release is still undecided.",
+    let answer = r#"{"title": "App launch planning and marketing review", "summary": "The payment bug is fixed, but older phones need another week of testing, so the launch moves from November 12th to the 19th. Marketing needs final screenshots by next Friday; a press release is still undecided.", "participants": ["Sam", "Ana"],
         "topics": [
           {"topic": "Launch date", "at": "00:00:25", "points": ["The 12th was the plan", "QA needs another week on older phones"], "decisions": ["Launch on November 19th instead of the 12th"],
-           "todos": [{"text": "Write the testing plan for older phones", "owner": "Sam", "due": "2026-10-30", "due_said": "by Thursday"}, {"text": "Tell support the new date"}]},
+           "todos": [{"text": "Write the testing plan for older phones", "owner": "Sam", "at": "00:00:36", "due": "2026-10-30", "due_said": "by Thursday"}, {"text": "Tell support the new date"}]},
           {"topic": "Marketing", "at": "00:00:48", "points": ["Final screenshots needed, dark mode too"], "decisions": ["Dark mode screenshots too"], "questions": ["Do we need a press release?"],
            "todos": [{"text": "Send final screenshots to Ana", "owner": "Design team", "due": "2026-11-06", "due_said": "next Friday"}, {"text": "Ask the agency about a press release", "owner": "Ana"}]},
           {"topic": "Payment bug", "at": "00:01:08", "points": ["Fixed in build 412", "Crash only on Android 9"]},
           {"topic": "Beta feedback from the store reviewers", "at": "00:12:40", "points": ["Reviewers liked the new onboarding"]},
           {"topic": "Release notes and the support handover", "at": "00:31:05", "points": ["Support gets the notes a day early"]}
         ]}"#;
-    let transcript = "[00:00:30] Sam, the testing plan by Thursday?\n[00:00:50] Screenshots next Friday.\n";
-    let mut notes = Notes::from_final(vec![FinalNotes::parse(answer, transcript).expect("sample final notes")], None);
-    notes.mark_added(&[2]);
+    let mut notes = Notes::from_final(vec![FinalNotes::parse(answer, &sample_transcript().join("\n")).expect("sample final notes")], None);
+    // All on the To-do list (see `sample_lists`) but one taken off.
+    for todo in 0..notes.todo_items().len() {
+        notes.set_tracking(todo, if todo == 1 { Tracking::Dismissed } else { Tracking::Listed });
+    }
     NotesShown {
-        id: "20261029-124225".into(),
+        id: FINAL_ID.into(),
         title: notes.title.clone().unwrap_or_default(),
         status: "Final notes · 2026-10-29 12:42".into(),
         state: NotesState::Done,
         notes,
     }
+}
+
+/// The session `final_notes` are of.
+const FINAL_ID: &str = "20261029-124225";
+
+fn sample_transcript() -> Vec<String> {
+    [
+        (12, "Okay, let's start with the launch."),
+        (25, "The twelfth was the plan, but QA says older phones need another week."),
+        (31, "Then let's launch on the nineteenth instead of the twelfth. Everyone fine with that?"),
+        (36, "Sam, can you write the testing plan for the older phones by Thursday?"),
+        (41, "Yes, I'll have it by Thursday."),
+        (44, "And somebody should tell support about the new date."),
+        (48, "Marketing: we need the final screenshots next Friday."),
+        (55, "Dark mode ones too, we decided that last time."),
+        (62, "Ana can ask the agency whether we need a press release at all."),
+        (68, "The payment bug is fixed in build 412."),
+    ]
+    .into_iter()
+    .map(|(s, text)| voice_core::notes::transcript_line(s * 1000, text))
+    .collect()
+}
+
+/// What the device answers when a to-do or a decision is tapped.
+pub fn sample_context(id: &str, noted: Noted) -> w7c_ui::NoteContext {
+    let shown = final_notes();
+    let context = (id == FINAL_ID).then(|| shown.notes.context_of(noted, sample_transcript())).flatten();
+    w7c_ui::NoteContext { id: id.into(), noted, session: shown.title, date: LocalDate::parse("2026-10-29"), context }
 }
 
 fn sample_sessions() -> Vec<NoteSessionRow> {
@@ -594,13 +692,35 @@ pub fn sample_lists() -> voice_core::lists::Lists {
     lists.add_items("Groceries", &items(&["Oat milk", "Eggs", "Sourdough bread", "Coffee beans (the dark roast from the market, not the supermarket one)", "Tomatoes"])).unwrap();
     lists.set_done("groceries", "eggs", true).unwrap();
     lists.set_done("groceries", "tomatoes", true).unwrap();
-    let due = |text: &str, due: &str| voice_core::lists::NewItem { text: text.into(), due: voice_core::reminders::LocalDate::parse(due) };
+    let due = |text: &str, due: &str| NewItem::new(text, LocalDate::parse(due));
     lists
         .add_entries(
             "To-do",
             &[due("Call Jessie about the launch", "2026-10-27"), due("Send the deck to Sam", "2026-10-30"), due("Book the dentist", "")],
         )
         .unwrap();
+    // The final notes' to-dos (but the one taken off), and an earlier session's.
+    let shown = final_notes();
+    let mut noted: Vec<NewItem> = shown
+        .notes
+        .todo_items()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, a))| a.tracking == Tracking::Listed)
+        .map(|(todo, (topic, a))| NewItem {
+            text: a.text.clone(),
+            due: a.due,
+            from: Some(FromNotes { session: FINAL_ID.into(), todo, title: shown.title.clone(), date: LocalDate::parse("2026-10-29"), topic: topic.map(str::to_owned), owner: a.owner.clone() }),
+        })
+        .collect();
+    let earlier = |todo: usize, text: &str, topic: &str, owner: Option<&str>| NewItem {
+        text: text.into(),
+        due: None,
+        from: Some(FromNotes { session: "20261027-091500".into(), todo, title: "Weekly sync".into(), date: LocalDate::parse("2026-10-27"), topic: Some(topic.into()), owner: owner.map(str::to_owned) }),
+    };
+    noted.push(earlier(0, "Renew the signing certificate", "Release", Some("Sam")));
+    noted.push(earlier(1, "Order the demo phones", "Hardware", None));
+    lists.add_entries("To-do", &noted).unwrap();
     lists.add_items("Packing", &items(&["Passport", "Chargers"])).unwrap();
     lists.set_done("packing", "passport", true).unwrap();
     lists.set_done("packing", "chargers", true).unwrap();
@@ -634,6 +754,25 @@ pub fn sample_live() -> Vec<w7c_ui::LiveRow> {
             place: voice_core::live::Place::Page,
         },
     ]
+}
+
+pub const SAVED_VIEW: &str = r#"{"title":"Kitchen plan","cards":[
+    {"title":"Budget","span":2,"widgets":[{"type":"stat","label":"Spent so far","value":"$8,400","detail":"of $12,000"},
+        {"type":"progress","label":"Budget used","value":0.7}]},
+    {"title":"Next steps","span":2,"widgets":[{"type":"list","items":["Pick the worktop","Book the electrician","Order the tiles"]}]}]}"#;
+
+pub fn sample_views() -> Vec<voice_core::views::ViewRow> {
+    use voice_core::reminders::LocalDateTime;
+    use voice_core::views::{ViewName, ViewRow};
+    [(9, "Kitchen plan", 28, 2), (7, "Flights to Lisbon", 26, 4), (3, "Sourdough timings", 12, 1)]
+        .into_iter()
+        .map(|(id, name, day, cards)| ViewRow {
+            id,
+            name: ViewName::new(name).expect("a valid name"),
+            saved: LocalDateTime::new(2026, 10, day, 9, 30),
+            cards,
+        })
+        .collect()
 }
 
 pub fn sample_reminders() -> Vec<ReminderRow> {

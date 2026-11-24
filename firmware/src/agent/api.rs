@@ -278,6 +278,9 @@ impl Api {
     pub fn chat_once_body(&self, request: &str) -> Result<String> {
         let started = std::time::Instant::now();
         let answer = self.chat(request)?.text(256 * 1024, &self.cancel);
+        if let Ok(body) = &answer {
+            self.count(voice_core::usage::Used::of_answer(request.len(), body));
+        }
         self.log("answer", || {
             let ms = started.elapsed().as_millis() as u64;
             match &answer {
@@ -317,13 +320,14 @@ impl Api {
             }
         }
         text.push_str(&think.finish());
+        let usage = self.count_usage(chat.usage_or_estimate(request.len()));
         self.log("reply", || {
             serde_json::json!({
                 "ms": started.elapsed().as_millis() as u64,
                 "content": text,
                 "reasoning": (!reasoning.is_empty()).then_some(&reasoning),
                 "finish_reason": chat.finish_reason(),
-                "usage": chat.usage(),
+                "usage": usage,
                 "error": failed,
             })
         });
@@ -331,6 +335,20 @@ impl Api {
             Some(e) => Err(anyhow!("the answer stream failed: {e}")),
             None => Ok(text),
         }
+    }
+
+    /// Adds an answer's tokens to the day's count for this model.
+    fn count(&self, used: voice_core::usage::Used) {
+        crate::usage::record(self.chat.model.name.as_str(), used);
+    }
+
+    /// Counts a streamed answer's `usage` (`ChatStream::usage_or_estimate`) and hands it back
+    /// for the chat log.
+    pub fn count_usage(&self, usage: serde_json::Value) -> serde_json::Value {
+        if let Some(used) = voice_core::usage::Used::from_usage(&usage) {
+            self.count(used);
+        }
+        usage
     }
 
     /// Starts a streamed chat completion; the body is an event stream. (Saved chats get the

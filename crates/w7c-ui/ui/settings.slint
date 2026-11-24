@@ -37,6 +37,7 @@ export global SettingsModel {
     in property <[NetworkRow]> networks;
     in property <[ItemData]> assistant;
     in property <[ItemData]> about;
+    in property <[ItemData]> usage;
     // The web page: on/off, and while serving, its address and access token.
     in-out property <bool> web-enabled: true;
     in property <bool> web-serving;
@@ -44,6 +45,9 @@ export global SettingsModel {
     in property <string> web-url;
     in property <string> web-ip-url;
     in property <string> web-token;
+    // The MCP server at /mcp: on/off, and its own access code (empty while it's off).
+    in-out property <bool> web-mcp;
+    in property <string> web-mcp-token;
     in property <string> web-fingerprint;
     in property <image> web-qr;
     in-out property <bool> web-revealed;
@@ -63,6 +67,8 @@ export global SettingsModel {
     callback add-network();
     callback web-enabled-changed(bool);
     callback web-new-token();
+    callback web-mcp-changed(bool);
+    callback web-new-mcp-token();
     callback close();
 }
 
@@ -138,6 +144,7 @@ component InfoRows inherits VerticalLayout {
             font-size: 18px;
             color: Theme.text-dim;
             width: 160px;
+            overflow: elide;
         }
 
         Text {
@@ -513,7 +520,14 @@ export component SettingsScreen inherits Rectangle {
                         }
                     }
 
-                    Text {
+                    if SettingsModel.usage.length > 0: Group {
+                        InfoRows {
+                            rows: SettingsModel.usage;
+                        }
+                    }
+
+                    // The token rows take the hint's room.
+                    if SettingsModel.usage.length == 0: Text {
                         text: "The assistant's endpoint and models are set from the web page (Settings → Web page).";
                         font-size: 14px;
                         color: Theme.text-dim;
@@ -550,6 +564,34 @@ export component SettingsScreen inherits Rectangle {
                             color: Theme.text-dim;
                             wrap: word-wrap;
                         }
+
+                        if SettingsModel.web-enabled: HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: "Let agents read notes (MCP)";
+                                    font-size: 18px;
+                                    color: Theme.text;
+                                }
+
+                                Text {
+                                    text: "Notes, transcripts, lists, reminders and saved views, to read only, at /mcp on the address below.";
+                                    font-size: 14px;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            Switch {
+                                on: SettingsModel.web-mcp;
+                                toggled(on) => {
+                                    SettingsModel.web-mcp = on;
+                                    SettingsModel.web-mcp-changed(on);
+                                }
+                            }
+                        }
                     }
 
                     if SettingsModel.web-serving: Group {
@@ -572,6 +614,7 @@ export component SettingsScreen inherits Rectangle {
                                 for row in [
                                     { text: "Address", detail: SettingsModel.web-url + "  or  " + SettingsModel.web-ip-url },
                                     { text: "Access code", detail: SettingsModel.web-revealed ? SettingsModel.web-token : "Hidden" },
+                                    { text: "Agents' access code (MCP)", detail: SettingsModel.web-mcp-token == "" ? "Off" : SettingsModel.web-revealed ? SettingsModel.web-mcp-token : "Hidden" },
                                     { text: "Certificate fingerprint", detail: SettingsModel.web-fingerprint },
                                 ]: VerticalLayout {
                                     Text {
@@ -599,7 +642,7 @@ export component SettingsScreen inherits Rectangle {
                                     spacing: 12px;
                                     alignment: start;
                                     Button {
-                                        text: SettingsModel.web-revealed ? "Hide" : "Show access code";
+                                        text: SettingsModel.web-revealed ? "Hide" : "Show codes";
                                         primary: false;
                                         clicked => {
                                             SettingsModel.web-revealed = !SettingsModel.web-revealed;
@@ -611,6 +654,14 @@ export component SettingsScreen inherits Rectangle {
                                         primary: false;
                                         clicked => {
                                             SettingsModel.web-new-token();
+                                        }
+                                    }
+
+                                    if SettingsModel.web-mcp-token != "": Button {
+                                        text: "New agents' code";
+                                        primary: false;
+                                        clicked => {
+                                            SettingsModel.web-new-mcp-token();
                                         }
                                     }
                                 }

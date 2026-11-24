@@ -3,7 +3,7 @@ name = "w7c-firmware"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Firmware for the Waveshare ESP32-S3-Touch-LCD-7C: local voice assistant"
+description = "Daedalus: firmware for the Waveshare ESP32-S3-Touch-LCD-7C, a local voice assistant"
 
 [[bin]]
 name = "w7c"
@@ -14,6 +14,17 @@ harness = false
 # The software renderer is CPU-bound; the 8 MB app partition has room for -O3.
 opt-level = 3
 debug = "line-tables-only"
+
+# Code runs from an 8 MB window (the linker's `iram0_2_seg`), which -O3 everywhere overflows.
+# These parse and write JSON, settings and text: built for size, not speed.
+[profile.release.package.voice-core]
+opt-level = "s"
+[profile.release.package.serde_json]
+opt-level = "s"
+[profile.release.package.serde_path_to_error]
+opt-level = "s"
+[profile.release.package.serde]
+opt-level = "s"
 
 [profile.dev]
 debug = true

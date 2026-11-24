@@ -2,28 +2,29 @@
 //! hands user actions to the [`Backend`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use voice_core::display_text::sanitize;
 use voice_core::live::{Place, Placement};
+use voice_core::notes::Noted;
 use voice_core::reminders::LocalDate;
 use voice_core::scene::{Keep, Scene, Widget};
-use voice_core::settings::{AfterAnswer, NightScreen, Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TzString, WakeWord};
+use voice_core::settings::{AfterAnswer, NightScreen, Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TurnPages, TzString, WakeWord};
 
 use crate::events::{
     CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesAction, NotesShown, NotesState, Question, ReminderRow, SetupStatus, Talk,
-    UiEvent, WebStatus, WifiStatus,
+    UiEvent, ViewAction, WebStatus, WifiStatus,
 };
-use crate::lists_view::Section;
+use crate::lists_view::{Grouping, Picked, Section};
 use crate::lists_view;
 use crate::notes_view::{self, NotesPage};
 use crate::scene_view::{self, Shown};
 use crate::view::{self, Base, Cover, Front, Go, NotesShowing, View};
 use crate::{
-    AppWindow, AssistantState, CanvasActions, Clock, ItemData, KeyboardModel, ListsModel, NetworkRow, NotesModel, NotesPhase, SettingsModel, Setup, Speaker,
+    AppWindow, AssistantState, CanvasActions, Clock, ContextLine, ContextModel, ItemData, KeyboardModel, ListsModel, NetworkRow, NotesModel, NotesPhase, SettingsModel, Setup, Speaker,
     Status, Theme, TimerChip, TranscriptEntry, ViewKind,
 };
 
@@ -47,10 +48,12 @@ pub enum Change {
     Volume,
     Theme,
     SleepAfter,
+    TurnPages,
     TimeZone,
     HourFormat,
     ForgetNetwork(Ssid),
     WebEnabled,
+    WebMcp,
     NightMode,
     NightScreen,
     WakeWord,
@@ -90,6 +93,8 @@ pub trait Backend {
     fn cancel_setup(&self);
     /// Replaces the web page's access code (signing out every browser).
     fn new_web_token(&self);
+    /// Replaces the MCP server's access code (every agent needs the new one).
+    fn new_mcp_token(&self);
     /// Starts a recording or note taking (the top bar's notes button).
     fn start_capture(&self, kind: CaptureKind);
     /// Lists the sessions with notes on the card (answered with `UiEvent::NoteSessions`).
@@ -102,8 +107,8 @@ pub trait Backend {
     fn dismiss_timers(&self);
     /// Something done to a session's notes on the notes screen (answered with `UiEvent::Notes`).
     fn notes_action(&self, action: NotesAction);
-    /// Sends the lists and reminders (`UiEvent::Lists`, `UiEvent::Reminders`): the lists screen
-    /// opened.
+    /// Sends the lists, reminders and saved views (`UiEvent::Lists`, `UiEvent::Reminders`,
+    /// `UiEvent::Views`): the browse screen opened.
     fn refresh_lists(&self);
     fn list_action(&self, action: ListAction);
     /// Listens for one phrase and adds it as an item or a list.
@@ -111,7 +116,9 @@ pub trait Backend {
     fn cancel_reminder(&self, id: u32);
     /// Runs, pauses, resumes or deletes a live program (the lists screen's Live programs).
     fn live_action(&self, action: LiveAction);
-    /// The user tapped Home over the assistant's scene: it's gone.
+    /// Saves the open view, or opens, renames or deletes a saved one.
+    fn view_action(&self, action: ViewAction);
+    /// The user closed the open view (the top bar's ✕): it's gone.
     fn scene_dismissed(&self);
     /// The tap on a question asked with [`UiEvent::Ask`].
     fn answer(&self, id: u32, ok: bool);
@@ -192,6 +199,26 @@ fn talk_up(press: TalkPress, now: Instant) -> PressStep {
     }
 }
 
+/// Where the open view came from: what the top bar offers for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// Shown by the assistant (or the web page) and not saved.
+    Unsaved,
+    /// The bookmark was tapped; the backend hasn't answered.
+    Saving,
+    /// On the card.
+    Saved { id: u32 },
+    /// A live program's test round: not to be saved, and closing it declines.
+    TestRound,
+}
+
+/// The view that's open: one scene, shown in place of the home screen's pages until it's
+/// closed or another takes its place.
+struct OpenView {
+    scene: Scene,
+    origin: Origin,
+}
+
 pub struct App {
     window: AppWindow,
     backend: Rc<dyn Backend>,
@@ -201,13 +228,15 @@ pub struct App {
     view: Cell<View>,
     /// The view the backend was last told about.
     front_sent: Cell<Front>,
-    /// The assistant's scene, shown in place of the home screen's pages.
-    overlay: RefCell<Option<Scene>>,
+    /// The open view, shown in place of the home screen's pages when it's in front.
+    overlay: RefCell<Option<OpenView>>,
     /// The confirmation asked for ([`UiEvent::Ask`]), and whether stopping the recording is.
     ask: RefCell<Option<Question>>,
     stop_asked: Cell<bool>,
     /// Live programs' scenes, by program id, in the order they arrived.
     live: RefCell<Vec<(String, Placement, Scene)>>,
+    /// When each live program last ran well ([`UiEvent::LiveRefreshed`]).
+    live_refreshed: RefCell<BTreeMap<String, LocalTime>>,
     /// A live program to turn to when its scene comes ([`UiEvent::ShowLive`]).
     turn_to: RefCell<Option<String>>,
     /// What the canvas shows: the agent's scene, a live program's home, or home with live cards.
@@ -219,6 +248,8 @@ pub struct App {
     lists: RefCell<voice_core::lists::Lists>,
     reminders: RefCell<Vec<ReminderRow>>,
     live_rows: RefCell<Vec<LiveRow>>,
+    /// The saved views ([`UiEvent::Views`]).
+    saved_views: RefCell<Vec<voice_core::views::ViewRow>>,
     /// The section the lists screen shows.
     lists_section: RefCell<Section>,
     /// Lists arrived from the card at least once.
@@ -226,8 +257,10 @@ pub struct App {
     /// The page of the notes shown, and the page each row on the left opens.
     notes_page: RefCell<NotesPage>,
     notes_pages: RefCell<Vec<NotesPage>>,
-    /// The to-dos picked on the notes screen (positions in `Notes::todo_items`).
-    notes_picked: RefCell<BTreeSet<usize>>,
+    /// How the lists screen groups a list holding to-dos from notes.
+    lists_grouping: Cell<Grouping>,
+    /// The to-do or decision the context sheet is open on: its session and which.
+    context: RefCell<Option<(String, Noted)>>,
     shown: RefCell<Vec<Shown>>,
     transcript: Rc<VecModel<TranscriptEntry>>,
     wifi: RefCell<WifiStatus>,
@@ -236,6 +269,8 @@ pub struct App {
     /// The minute last shown on the clock (with the hour format), to skip redundant updates.
     shown_minute: Cell<Option<(LocalTime, bool)>>,
     last_activity: Cell<Instant>,
+    /// When the home screen's page last changed.
+    page_since: Cell<Instant>,
     asleep: Cell<bool>,
     /// The backlight now: on, dimmed, or off (night mode, or the agent's `screen_off`).
     power: Cell<ScreenPower>,
@@ -300,6 +335,7 @@ impl App {
             ask: RefCell::new(None),
             stop_asked: Cell::new(false),
             live: RefCell::new(Vec::new()),
+            live_refreshed: RefCell::default(),
             turn_to: RefCell::new(None),
             canvas: RefCell::new(Scene::default_home()),
             countdowns: RefCell::default(),
@@ -307,11 +343,13 @@ impl App {
             lists: RefCell::default(),
             reminders: RefCell::default(),
             live_rows: RefCell::default(),
+            saved_views: RefCell::default(),
             lists_section: RefCell::new(Section::First),
             lists_loaded: Cell::new(false),
             notes_page: RefCell::new(NotesPage::Summary),
             notes_pages: RefCell::new(Vec::new()),
-            notes_picked: RefCell::new(BTreeSet::new()),
+            lists_grouping: Cell::new(Grouping::default()),
+            context: RefCell::new(None),
             shown: RefCell::new(Vec::new()),
             transcript,
             wifi: RefCell::new(WifiStatus::Off),
@@ -319,6 +357,7 @@ impl App {
             started: Instant::now(),
             shown_minute: Cell::new(None),
             last_activity: Cell::new(Instant::now()),
+            page_since: Cell::new(Instant::now()),
             asleep: Cell::new(false),
             power: Cell::new(ScreenPower::On),
             off_by_agent: Cell::new(false),
@@ -382,6 +421,9 @@ impl App {
                 }
                 if state == AssistantState::Listening {
                     self.set_line(Speaker::Notice, "Listening…");
+                } else if state == AssistantState::Thinking && status.get_line_speaker() == Speaker::Notice {
+                    // It has stopped listening: what was heard is on its way to being answered.
+                    self.set_line(Speaker::Notice, "Thinking…");
                 } else if state == AssistantState::Idle && status.get_line_speaker() == Speaker::Notice {
                     self.set_line(Speaker::Notice, self.idle_hint());
                 }
@@ -425,7 +467,6 @@ impl App {
                 self.render_lists();
             }
             UiEvent::LivePrograms(rows) => {
-                self.window.global::<Status>().set_apps(!rows.is_empty());
                 *self.live_rows.borrow_mut() = rows;
                 if self.order_live() {
                     self.render_scene();
@@ -494,20 +535,60 @@ impl App {
             }
             UiEvent::Setup(setup) => self.apply_setup(setup),
             UiEvent::Scene(scene) => {
-                scene_view::restart_countdowns(&scene, &mut self.countdowns.borrow_mut());
                 if scene.keep() == Keep::Home {
+                    scene_view::restart_countdowns(&scene, &mut self.countdowns.borrow_mut());
                     *self.home.borrow_mut() = *scene;
                     *self.overlay.borrow_mut() = None;
+                    self.render_scene();
                 } else {
-                    *self.overlay.borrow_mut() = Some(*scene);
-                    self.go(Go::Scene);
+                    self.open_view(*scene, Origin::Unsaved);
                 }
-                self.render_scene();
             }
             UiEvent::ClearScene => {
                 if self.overlay.borrow_mut().take().is_some() {
                     self.render_scene();
                 }
+            }
+            UiEvent::TestRound(scene) => self.open_view(*scene, Origin::TestRound),
+            UiEvent::EndTestRound => {
+                let mut overlay = self.overlay.borrow_mut();
+                if overlay.as_ref().is_some_and(|v| v.origin == Origin::TestRound) {
+                    *overlay = None;
+                    drop(overlay);
+                    self.render_scene();
+                }
+            }
+            UiEvent::SavedView { id, scene } => self.open_view(*scene, Origin::Saved { id }),
+            UiEvent::ViewSaved { id, name, scene } => {
+                if let Some(open) = self.overlay.borrow_mut().as_mut()
+                    && matches!(open.origin, Origin::Unsaved | Origin::Saving)
+                    && open.scene == *scene
+                {
+                    open.origin = Origin::Saved { id };
+                }
+                self.show_open_view();
+                self.set_line(Speaker::Notice, &format!("Saved as \"{name}\". It's under Saved views."));
+            }
+            UiEvent::ViewNotSaved(why) => {
+                if let Some(open) = self.overlay.borrow_mut().as_mut()
+                    && open.origin == Origin::Saving
+                {
+                    open.origin = Origin::Unsaved;
+                }
+                self.show_open_view();
+                self.set_line(Speaker::Notice, &format!("Couldn't save the view: {why}."));
+            }
+            UiEvent::ViewDeleted { id } => {
+                if let Some(open) = self.overlay.borrow_mut().as_mut()
+                    && open.origin == (Origin::Saved { id })
+                {
+                    open.origin = Origin::Unsaved;
+                }
+                self.show_open_view();
+            }
+            UiEvent::Views(rows) => {
+                *self.saved_views.borrow_mut() = rows;
+                self.render_lists();
             }
             UiEvent::LiveScene { id, placement, scene } => {
                 scene_view::restart_countdowns(&scene, &mut self.countdowns.borrow_mut());
@@ -523,7 +604,12 @@ impl App {
                 self.render_scene();
             }
             UiEvent::ShowLive { id } => self.show_live(id),
+            UiEvent::LiveRefreshed { id, at } => {
+                self.live_refreshed.borrow_mut().insert(id, at);
+                self.show_refreshed();
+            }
             UiEvent::ClearLive { id } => {
+                self.live_refreshed.borrow_mut().remove(&id);
                 let before = self.live.borrow().len();
                 self.live.borrow_mut().retain(|(i, _, _)| *i != id);
                 if self.live.borrow().len() != before {
@@ -535,16 +621,32 @@ impl App {
                 let replaced = self.notes.borrow().as_ref().is_none_or(|n| n.id != shown.id);
                 if replaced {
                     *self.notes_page.borrow_mut() = NotesPage::Summary;
-                }
-                // A new session, or these notes changed (to-dos added): nothing is picked.
-                if replaced || self.notes.borrow().as_ref().is_some_and(|n| n.notes != shown.notes) {
-                    self.notes_picked.borrow_mut().clear();
+                    self.close_context();
                 }
                 *self.notes.borrow_mut() = Some(*shown);
                 if opens {
                     self.go(Go::Notes(NotesShowing::Session { from_all: false }));
                 }
                 self.render_notes();
+            }
+            UiEvent::NotesUpdated(shown) => {
+                if self.notes.borrow().as_ref().is_some_and(|n| n.id == shown.id) {
+                    *self.notes.borrow_mut() = Some(*shown);
+                    self.render_notes();
+                }
+            }
+            UiEvent::NoteContext(found) => {
+                // Still the one asked about.
+                if self.context.borrow().as_ref().is_some_and(|(id, noted)| *id == found.id && *noted == found.noted) {
+                    let shown = notes_view::context(&found, self.today());
+                    let model = self.window.global::<ContextModel>();
+                    if let Some(context) = &found.context {
+                        model.set_text(sanitize(&context.text, false).as_ref().into());
+                    }
+                    model.set_detail(shown.detail.into());
+                    model.set_message(shown.message.into());
+                    model.set_lines(ModelRc::new(VecModel::from(shown.lines)));
+                }
             }
             UiEvent::NoteSessions(rows) => {
                 let model = self.window.global::<NotesModel>();
@@ -580,6 +682,13 @@ impl App {
                     .map(|(k, v)| ItemData { text: k.into(), detail: v.into(), checked: false })
                     .collect();
                 self.window.global::<SettingsModel>().set_about(ModelRc::new(VecModel::from(rows)));
+            }
+            UiEvent::Usage(rows) => {
+                let rows: Vec<ItemData> = rows
+                    .into_iter()
+                    .map(|(k, v)| ItemData { text: k.into(), detail: v.into(), checked: false })
+                    .collect();
+                self.window.global::<SettingsModel>().set_usage(ModelRc::new(VecModel::from(rows)));
             }
         }
     }
@@ -633,6 +742,7 @@ impl App {
         if key != self.shown_minute.get() {
             self.shown_minute.set(key);
             self.canvas_changed();
+            self.show_refreshed();
             let clock = self.window.global::<Clock>();
             match now {
                 Some(t) => {
@@ -671,6 +781,27 @@ impl App {
             }
             SleepStep::Wake => self.wake(),
         }
+        self.turn_when_idle();
+    }
+
+    /// Turns the home screen to its next page (round to the first) when that is set and nobody
+    /// is using the device: a page in front with nothing over it, the assistant idle, no notes
+    /// being taken, and no touch or turn for a while.
+    fn turn_when_idle(&self) {
+        let Front::Home { page } = self.view.get().front() else { return };
+        let pages = self.page_count();
+        let status = self.window.global::<Status>();
+        let quiet = pages > 1
+            && !self.asleep.get()
+            && status.get_assistant() == AssistantState::Idle
+            && status.get_capture_kind() != 2
+            && status.get_prompt() == crate::Prompt::None
+            && !status.get_capture_menu()
+            && !self.window.get_transcript_open();
+        let quiet_for = if quiet { self.last_activity.get().elapsed() } else { Duration::ZERO };
+        if turns_page(self.settings.borrow().display.turn_pages, quiet_for, self.page_since.get().elapsed()) && self.go(Go::Page((page + 1) % pages)) {
+            self.render_scene();
+        }
     }
 
     /// Sets the backlight, if it changes.
@@ -697,6 +828,7 @@ impl App {
     fn go(&self, go: Go) -> bool {
         let before = self.view.get();
         let after = view::go(before, go, self.overlay.borrow().is_some(), self.page_count());
+        self.show_open_view();
         if after == before {
             return false;
         }
@@ -711,9 +843,14 @@ impl App {
         });
         self.window.global::<NotesModel>().set_browsing(after.base() == Base::Notes(NotesShowing::All));
         status.set_scene_shown(after.on_scene());
+        status.set_view_front(after.front() == Front::Scene);
+        status.set_on_home(matches!(after.front(), Front::Home { .. }));
         status.set_page(after.page() as i32);
         // What belonged to the view left goes with it.
         status.set_capture_menu(false);
+        if after.base() != before.base() {
+            self.close_context();
+        }
         if after.base() != Base::Lists {
             self.window.global::<KeyboardModel>().set_open(false);
         }
@@ -723,7 +860,30 @@ impl App {
         if self.front_sent.replace(after.front()) != after.front() {
             self.backend.front_changed(after.front());
         }
+        self.show_refreshed();
+        if after.front() != before.front() {
+            self.page_since.set(Instant::now());
+        }
         (after.page(), after.on_scene()) != (before.page(), before.on_scene())
+    }
+
+    /// The top bar's "Updated 14:32" for the home screen's page in front: when its live program
+    /// last ran well (the longest ago, for a page of several programs' cards).
+    fn show_refreshed(&self) {
+        let at = match self.view.get().front() {
+            Front::Home { page } => {
+                let live = self.live.borrow();
+                let times = self.live_refreshed.borrow();
+                let mut pages = live.iter().filter(|(_, p, _)| *p == Placement::Home);
+                match pages.nth(page) {
+                    Some((id, _, _)) => times.get(id).copied(),
+                    None => live.iter().filter(|(_, p, _)| *p == Placement::Card).filter_map(|(id, _, _)| times.get(id).copied()).min_by_key(sortable),
+                }
+            }
+            Front::Scene | Front::Notes | Front::Lists | Front::Settings | Front::Setup => None,
+        };
+        let text = at.map(|at| format_refreshed(&at, self.backend.local_time().as_ref(), self.settings.borrow().time.clock_24h)).unwrap_or_default();
+        self.window.global::<Status>().set_refreshed(text.into());
     }
 
     /// The question in front, if any ([`view::prompt`]).
@@ -732,8 +892,44 @@ impl App {
         status.set_prompt(view::prompt(status.get_ringing().row_count() > 0, self.ask.borrow().is_some(), self.stop_asked.get()));
     }
 
-    /// What the canvas shows ([`voice_core::live::on_screen`]): the assistant's scene when it's
-    /// in front, else the home screen's page.
+    /// The top bar's buttons for the open view: whether there is one, and what it is.
+    fn show_open_view(&self) {
+        let origin = self.overlay.borrow().as_ref().map(|v| v.origin);
+        let status = self.window.global::<Status>();
+        status.set_view_open(origin.is_some());
+        status.set_view_saved(matches!(origin, Some(Origin::Saving | Origin::Saved { .. })));
+        status.set_view_test(origin == Some(Origin::TestRound));
+    }
+
+    /// Makes `scene` the open view, in front, in place of the one before.
+    fn open_view(&self, scene: Scene, origin: Origin) {
+        scene_view::restart_countdowns(&scene, &mut self.countdowns.borrow_mut());
+        *self.overlay.borrow_mut() = Some(OpenView { scene, origin });
+        self.go(Go::Scene);
+        self.render_scene();
+    }
+
+    /// The top bar's bookmark: keeps the open view, if it isn't kept yet.
+    fn save_view(&self) {
+        let scene = match self.overlay.borrow_mut().as_mut() {
+            Some(open) if open.origin == Origin::Unsaved => {
+                open.origin = Origin::Saving;
+                open.scene.clone()
+            }
+            _ => return,
+        };
+        self.show_open_view();
+        self.backend.view_action(ViewAction::Save(Box::new(scene)));
+    }
+
+    /// The top bar's ✕: closes the open view, leaving the page behind it.
+    fn close_view(&self) {
+        self.dismiss_scene();
+        self.render_scene();
+    }
+
+    /// What the canvas shows ([`voice_core::live::on_screen`]): the open view when it's in
+    /// front, else the home screen's page.
     fn compose_canvas(&self) -> Scene {
         // The scene or a page may be gone.
         self.go(Go::Settle);
@@ -742,10 +938,10 @@ impl App {
         let live = self.live.borrow();
         let live: Vec<(Placement, &Scene)> = live.iter().map(|(_, p, s)| (*p, s)).collect();
         let overlay = self.overlay.borrow();
-        voice_core::live::on_screen(overlay.as_ref().filter(|_| view.on_scene()), &self.home.borrow(), &live, view.page())
+        voice_core::live::on_screen(overlay.as_ref().filter(|_| view.on_scene()).map(|v| &v.scene), &self.home.borrow(), &live, view.page())
     }
 
-    /// Takes the assistant's scene down (the caller redraws the canvas); the backend is told.
+    /// Closes the open view (the caller redraws the canvas); the backend is told.
     fn dismiss_scene(&self) {
         if self.overlay.borrow_mut().take().is_some() {
             self.backend.scene_dismissed();
@@ -779,13 +975,7 @@ impl App {
         true
     }
 
-    /// The live programs on the lists screen (the top bar's button).
-    fn show_apps(&self) {
-        *self.lists_section.borrow_mut() = Section::Live;
-        self.show_lists();
-    }
-
-    /// The lists screen (the top bar's button).
+    /// The browse screen (the top bar's button), on the section it last showed.
     fn show_lists(&self) {
         self.go(Go::Lists);
         self.backend.refresh_lists();
@@ -793,9 +983,8 @@ impl App {
     }
 
     /// The home screen, turned to a live program: its page once its scene is there, and the
-    /// page last shown until then. The assistant's scene makes way.
+    /// page last shown until then. The open view stays open, behind it.
     fn show_live(&self, id: String) {
-        self.dismiss_scene();
         *self.turn_to.borrow_mut() = Some(id);
         if !self.turn_to_live() {
             self.go(Go::Page(self.view.get().page()));
@@ -803,11 +992,9 @@ impl App {
         self.render_scene();
     }
 
-    /// The Home button: the first page of the home screen, without the assistant's scene.
+    /// The Home button ([`Go::HomeButton`]): between the open view and the page behind it.
     fn go_home(&self) {
-        let had_scene = self.overlay.borrow().is_some();
-        self.dismiss_scene();
-        if self.go(Go::Home) || had_scene {
+        if self.go(Go::HomeButton) {
             self.render_scene();
         }
     }
@@ -829,6 +1016,7 @@ impl App {
         self.with_scene(|scene| scene_view::anchor_countdowns(scene, &self.shown.borrow(), now_s, &mut self.countdowns.borrow_mut()));
         self.window.set_cards(cards);
         self.window.set_cards_height(height);
+        self.show_refreshed();
         // Restarted by each new scene: only the latest one's charts are drawn.
         self.plot_timer.start(slint::TimerMode::SingleShot, PLOT_AFTER, || with_app(App::plot_charts));
     }
@@ -909,8 +1097,7 @@ impl App {
         status.set_notes_available(notes.is_some());
         if let Some(shown) = notes.as_ref() {
             let mut page = self.notes_page.borrow_mut();
-            let picked = self.notes_picked.borrow();
-            let r = notes_view::render(&shown.notes, &mut page, shown.state, &picked, self.today());
+            let r = notes_view::render(&shown.notes, &mut page, shown.state, self.today());
             *self.notes_pages.borrow_mut() = r.pages;
             model.set_title(sanitize(&shown.title, false).as_ref().into());
             model.set_status(sanitize(&shown.status, false).as_ref().into());
@@ -923,9 +1110,29 @@ impl App {
             model.set_sections(ModelRc::new(VecModel::from(r.topics)));
             model.set_selected(r.selected);
             model.set_lines(ModelRc::new(VecModel::from(r.lines)));
-            model.set_pickable(r.pickable as i32);
-            model.set_picked(picked.len() as i32);
         }
+    }
+
+    /// Opens the context sheet on a session's to-do or decision and asks the device what was
+    /// said around it (`UiEvent::NoteContext` fills it in).
+    fn show_context(&self, id: String, noted: Noted, text: &str) {
+        let model = self.window.global::<ContextModel>();
+        model.set_kind(match noted {
+            Noted::Todo(_) => "To-do".into(),
+            Noted::Decision(_) => "Decision".into(),
+        });
+        model.set_text(sanitize(text, false).as_ref().into());
+        model.set_detail("".into());
+        model.set_message("Looking for what was said…".into());
+        model.set_lines(ModelRc::new(VecModel::from(Vec::<ContextLine>::new())));
+        model.set_open(true);
+        *self.context.borrow_mut() = Some((id.clone(), noted));
+        self.backend.notes_action(NotesAction::Context { id, noted });
+    }
+
+    fn close_context(&self) {
+        self.context.borrow_mut().take();
+        self.window.global::<ContextModel>().set_open(false);
     }
 
     fn render_lists(&self) {
@@ -935,17 +1142,25 @@ impl App {
                 &self.lists.borrow(),
                 &self.reminders.borrow(),
                 &self.live_rows.borrow(),
+                &self.saved_views.borrow(),
                 &mut self.lists_section.borrow_mut(),
                 self.lists_loaded.get(),
                 self.today(),
                 self.settings.borrow().assistant.wake_word,
+                self.lists_grouping.get(),
             );
             model.set_sections(ModelRc::new(VecModel::from(r.sections)));
             model.set_selected(r.selected);
             model.set_section_kind(r.kind);
             model.set_items(ModelRc::new(VecModel::from(r.items)));
+            model.set_groupable(r.groupable);
+            model.set_grouping(self.lists_grouping.get().label().into());
             model.set_reminders(ModelRc::new(VecModel::from(r.reminders)));
             model.set_live(ModelRc::new(VecModel::from(r.live)));
+            // Left alone when nothing changed: a row keeps its armed Delete through a refresh.
+            if !model.get_views().iter().eq(r.views.iter().cloned()) {
+                model.set_views(ModelRc::new(VecModel::from(r.views)));
+            }
             model.set_message(r.message.into());
             model.set_available(self.lists_loaded.get());
         }
@@ -1012,7 +1227,8 @@ impl App {
             app.render_notes();
         }));
         status.on_go_home(on(|app| app.go_home()));
-        status.on_show_apps(on(|app| app.show_apps()));
+        status.on_save_view(on(|app| app.save_view()));
+        status.on_close_view(on(|app| app.close_view()));
         status.on_show_lists(on(|app| app.show_lists()));
         let lists_model = self.window.global::<ListsModel>();
         lists_model.on_close(on(|app| {
@@ -1021,9 +1237,24 @@ impl App {
         let weak = Rc::downgrade(self);
         lists_model.on_select(move |i| {
             if let Some(app) = weak.upgrade() {
-                let shown = lists_view::section_at(&app.lists.borrow(), i as usize);
-                *app.lists_section.borrow_mut() = shown;
+                let picked = lists_view::picked(&app.lists.borrow(), i as usize);
+                match picked {
+                    Picked::Section(shown) => *app.lists_section.borrow_mut() = shown,
+                    Picked::Notes => app.backend.list_notes(),
+                }
                 app.render_lists();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_open_view(move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.backend.view_action(ViewAction::Open(id as u32));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_delete_view(move |id| {
+            if let Some(app) = weak.upgrade() {
+                app.backend.view_action(ViewAction::Delete(id as u32));
             }
         });
         let weak = Rc::downgrade(self);
@@ -1042,6 +1273,23 @@ impl App {
                 app.backend.list_action(ListAction::Remove { list, id: id as u32 });
             }
         });
+        let weak = Rc::downgrade(self);
+        lists_model.on_show_context(move |id| {
+            let Some(app) = weak.upgrade() else { return };
+            let item = app.shown_list().and_then(|name| {
+                let lists = app.lists.borrow();
+                let item = lists.get(&name).ok()?.items.iter().find(|it| it.id as i32 == id)?;
+                Some((item.from.clone()?, item.text.clone()))
+            });
+            if let Some((from, text)) = item {
+                app.show_context(from.session, Noted::Todo(from.todo), &text);
+            }
+        });
+        lists_model.on_group_next(on(|app| {
+            app.lists_grouping.set(app.lists_grouping.get().next());
+            app.render_lists();
+        }));
+        self.window.global::<ContextModel>().on_close(on(|app| app.close_context()));
         let weak = Rc::downgrade(self);
         lists_model.on_dictate_item(move || {
             if let Some(app) = weak.upgrade()
@@ -1074,6 +1322,13 @@ impl App {
         lists_model.on_live_show(move |id| {
             if let Some(app) = weak.upgrade() {
                 app.show_live(id.to_string());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_turn_pages_next(move || {
+            if let Some(app) = weak.upgrade() {
+                app.change(Change::TurnPages, |s| s.display.turn_pages = s.display.turn_pages.next_choice());
+                app.apply_settings();
             }
         });
         let weak = Rc::downgrade(self);
@@ -1114,6 +1369,7 @@ impl App {
                     *app.lists_section.borrow_mut() = Section::List(text.clone());
                     app.backend.list_action(ListAction::NewList { name: text });
                 }
+                (3, _) => app.backend.view_action(ViewAction::Rename { id: keyboard.get_item_id() as u32, name: text }),
                 _ => {}
             }
         });
@@ -1121,34 +1377,36 @@ impl App {
         notes_model.on_browse(on(|app| app.backend.list_notes()));
         notes_model.on_stop(on(|app| app.backend.stop_capture()));
         let weak = Rc::downgrade(self);
-        notes_model.on_toggle_todo(move |i| {
+        notes_model.on_track_todo(move |i, on| {
             if let Some(app) = weak.upgrade()
-                && let Ok(i) = usize::try_from(i)
+                && let Ok(todo) = usize::try_from(i)
+                && let Some(id) = app.notes.borrow().as_ref().map(|n| n.id.clone())
             {
-                let mut picked = app.notes_picked.borrow_mut();
-                if !picked.remove(&i) {
-                    picked.insert(i);
-                }
-                drop(picked);
-                app.render_notes();
+                app.backend.notes_action(NotesAction::Track { id, todo, on });
             }
         });
-        notes_model.on_pick_all_todos(on(|app| {
-            let all: BTreeSet<usize> = app.notes.borrow().as_ref().map_or_else(BTreeSet::new, |n| {
-                n.notes.todo_items().iter().enumerate().filter(|(_, (_, a))| !a.added).map(|(i, _)| i).collect()
+        let weak = Rc::downgrade(self);
+        notes_model.on_show_todo(move |i| {
+            let Some(app) = weak.upgrade() else { return };
+            let found = app.notes.borrow().as_ref().and_then(|n| {
+                let todo = usize::try_from(i).ok()?;
+                Some((n.id.clone(), Noted::Todo(todo), n.notes.todo_items().get(todo)?.1.text.clone()))
             });
-            *app.notes_picked.borrow_mut() = all;
-            app.render_notes();
-        }));
-        notes_model.on_add_todos(on(|app| {
-            let picked: Vec<usize> = std::mem::take(&mut *app.notes_picked.borrow_mut()).into_iter().collect();
-            if let Some(id) = app.notes.borrow().as_ref().map(|n| n.id.clone())
-                && !picked.is_empty()
-            {
-                app.backend.notes_action(NotesAction::AddTodos { id, picked });
+            if let Some((id, noted, text)) = found {
+                app.show_context(id, noted, &text);
             }
-            app.render_notes();
-        }));
+        });
+        let weak = Rc::downgrade(self);
+        notes_model.on_show_decision(move |i| {
+            let Some(app) = weak.upgrade() else { return };
+            let found = app.notes.borrow().as_ref().and_then(|n| {
+                let decision = usize::try_from(i).ok()?;
+                Some((n.id.clone(), Noted::Decision(decision), n.notes.decisions().nth(decision)?.1.clone()))
+            });
+            if let Some((id, noted, text)) = found {
+                app.show_context(id, noted, &text);
+            }
+        });
         let weak = Rc::downgrade(self);
         notes_model.on_delete_session(move |id| {
             if let Some(app) = weak.upgrade() {
@@ -1331,6 +1589,13 @@ impl App {
             }
         });
         model.on_web_new_token(on(|app| app.backend.new_web_token()));
+        model.on_web_new_mcp_token(on(|app| app.backend.new_mcp_token()));
+        let weak = Rc::downgrade(self);
+        model.on_web_mcp_changed(move |enabled| {
+            if let Some(app) = weak.upgrade() {
+                app.change(Change::WebMcp, |s| s.web.mcp = enabled);
+            }
+        });
         let weak = Rc::downgrade(self);
         model.on_night_changed(move |enabled| {
             if let Some(app) = weak.upgrade() {
@@ -1421,7 +1686,8 @@ impl App {
         };
         model.set_web_serving(serving);
         model.set_web_status(text.into());
-        if let WebStatus::Serving { url, ip_url, token, fingerprint } = status {
+        if let WebStatus::Serving { url, ip_url, token, mcp_token, fingerprint } = status {
+            model.set_web_mcp_token(mcp_token.unwrap_or_default().into());
             let plain_token: String = token.chars().filter(|c| *c != '-').collect();
             model.set_web_qr(crate::qr::image(&format!("{url}/#token={plain_token}"), 180));
             model.set_web_url(url.into());
@@ -1445,6 +1711,7 @@ impl App {
     fn apply_settings(&self) {
         let settings = self.settings.borrow();
         self.window.global::<Theme>().set_dark(settings.display.theme == ThemeChoice::Dark);
+        self.window.global::<ListsModel>().set_turn_pages(settings.display.turn_pages.text().into());
         let model = self.window.global::<SettingsModel>();
         model.set_brightness(f32::from(settings.display.brightness.get()));
         model.set_volume(f32::from(settings.audio.volume.get()));
@@ -1467,6 +1734,7 @@ impl App {
         model.set_zone_custom(settings.time.tz.as_str().into());
         model.set_hour_format(i32::from(!settings.time.clock_24h));
         model.set_web_enabled(settings.web.enabled);
+        model.set_web_mcp(settings.web.mcp);
         model.set_night_enabled(settings.display.night.enabled);
         model.set_night_screen(i32::from(settings.display.night.screen == NightScreen::Off));
         model.set_wake_word(settings.assistant.wake_word == WakeWord::On);
@@ -1612,10 +1880,38 @@ fn format_time(t: &LocalTime, clock_24h: bool) -> String {
     }
 }
 
+/// "Updated 14:32", with the day when it wasn't today ("Updated 12 Nov 14:32").
+fn format_refreshed(at: &LocalTime, now: Option<&LocalTime>, clock_24h: bool) -> String {
+    let time = format_time(at, clock_24h);
+    if now.is_none_or(|now| (now.year, now.month, now.day) == (at.year, at.month, at.day)) {
+        format!("Updated {time}")
+    } else {
+        let month = MONTHS.get(usize::from(at.month.saturating_sub(1))).copied().unwrap_or("");
+        format!("Updated {} {month} {time}", at.day)
+    }
+}
+
+/// A time as something to order by.
+fn sortable(t: &LocalTime) -> (i32, u8, u8, u8, u8) {
+    (t.year, t.month, t.day, t.hour, t.minute)
+}
+
 fn format_date(t: &LocalTime) -> String {
     let weekday = WEEKDAYS.get(usize::from(t.weekday)).copied().unwrap_or("");
     let month = MONTHS.get(usize::from(t.month.saturating_sub(1))).copied().unwrap_or("");
     format!("{weekday} {} {month}", t.day)
+}
+
+/// How long after a touch or a turn with the assistant the pages start turning again.
+const TURN_QUIET: Duration = Duration::from_secs(60);
+
+/// Whether the home screen turns to its next page now: the device has been left alone for
+/// `quiet_for` and has shown this page for `shown_for`.
+fn turns_page(every: TurnPages, quiet_for: Duration, shown_for: Duration) -> bool {
+    every.seconds().is_some_and(|s| {
+        let every = Duration::from_secs(u64::from(s));
+        quiet_for >= every.max(TURN_QUIET) && shown_for >= every
+    })
 }
 
 /// The screen as screen sleep sees it.
@@ -1668,6 +1964,9 @@ mod tests {
         assert_eq!(format_time(&T, true), "00:05");
         assert_eq!(format_time(&T, false), "12:05 AM");
         assert_eq!(format_time(&LocalTime { hour: 14, ..T }, false), "2:05 PM");
+        assert_eq!(format_refreshed(&LocalTime { hour: 14, ..T }, Some(&LocalTime { hour: 16, ..T }), true), "Updated 14:05");
+        assert_eq!(format_refreshed(&LocalTime { hour: 14, ..T }, Some(&LocalTime { day: 30, ..T }), true), "Updated 29 Oct 14:05");
+        assert_eq!(format_refreshed(&LocalTime { hour: 14, ..T }, None, false), "Updated 2:05 PM");
         assert_eq!(format_date(&T), "Thu 29 Oct");
     }
 
@@ -1712,5 +2011,20 @@ mod tests {
         let by_agent = ScreenState::Asleep { by_agent: true };
         assert_eq!(sleep_step(by_agent, None, ten), SleepStep::Stay);
         assert_eq!(sleep_step(by_agent, Some(NightScreen::Dim), ten), SleepStep::Stay);
+    }
+
+    #[test]
+    fn pages_turn_when_the_device_is_left_alone() {
+        let secs = Duration::from_secs;
+        let every = |s: u16| TurnPages::try_from(s).unwrap();
+        assert!(!turns_page(TurnPages::Off, secs(900), secs(900)));
+        // Not within a minute of a touch, however often they turn.
+        assert!(!turns_page(every(15), secs(59), secs(59)));
+        assert!(turns_page(every(15), secs(60), secs(60)));
+        // Then each page gets its time.
+        assert!(!turns_page(every(15), secs(74), secs(14)));
+        assert!(turns_page(every(15), secs(75), secs(15)));
+        assert!(!turns_page(every(300), secs(299), secs(299)));
+        assert!(turns_page(every(300), secs(300), secs(300)));
     }
 }

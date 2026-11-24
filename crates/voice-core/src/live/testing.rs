@@ -601,16 +601,16 @@ mod tests {
         let expected = "2 of 4 steps FAILED. Fix the script, run live_preview with it, then this test again.\n\
             Step 1 (schedule at 2026-11-10 14:05): ok\n\
             \x20 screen: Frost | Outside | 8°\n\
-            \x20 notify: none; no again(); state 12 of 2048 bytes\n\
+            \x20 notify: none; no again(); state 12 of 16384 bytes\n\
             Step 2 (schedule at 2026-11-10 14:05): FAILED\n\
             \x20 wrong: the screen doesn't show \"3°\"\n\
             \x20 wrong: notify: expected chime, the run did none\n\
             \x20 wrong: again: expected again(10), the run didn't call it\n\
             \x20 screen: as it was (render returned null)\n\
-            \x20 notify: none; no again(); state 12 of 2048 bytes\n\
+            \x20 notify: none; no again(); state 12 of 16384 bytes\n\
             Step 3 (schedule at 2026-11-10 14:05): ok\n\
             \x20 screen: Frost | Outside | undefined°\n\
-            \x20 notify: chime \"Frost\"; again(10); state 0 of 2048 bytes\n";
+            \x20 notify: chime \"Frost\"; again(10); state 0 of 16384 bytes\n";
         assert!(report.starts_with(expected), "{report}");
         assert!(report.contains("  note: cards[0].widgets[0] (stat \"Outside\") shows \"undefined\""), "{report}");
         assert!(report.ends_with("Step 4 (schedule at 2026-11-10 14:05): FAILED\n  wrong: the run failed: ReferenceError: x is not defined"), "{report}");

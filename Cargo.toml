@@ -3,7 +3,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "sim"]
-exclude = ["firmware", "server", "xiaozhi-esp32"]
+exclude = ["firmware", "server"]
 
 [workspace.package]
 edition = "2024"

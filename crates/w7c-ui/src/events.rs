@@ -1,8 +1,10 @@
 //! What other threads tell the UI.
 
-use voice_core::notes::Notes;
+use voice_core::notes::{Context, Noted, Notes};
+use voice_core::reminders::LocalDate;
 use voice_core::scene::Scene;
 use voice_core::settings::Settings;
+use voice_core::views::ViewRow;
 
 use crate::{AssistantState, Speaker};
 
@@ -58,7 +60,7 @@ pub enum NotesState {
     Taking,
     /// Stopped: the last part is being transcribed and the final notes written.
     Finishing,
-    /// Final (its to-dos can be added to the To-do list).
+    /// Final (its to-dos are on the To-do list, unless taken off).
     Done,
 }
 
@@ -77,10 +79,27 @@ pub struct NotesShown {
 /// Something done to a session's notes on the notes screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotesAction {
-    /// Adds these to-dos (positions in `Notes::todo_items`) to the To-do list.
-    AddTodos { id: String, picked: Vec<usize> },
+    /// Puts a to-do (its position in `Notes::todo_items`) on the To-do list, or takes it off
+    /// for good.
+    Track { id: String, todo: usize, on: bool },
+    /// Asks what was noted and said around a to-do or a decision (answered with
+    /// [`UiEvent::NoteContext`]).
+    Context { id: String, noted: Noted },
     /// Deletes a saved session from the card: its audio, transcript and notes.
     Delete { id: String },
+}
+
+/// What a session has on one of its to-dos or decisions, for the context sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteContext {
+    /// The session and what was asked about.
+    pub id: String,
+    pub noted: Noted,
+    /// The session's title and day.
+    pub session: String,
+    pub date: Option<LocalDate>,
+    /// `None`: the session's notes are gone, or no longer have it.
+    pub context: Option<Context>,
 }
 
 /// A saved session in "All notes".
@@ -125,6 +144,8 @@ pub enum WebStatus {
         ip_url: String,
         /// The access token, grouped for reading (`ABCD-EFGH-…`).
         token: String,
+        /// The MCP server's access code, grouped likewise, while that server is on.
+        mcp_token: Option<String>,
         /// The certificate's SHA-256 fingerprint, colon-separated hex.
         fingerprint: String,
     },
@@ -202,6 +223,18 @@ pub enum LiveAction {
     Place(String, voice_core::live::Place),
 }
 
+/// What the owner did with a view: the top bar's bookmark, or the browse screen's saved views.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewAction {
+    /// Keep the view that's open (answered with [`UiEvent::ViewSaved`] or
+    /// [`UiEvent::ViewNotSaved`]).
+    Save(Box<Scene>),
+    /// Open a saved one (answered with [`UiEvent::SavedView`]).
+    Open(u32),
+    Rename { id: u32, name: String },
+    Delete(u32),
+}
+
 #[derive(Debug)]
 pub enum UiEvent {
     Assistant(AssistantState),
@@ -241,25 +274,49 @@ pub enum UiEvent {
     Ask(Question),
     /// Takes that question down: answered elsewhere, or nobody tapped in time.
     AskDone { id: u32 },
-    /// A scene from the agent; `Keep::Home` replaces the idle screen.
+    /// A scene from the agent: the open view, in place of the one before; `Keep::Home` replaces
+    /// the home screen instead.
     Scene(Box<Scene>),
-    /// Back to the home scene.
+    /// Closes the open view, whatever it is.
     ClearScene,
+    /// A live program's test round, as the open view: it can't be saved, and closing it declines.
+    TestRound(Box<Scene>),
+    /// The test round was answered: it closes, if it's still the open view.
+    EndTestRound,
+    /// A saved view, as the open view.
+    SavedView { id: u32, scene: Box<Scene> },
+    /// `scene` was saved (the open view, if it's still that one, is now a saved one).
+    ViewSaved { id: u32, name: String, scene: Box<Scene> },
+    /// The top bar's bookmark didn't save the view: why.
+    ViewNotSaved(String),
+    /// A saved view was deleted (the open view, if it's that one, stays as an unsaved one).
+    ViewDeleted { id: u32 },
+    /// The saved views, for the browse screen.
+    Views(Vec<ViewRow>),
     /// A live program's scene: the home screen while it runs (`Placement::Home`), or cards after
     /// the home screen's own. Never stored.
     LiveScene { id: String, placement: voice_core::live::Placement, scene: Box<Scene> },
     /// Turn the home screen to a live program (its page, or the page its cards are on), now or
     /// when its first scene comes.
     ShowLive { id: String },
+    /// A live program ran well just now: what it shows is as of `at`.
+    LiveRefreshed { id: String, at: crate::LocalTime },
     /// A live program stopped or was removed.
     ClearLive { id: String },
     /// Notes to show: the note taker's as they grow (opening the notes screen when a session
     /// starts), or a session opened from the memory card.
     Notes(Box<NotesShown>),
+    /// A session's notes changed where they're kept (a to-do tracked or dismissed): shown if
+    /// that session is the one the notes screen has.
+    NotesUpdated(Box<NotesShown>),
+    /// What was asked for with [`NotesAction::Context`].
+    NoteContext(Box<NoteContext>),
     /// The sessions with notes on the memory card ("All notes").
     NoteSessions(Vec<NoteSessionRow>),
     /// Rows for Settings → About.
     About(Vec<(String, String)>),
+    /// Rows for Settings → Assistant: the tokens each language model used.
+    Usage(Vec<(String, String)>),
     Web(WebStatus),
     /// A recording or note taking started (or stopped: `None`).
     Capture(Option<CaptureStatus>),

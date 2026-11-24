@@ -55,10 +55,12 @@ const CLOCK_CHECK: Duration = Duration::from_secs(15);
 const PREVIEW_WAIT: Duration = Duration::from_secs(180);
 const MAX_LOG: usize = 16 * 1024;
 const MAX_PROGRAMS: usize = 12;
+/// How long after a restart runs wait for Wi-Fi, and how often they look for it.
+const WIFI_WAIT: Duration = Duration::from_secs(120);
+const WIFI_RETRY: Duration = Duration::from_secs(3);
 
 struct Entry {
     program: Program,
-    state: String,
     /// The next run that isn't one of the program's times of day.
     next: Option<Next>,
     /// For a program with times of day: the minute up to which they've been seen.
@@ -89,10 +91,9 @@ impl Next {
 
 impl Entry {
     /// `program`, first run after `wait`.
-    fn new(program: Program, state: String, wait: Duration) -> Entry {
+    fn new(program: Program, wait: Duration) -> Entry {
         Entry {
             program,
-            state,
             next: Next::after(wait, Trigger::Start, false),
             armed: None,
             last_run: None,
@@ -224,10 +225,7 @@ pub fn start(player: Option<Player>) -> Result<()> {
                 continue;
             }
             match std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Program>(&b).map_err(|e| e.to_string())) {
-                Ok(program) => {
-                    let state = file(&program.id, ".state.json").and_then(std::fs::read_to_string).unwrap_or_else(|_| "{}".into());
-                    loaded.push(Entry::new(program, state, Duration::from_secs(20)));
-                }
+                Ok(program) => loaded.push(Entry::new(program, Duration::from_secs(20))),
                 Err(e) => log::warn!("live program {name}: {e}; skipped"),
             }
         }
@@ -338,14 +336,14 @@ fn night_now() -> bool {
 /// Runs a program, or puts the run off: while the assistant is in a turn or the clock isn't set,
 /// and at night unless `any_hour`. A tap (`event`) isn't put off: the owner is waiting.
 fn run_program(id: &ProgramId, trigger: Trigger, any_hour: bool, event: Option<Event>) {
-    let Some((program, state, budget)) = ({
+    let Some((program, budget)) = ({
         let mut programs = PROGRAMS.lock().expect("live lock");
         programs.iter_mut().find(|e| e.program.id == *id).map(|e| {
             e.llm_uses.retain(|t| t.elapsed() < Duration::from_secs(3600));
             e.notifies.retain(|t| t.elapsed() < Duration::from_secs(3600));
             let llm = e.program.llm_per_hour.get().saturating_sub(e.llm_uses.len() as u8);
             let notify = NOTIFY_PER_HOUR.saturating_sub(e.notifies.len()) as u8;
-            (e.program.clone(), e.state.clone(), Budget { llm, notify })
+            (e.program.clone(), Budget { llm, notify })
         })
     }) else {
         return;
@@ -362,10 +360,28 @@ fn run_program(id: &ProgramId, trigger: Trigger, any_hour: bool, event: Option<E
         if !any_hour && night_now() {
             return postpone(NIGHT_RETRY);
         }
+        // After a restart Wi-Fi takes a while: a run before it would only fail and back off,
+        // leaving the screen without the program's page for minutes.
+        if crate::net::own_address().is_none() && started().elapsed() < WIFI_WAIT {
+            return postpone(WIFI_RETRY);
+        }
     }
+    let state = saved_state(&program.id);
     let shelf = Shelf::new(CardStore(program.id.clone()), Changes::new());
     let report = run::run(&program, trigger, event.as_ref(), &state, shelf, budget, None, never);
     finish(&program, report, trigger);
+}
+
+/// What the program last saved, read from the card for this run: it isn't kept in memory
+/// between runs. `{}` when it has saved nothing (or the file doesn't read).
+fn saved_state(id: &ProgramId) -> String {
+    file(id, ".state.json").and_then(std::fs::read_to_string).unwrap_or_else(|_| "{}".into())
+}
+
+/// When the first run was considered: about when the device started.
+fn started() -> Instant {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(Instant::now)
 }
 
 /// Applies a run's report: the scene, the state, the status and the next run.
@@ -400,10 +416,12 @@ fn finish(program: &Program, report: Report, trigger: Trigger) {
     for _ in 0..report.notified {
         entry.notifies.push_back(Instant::now());
     }
-    if let Some(state) = report.state {
-        entry.state = state;
-    }
     entry.last_run = Some(Instant::now());
+    if report.error.is_none()
+        && let Some(at) = crate::clock::local_time()
+    {
+        UiHandle.send(UiEvent::LiveRefreshed { id: id.as_str().to_owned(), at });
+    }
     if trigger == Trigger::Tap {
         // A tap leaves the schedule alone, unless the run asked for another; a failed one keeps
         // the card as it was and doesn't count towards backing off.
@@ -734,7 +752,7 @@ fn show_preview(id: u32, program: &Program, report: &Report) -> Option<Scene> {
         Scene::parse(&fallback.to_string())
     });
     let scene = scene.ok()?;
-    UiHandle.send(UiEvent::Scene(Box::new(scene.clone())));
+    UiHandle.send(UiEvent::TestRound(Box::new(scene.clone())));
     Some(scene)
 }
 
@@ -794,7 +812,7 @@ fn approve_now(id: u32, placement: Option<Placement>) {
         }
         slot.take().expect("checked")
     };
-    UiHandle.send(UiEvent::ClearScene);
+    UiHandle.send(UiEvent::EndTestRound);
     FINISHED.store(true, Ordering::Release);
     let Some(placement) = placement else {
         crate::agent::send(crate::agent::Request::Note("The user dismissed the test round.".into()));
@@ -848,7 +866,7 @@ fn save_new(pending: Pending, placement: Placement) -> Result<Program> {
     if let Err(e) = CardStore(id.clone()).apply(&pending.store) {
         log::warn!("live {}: writing its store: {e}", id.as_str());
     }
-    let entry = Entry::new(program.clone(), state, Duration::ZERO);
+    let entry = Entry::new(program.clone(), Duration::ZERO);
     match existing {
         Some(i) => {
             UiHandle.send(UiEvent::ClearLive { id: id.as_str().to_owned() });

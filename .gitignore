@@ -2,7 +2,7 @@
 /backup/
 /.venv/
 /.claude/
-# Generated from the firmware submodule; the submodule branch is the source of truth.
+# The 7C board changes once made to xiaozhi-esp32, kept on this machine only.
 /*.patch
 
 # Host workspace build output (crates/, sim/), and a machine's own cargo settings (target-dir).

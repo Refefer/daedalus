@@ -21,8 +21,9 @@ use crate::scene::{Action, EventName, Scene, ToolAction};
 use crate::settings::{HostList, Invalid};
 
 pub const MAX_SCRIPT: usize = 16 * 1024;
-/// Most bytes of state a program keeps between runs.
-pub const MAX_STATE: usize = 2048;
+/// Most bytes of state a program keeps between runs. It's read from the card for each run and
+/// written whole on each save(), so what is big or rarely changes belongs in the store.
+pub const MAX_STATE: usize = 16 * 1024;
 pub const MAX_GRANTS: usize = 16;
 
 /// What the assistant sends for a test round (`live_preview`).
@@ -1052,7 +1053,7 @@ The program defines function render(ctx, state) and returns a scene, the same JS
 - ask(instruction, input, shape) -> an object in the shape, from a model reading input (no tools). Shapes are compact: {"title": "string:120", "items": [["string", 10]], "count?": "integer", "kind": "enum:a|b"}. Counts against llm_per_hour.
 - grounded(items, source) -> [true/false]: whether each item appears in the source (catches invented items).
 - agent(goal, {tools: [names], max_steps}) -> {answer, steps}: a model that calls the given tools to reach the goal; only when level is "unrestricted". Use it only when code can't know in advance what to call.
-- log(...) for the report; save(state) keeps a small object (2 KB) for the next run.
+- log(...) for the report; save(state) keeps an object (16 KB) for the next run.
 - store.set(key, value), store.get(key) -> the value or null, store.remove(key), store.keys() -> [keys]: values kept on the memory card between runs, for what is too big for the state: a fetched list to page through, an opened item's text, a model's answer worth reusing (under the item's id, so a second tap doesn't ask again), a history. A key is 1–40 of a-z, 0-9, _ and -; a value is any JSON up to 32 KB; 64 keys and 512 KB in all, so remove what is no longer needed. Keep in the state only where the user is (what's open, a page number, a few ids) and read the rest from the store when drawing.
 - again(minutes): run once more in that many minutes (whole minutes, 1–1440; not seconds), whatever the schedule says: a countdown that tightens near its end, a retry. On an interval it replaces the next wait; with times of day it adds a run. The program runs only on its schedule, on a tap and when a run called again(): a timer a button starts must call again(minutes left) on the tap run, or it stands still until the next scheduled run and its notify() comes late. A "countdown" widget ticks on the screen by itself, but only a run can change the card or notify.
 - notify(text, how) -> "shown", "chimed", "spoken" or "dropped": gets the user's attention with a line on the screen ("notice", the default), also a short sound ("chime"), or also the text said aloud ("speak"). how can't go above the program's attention field, which the user sees before approving. At most 4 an hour and 200 characters. The device stays silent at night, during a recording and while the assistant is in use: it then shows the line only and returns "shown", so check the result and use again() if it matters. Notify when something changed (compare with state), not on every run, and not to confirm a tap: the user is looking at the card, so the new scene is the answer. Ask for chime or speak only when the user asked to be told.
@@ -1177,7 +1178,7 @@ mod tests {
     #[test]
     fn a_round_notes_a_full_state_and_a_tap_that_changed_nothing() {
         assert!(round_notes(MAX_STATE / 2, None).is_empty());
-        assert!(round_notes(MAX_STATE / 2 + 1, None)[0].starts_with("The saved state is 1025 of 2048 bytes"));
+        assert!(round_notes(MAX_STATE / 2 + 1, None)[0].starts_with("The saved state is 8193 of 16384 bytes"));
         assert!(round_notes(2, Some(("next", false))).is_empty());
         assert!(round_notes(2, Some(("next", true)))[0].contains("ctx.event.name \"next\""));
     }

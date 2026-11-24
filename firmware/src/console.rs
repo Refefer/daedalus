@@ -47,6 +47,10 @@ fn run() {
                             Some(keys) => println!("web token {}", keys.token.as_str()),
                             None => println!("no web token yet"),
                         },
+                        "/mcp-token" => match crate::settings::web_keys().and_then(|keys| keys.mcp) {
+                            Some(code) => println!("mcp token {}", code.as_str()),
+                            None => println!("no mcp token yet"),
+                        },
                         "/stopcap" => crate::capture::request_stop(),
                         _ if text.starts_with("/notes-text ") => {
                             if let Err(e) = crate::capture::notes::typed::start(&text[12..]) {

@@ -1,0 +1,137 @@
+// What was said around a to-do or a decision of a session's notes: the transcript lines around
+// that moment (the one it was said in marked), then what the notes have under its topic. Opened
+// from the notes screen and from a to-do on the lists screen, over either.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { IconButton } from "controls.slint";
+import { ListView } from "std-widgets.slint";
+
+// kind: 0 heading, 1 a point of the notes, 2 a transcript line (with its time).
+export struct ContextLine {
+    kind: int,
+    time: string,
+    text: string,
+    // The line it was said in.
+    focus: bool,
+}
+
+export global ContextModel {
+    in-out property <bool> open;
+    // "To-do" or "Decision".
+    in property <string> kind;
+    in property <string> text;
+    // Who, when, the topic, the session.
+    in property <string> detail;
+    // Shown while there are no lines: looking it up, or why there's nothing.
+    in property <string> message;
+    in property <[ContextLine]> lines;
+    callback close();
+}
+
+export component ContextSheet inherits Rectangle {
+    background: Theme.bg;
+    // Swallow touches between controls.
+    TouchArea { }
+
+    // Sized by hand: a layout would measure wrapped text at its unwrapped width.
+    Text {
+        x: 16px;
+        y: 14px;
+        text: ContextModel.kind;
+        font-size: 14px;
+        font-weight: 700;
+        color: ContextModel.kind == "Decision" ? Theme.accent : Theme.good;
+    }
+
+    title := Text {
+        x: 16px;
+        y: 36px;
+        width: parent.width - 80px;
+        height: min(self.preferred-height, 84px);
+        text: ContextModel.text;
+        font-size: 22px;
+        font-weight: 700;
+        color: Theme.text;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
+    detail := Text {
+        x: 16px;
+        y: title.y + title.height + 4px;
+        width: parent.width - 32px;
+        text: ContextModel.detail;
+        font-size: 14px;
+        color: Theme.text-dim;
+        overflow: elide;
+    }
+
+    IconButton {
+        x: parent.width - self.width - 4px;
+        y: 4px;
+        icon: Icons.close;
+        tint: Theme.text-dim;
+        clicked => {
+            ContextModel.open = false;
+            ContextModel.close();
+        }
+    }
+
+    Rectangle {
+        x: 8px;
+        y: detail.y + detail.height + 10px;
+        width: parent.width - 16px;
+        height: parent.height - self.y - 8px;
+        border-radius: Theme.radius;
+        background: Theme.surface;
+        clip: true;
+        if ContextModel.lines.length == 0: Text {
+            x: 24px;
+            width: parent.width - 48px;
+            text: ContextModel.message;
+            font-size: 18px;
+            color: Theme.text-dim;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+        ListView {
+            mouse-drag-pan-enabled: true;
+            for line in ContextModel.lines: Rectangle {
+                property <length> top: line.kind == 0 ? 14px : 6px;
+                height: top + body.height + 6px;
+                background: line.focus ? Theme.surface-high : transparent;
+                if line.focus: Rectangle {
+                    x: 0;
+                    width: 4px;
+                    background: Theme.accent;
+                }
+                if line.kind == 1: Text {
+                    x: 18px;
+                    y: top;
+                    text: "•";
+                    font-size: 18px;
+                    color: Theme.text-dim;
+                }
+                if line.kind == 2: Text {
+                    x: 16px;
+                    y: top + 3px;
+                    text: line.time;
+                    font-size: 14px;
+                    color: line.focus ? Theme.accent : Theme.text-faint;
+                }
+                body := Text {
+                    x: line.kind == 2 ? 84px : line.kind == 1 ? 36px : 16px;
+                    y: top;
+                    width: parent.width - self.x - 16px;
+                    text: line.text;
+                    font-size: line.kind == 0 ? 14px : 18px;
+                    font-weight: line.kind == 0 ? 700 : 400;
+                    color: line.kind == 0 ? Theme.text-dim : Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

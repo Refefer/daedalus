@@ -64,14 +64,24 @@ export global Status {
     callback start-capture(int);
     callback show-notes();
     callback show-lists();
-    // There are live programs: the top bar has a button for them.
-    in property <bool> apps;
-    callback show-apps();
-    // The assistant's scene is in front: the Home button shows, and takes it down.
+    // The home screen shows the open view, not a page (another screen may be over it).
     in property <bool> scene-shown;
+    // A view is open: the Home button shows, and goes between it and the page behind it.
+    in property <bool> view-open;
+    // The open view is what's in front: it can be saved and closed.
+    in property <bool> view-front;
+    // A page of the home screen is in front.
+    in property <bool> on-home: true;
+    // The open view is on the card (or on its way there), or is a live program's test round.
+    in property <bool> view-saved;
+    in property <bool> view-test;
+    callback save-view();
+    callback close-view();
     // The home screen's pages (swiped between) and the one shown.
     in property <int> pages: 1;
     in property <int> page;
+    // "Updated 14:32": when the live program on the page shown last ran well, else empty.
+    in property <string> refreshed;
     callback go-home();
     callback open-settings();
     // The microphone pressed (`active`: the assistant is listening, thinking or speaking, so a tap
@@ -144,7 +154,7 @@ export component TopBar inherits Rectangle {
 
     HorizontalLayout {
         padding-left: 16px;
-        padding-right: 0px;
+        padding-right: 14px;
         spacing: 12px;
 
         Text {
@@ -259,57 +269,55 @@ export component TopBar inherits Rectangle {
           }
         }
 
-        if Status.battery >= 0: HorizontalLayout {
-            spacing: 6px;
+        // When the live program on this page last ran well.
+        if Status.refreshed != "" && Status.assistant == AssistantState.idle: Text {
+            text: Status.refreshed;
+            font-size: 13px;
+            color: Theme.text-faint;
+            vertical-alignment: center;
             horizontal-stretch: 0;
-            VerticalLayout {
-                alignment: center;
-                Battery {
-                    percent: Status.battery;
-                    charging: Status.charging;
-                }
-            }
-
-            Text {
-                text: "\{Status.battery}%";
-                font-size: 14px;
-                color: Theme.text-dim;
-                vertical-alignment: center;
-            }
         }
 
-        Image {
-            source: Status.wifi-bars < 0 ? Icons.wifi-off : Status.wifi-bars >= 4 ? Icons.wifi-4 : Status.wifi-bars == 3 ? Icons.wifi-3 : Status.wifi-bars == 2 ? Icons.wifi-2 : Status.wifi-bars == 1 ? Icons.wifi-1 : Icons.wifi-0;
-            colorize: Status.wifi-bars < 0 ? Theme.text-faint : Theme.text-dim;
-            width: 24px;
-            height: 24px;
-            y: (parent.height - self.height) / 2;
-        }
-
-        if Status.scene-shown: VerticalLayout {
+        // The open view, in front: keep it (not a test round), or close it.
+        if Status.view-front && !Status.view-test: VerticalLayout {
             alignment: center;
             IconButton {
-                icon: Icons.home;
+                icon: Status.view-saved ? Icons.bookmark-filled : Icons.bookmark;
+                tint: Status.view-saved ? Theme.accent : Theme.text-dim;
+                width: 48px;
+                height: 40px;
+                size: 36px;
+                clicked => {
+                    Status.save-view();
+                }
+            }
+        }
+
+        if Status.view-front: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.close;
+                tint: Theme.text-dim;
+                width: 48px;
+                height: 40px;
+                size: 36px;
+                clicked => {
+                    Status.close-view();
+                }
+            }
+        }
+
+        // Between the open view and the home screen: where a tap goes.
+        if Status.view-open: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Status.on-home ? Icons.view : Icons.home;
                 tint: Theme.accent;
                 width: 48px;
                 height: 40px;
                 size: 36px;
                 clicked => {
                     Status.go-home();
-                }
-            }
-        }
-
-        if Status.apps: VerticalLayout {
-            alignment: center;
-            IconButton {
-                icon: Icons.apps;
-                tint: Theme.text-dim;
-                width: 48px;
-                height: 40px;
-                size: 36px;
-                clicked => {
-                    Status.show-apps();
                 }
             }
         }
@@ -347,12 +355,39 @@ export component TopBar inherits Rectangle {
             IconButton {
                 icon: Icons.settings;
                 tint: Theme.text-dim;
-                width: 56px;
+                width: 48px;
                 height: 40px;
                 size: 36px;
                 clicked => {
                     Status.open-settings();
                 }
+            }
+        }
+
+        Image {
+            source: Status.wifi-bars < 0 ? Icons.wifi-off : Status.wifi-bars >= 4 ? Icons.wifi-4 : Status.wifi-bars == 3 ? Icons.wifi-3 : Status.wifi-bars == 2 ? Icons.wifi-2 : Status.wifi-bars == 1 ? Icons.wifi-1 : Icons.wifi-0;
+            colorize: Status.wifi-bars < 0 ? Theme.text-faint : Theme.text-dim;
+            width: 24px;
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if Status.battery >= 0: HorizontalLayout {
+            spacing: 6px;
+            horizontal-stretch: 0;
+            VerticalLayout {
+                alignment: center;
+                Battery {
+                    percent: Status.battery;
+                    charging: Status.charging;
+                }
+            }
+
+            Text {
+                text: "\{Status.battery}%";
+                font-size: 14px;
+                color: Theme.text-dim;
+                vertical-alignment: center;
             }
         }
     }

@@ -10,7 +10,7 @@ use voice_core::settings::{Percent, Settings};
 use w7c_ui::slint::{Timer, TimerMode};
 use w7c_ui::{
     App, AssistantState, Backend, CaptureKind, CaptureStatus, Change, Dictation, ListAction, LocalTime, ScreenPower, SetupStatus, Speaker, Talk,
-    UiEvent, WidgetInput,
+    UiEvent, ViewAction, WidgetInput,
 };
 
 pub struct FakeBackend {
@@ -98,6 +98,9 @@ impl Backend for FakeBackend {
 
     fn notes_action(&self, action: w7c_ui::NotesAction) {
         println!("notes: {action:?}");
+        if let w7c_ui::NotesAction::Context { id, noted } = action {
+            self.later(Duration::ZERO, move || UiEvent::NoteContext(Box::new(crate::states::sample_context(&id, noted))));
+        }
     }
 
     fn refresh_lists(&self) {
@@ -122,6 +125,27 @@ impl Backend for FakeBackend {
         println!("scene dismissed");
     }
 
+    fn view_action(&self, action: ViewAction) {
+        println!("view action: {action:?}");
+        match action {
+            ViewAction::Save(scene) => {
+                let name = voice_core::views::name_from(&scene).map_or_else(|| "Saved view".to_owned(), |name| name.to_string());
+                self.later(Duration::from_millis(300), move || UiEvent::ViewSaved { id: 9, name, scene });
+            }
+            ViewAction::Open(id) => self.later(Duration::ZERO, move || UiEvent::SavedView {
+                id,
+                scene: Box::new(Scene::parse(crate::states::SAVED_VIEW).expect("valid scene")),
+            }),
+            ViewAction::Rename { .. } => {}
+            ViewAction::Delete(id) => {
+                self.later(Duration::ZERO, move || UiEvent::ViewDeleted { id });
+                self.later(Duration::ZERO, move || {
+                    UiEvent::Views(crate::states::sample_views().into_iter().filter(|view| view.id != id).collect())
+                });
+            }
+        }
+    }
+
     fn answer(&self, id: u32, ok: bool) {
         println!("question {id} answered: {ok}");
     }
@@ -136,6 +160,10 @@ impl Backend for FakeBackend {
 
     fn new_web_token(&self) {
         println!("new web access code");
+    }
+
+    fn new_mcp_token(&self) {
+        println!("new MCP access code");
     }
 
     fn cancel_setup(&self) {

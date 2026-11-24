@@ -770,6 +770,11 @@ async function loadStatus() {
     rows.push(['Wake word', `${a.wake_words} since start${a.s_since_wake_word != null ? `, last ${a.s_since_wake_word} s ago` : ''}`]);
     rows.push(['Speech processing', `${a.ms_since_afe_fetch > 2000 ? `STALLED for ${a.ms_since_afe_fetch} ms` : 'running'} · ${a.capture} · echo cancel ${a.aec ? 'on' : 'off'} · voice detect ${a.vad ? 'on' : 'off'}`]);
   }
+  if (data.usage && !data.usage.models.length) rows.push(['Tokens used', 'None counted yet: each language model gets a row here after its first answer']);
+  for (const m of (data.usage ? data.usage.models : [])) {
+    rows.push([`Tokens: ${m.model}, today`, m.today.text]);
+    rows.push([`Tokens: ${m.model}, since ${data.usage.since}`, m.kept.text]);
+  }
   $('status-table').replaceChildren(...rows.map(([k, v]) => el('tr', {}, el('td', { text: k }), el('td', { text: String(v) }))));
   await loadChats();
 }

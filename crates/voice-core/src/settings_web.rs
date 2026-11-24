@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::settings::{
     McpAuth,
-    AlarmMinutes, Corrections, EndPause, FollowUps, ListenSecs, NotesInterval, RecordingHours, SleepAfter, Settings, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
+    AlarmMinutes, Corrections, EndPause, FollowUps, ListenSecs, NotesInterval, RecordingHours, SleepAfter, Settings, TurnPages, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
 };
 
 /// What a set secret looks like on the page; posting it back keeps the stored value.
@@ -318,6 +318,13 @@ pub const SCHEMA: &[Field] = &[
                     Kind::Json,
                     "Merged into every request last: whatever this model takes that isn't above, e.g. {\"top_k\": 20} or {\"reasoning_effort\": \"low\"}. Objects merge into the device's own",
                 ),
+                optional(
+                    "price_in",
+                    "Price per million input tokens",
+                    Kind::Number { min: 0.0, max: 10000.0, step: 0.001 },
+                    "What the provider charges, for the cost shown on the Status tab. Empty: no cost is shown",
+                ),
+                optional("price_out", "Price per million output tokens", Kind::Number { min: 0.0, max: 10000.0, step: 0.001 }, ""),
             ],
         },
         "A model on a provider with its own settings. The same server model can be listed twice, e.g. a quick one for the checks with its thinking turned off",
@@ -359,6 +366,12 @@ pub const SCHEMA: &[Field] = &[
                 "At night, dim after",
                 int(0, SleepAfter::MAX_MINUTES as i64, "min"),
                 "Idle minutes at night before the screen dims or turns off (0: never). During the day it stays bright",
+            ),
+            helped(
+                "turn_pages",
+                "Turn the home screen's pages every",
+                int(0, TurnPages::MAX_SECONDS as i64, "s"),
+                "With several pages (live programs), the next one shows after this many seconds while nobody is using the device (0: off; else at least 5)",
             ),
             helped(
                 "custom_colors",
@@ -492,12 +505,20 @@ pub const SCHEMA: &[Field] = &[
     field(
         "web",
         "Web page",
-        Kind::Object(&[helped(
-            "enabled",
-            "Serve this page",
-            Kind::Bool,
-            "Turning it off closes this page; turn it back on in Settings on the device",
-        )]),
+        Kind::Object(&[
+            helped(
+                "enabled",
+                "Serve this page",
+                Kind::Bool,
+                "Turning it off closes this page; turn it back on in Settings on the device",
+            ),
+            helped(
+                "mcp",
+                "Let agents read what's kept here (MCP)",
+                Kind::Bool,
+                "An MCP server at /mcp on this address: notes, transcripts, lists, reminders and saved views, to read only. It has an access code of its own, shown in Settings → Web page on the device",
+            ),
+        ]),
     ),
     field(
         "debug",

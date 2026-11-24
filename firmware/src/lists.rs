@@ -1,7 +1,8 @@
 //! Lists (to-dos, groceries, …) in `/sdcard/w7c/lists.json`: edited by the agent's tools, the
 //! lists screen, dictation and the notes screen (meeting to-dos), each change saved whole and
 //! shown at once. An open item with a due date has a reminder at 9:00 that day, kept in step
-//! here: every change goes through [`change`], which cancels and makes them as needed.
+//! here: every change goes through [`change`], which cancels and makes them as needed, and tells
+//! the notes when one of their to-dos is taken off while still to do.
 
 use std::sync::Mutex;
 
@@ -66,8 +67,10 @@ pub fn change<R>(f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, S
             *lists = before;
             return Err(e);
         }
+        let gone = lists.dismissed(&before);
         drop(guard);
         settle(reminders);
+        crate::capture::notes::dismissed(gone);
     }
     Ok(result)
 }

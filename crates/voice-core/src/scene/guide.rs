@@ -284,7 +284,7 @@ pub fn ui_show_description(custom_colors: bool, placing: Placing) -> String {
         IconName::ALL.iter().map(|n| serde_json::to_value(n).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()).collect();
     let mut out = format!(
         "Show cards on the screen: text, numbers, lists, tables, charts, tiles, agendas, gauges, countdowns, QR codes, \
-         buttons. Each call replaces the whole scene you showed before; it stays until the user taps Home (or you \
+         buttons. Each call replaces the whole scene you showed before; it stays until the user closes it (or you \
          replace or clear it), so later questions can refer to it. Keep the spoken reply short when the screen holds \
          the details.\n\
          \n\

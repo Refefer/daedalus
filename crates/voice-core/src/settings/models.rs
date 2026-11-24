@@ -202,6 +202,49 @@ pub struct LanguageModel {
     pub provider: Name,
     pub model: Option<Identifier>,
     pub options: RequestOptions,
+    /// What the provider charges per million tokens sent to the model, and per million it
+    /// answers with: for the cost shown with the tokens used. Unset: no cost is shown.
+    pub price_in: Option<Price>,
+    pub price_out: Option<Price>,
+}
+
+impl LanguageModel {
+    /// `(input, output)` prices per million tokens, when either is set (the other is then free).
+    pub fn price(&self) -> Option<(f64, f64)> {
+        (self.price_in.is_some() || self.price_out.is_some())
+            .then(|| (self.price_in.map_or(0.0, Price::get), self.price_out.map_or(0.0, Price::get)))
+    }
+}
+
+/// A price per million tokens in thousandths, in whatever currency the provider charges
+/// (stored and written as a decimal: 0.15), up to 10000.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Price(u32);
+
+impl Price {
+    pub const MAX: f64 = 10_000.0;
+
+    pub fn get(self) -> f64 {
+        f64::from(self.0) / 1000.0
+    }
+}
+
+impl TryFrom<f64> for Price {
+    type Error = Invalid;
+    fn try_from(value: f64) -> Result<Self, Invalid> {
+        if value.is_finite() && (0.0..=Self::MAX).contains(&value) {
+            Ok(Self((value * 1000.0).round() as u32))
+        } else {
+            Err(Invalid(format!("must be between 0 and {}", Self::MAX)))
+        }
+    }
+}
+
+impl From<Price> for f64 {
+    fn from(value: Price) -> f64 {
+        value.get()
+    }
 }
 
 /// The stored form: the options written alongside the name (flat, as the page edits them).
@@ -224,6 +267,10 @@ struct RawLanguageModel {
     chat_template_kwargs: Option<JsonObject>,
     #[serde(default)]
     extra_params: Option<JsonObject>,
+    #[serde(default)]
+    price_in: Option<Price>,
+    #[serde(default)]
+    price_out: Option<Price>,
 }
 
 impl From<RawLanguageModel> for LanguageModel {
@@ -240,6 +287,8 @@ impl From<RawLanguageModel> for LanguageModel {
                 chat_template_kwargs: r.chat_template_kwargs,
                 extra_params: r.extra_params,
             },
+            price_in: r.price_in,
+            price_out: r.price_out,
         }
     }
 }
@@ -257,6 +306,8 @@ impl From<LanguageModel> for RawLanguageModel {
             stop: o.stop,
             chat_template_kwargs: o.chat_template_kwargs,
             extra_params: o.extra_params,
+            price_in: m.price_in,
+            price_out: m.price_out,
         }
     }
 }

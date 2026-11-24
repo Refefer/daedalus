@@ -1,7 +1,11 @@
-// Lists (to-dos, groceries, …), reminders and live programs, kept on the memory card. Lists on
-// the left, a list's items on the right: tap to check off, ✕ to remove, hold to edit the text.
+// The browse screen: lists (to-dos, groceries, …), reminders, live programs and saved views, kept
+// on the memory card, and the way to All notes. Lists on the left, a list's items on the right:
+// tap to check off, ✕ to remove, hold to edit the text.
+// To-dos taken from notes come under headings (by meeting, topic, owner or due date); tapping
+// one's text shows what was said, tapping its box checks it off.
 // "Add item" and "New list": tap to say it, hold to type it. Live programs: run now, pause or
-// resume, delete (a second tap confirms).
+// resume, delete (a second tap confirms). Saved views: tap to open, hold to rename, the bin and
+// then Delete to delete.
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
@@ -22,6 +26,12 @@ export struct ListRow {
     due: string,
     // Due before today and not done.
     overdue: bool,
+    // A group's heading (its text), not an item.
+    header: bool,
+    // Taken from a session's notes: a tap on the text shows what was said.
+    noted: bool,
+    // Where it came from ("Ana · Launch date"); empty for one put there by hand.
+    source: string,
 }
 
 export struct ReminderEntry {
@@ -40,14 +50,25 @@ export struct LiveEntry {
     place: int,
 }
 
+export struct ViewEntry {
+    id: int,
+    name: string,
+    // "Saved Fri Nov 6 · 3 cards".
+    detail: string,
+}
+
 export global ListsModel {
     in property <[ListSection]> sections;
     in-out property <int> selected;
-    // What the right side shows: 0 a list, 1 the reminders, 2 the live programs.
+    // What the right side shows: 0 a list, 1 the reminders, 2 the live programs, 3 the saved
+    // views.
     in property <int> section-kind;
     in property <[ListRow]> items;
     in property <[ReminderEntry]> reminders;
     in property <[LiveEntry]> live;
+    in property <[ViewEntry]> views;
+    callback open-view(int);
+    callback delete-view(int);
     // Shown instead of the items (no card, no lists yet, an empty list).
     in property <string> message;
     // Lists can be changed (a memory card is in).
@@ -55,6 +76,12 @@ export global ListsModel {
     callback select(int);
     callback toggle(int, bool);
     callback remove(int);
+    // What was said around a to-do from notes (by item id).
+    callback show-context(int);
+    // The list shown holds to-dos from notes; how they're grouped ("By meeting").
+    in property <bool> groupable;
+    in property <string> grouping;
+    callback group-next();
     callback dictate-item();
     callback dictate-list();
     callback cancel-reminder(int);
@@ -63,6 +90,9 @@ export global ListsModel {
     callback live-delete(string);
     callback live-show(string);
     callback live-place(string, int);
+    // "Off", "Every 30 s": how often the home screen turns its pages when idle.
+    in property <string> turn-pages;
+    callback turn-pages-next();
     callback close();
 }
 
@@ -77,10 +107,22 @@ component ItemRow inherits Rectangle {
     // A long press opened the editor; the release isn't a tap.
     property <bool> fired;
 
-    property <length> due-height: root.item.due != "" ? due.height + 2px : 0px;
-    height: max(56px, body.height + due-height + 20px);
+    property <length> due-height: root.item.due != "" || root.item.source != "" ? due.height + 2px : 0px;
+    height: root.item.header ? 38px : max(56px, body.height + due-height + 20px);
     background: touch.pressed ? Theme.surface-high : transparent;
+    if root.item.header: Text {
+        x: 16px;
+        y: parent.height - self.height - 4px;
+        width: parent.width - 32px;
+        text: root.item.text;
+        font-size: 14px;
+        font-weight: 700;
+        color: Theme.text-dim;
+        overflow: elide;
+    }
+
     Image {
+        visible: !root.item.header;
         x: 16px;
         y: (parent.height - self.height) / 2;
         source: root.item.done ? Icons.box-checked : Icons.box-empty;
@@ -94,6 +136,7 @@ component ItemRow inherits Rectangle {
         x: 56px;
         y: (parent.height - self.height - root.due-height) / 2;
         width: parent.width - self.x - 56px;
+        visible: !root.item.header;
         text: root.item.text;
         font-size: 18px;
         color: root.item.done ? Theme.text-faint : Theme.text;
@@ -103,24 +146,41 @@ component ItemRow inherits Rectangle {
     due := Text {
         x: body.x;
         y: body.y + body.height + 2px;
-        width: body.width;
-        visible: root.item.due != "";
+        visible: !root.item.header && root.item.due != "";
         text: root.item.due;
         font-size: 14px;
         font-weight: root.item.overdue ? 700 : 400;
         color: root.item.overdue ? Theme.danger : Theme.text-dim;
     }
 
+    Text {
+        x: root.item.due != "" ? due.x + due.width + 8px : body.x;
+        y: due.y;
+        width: body.x + body.width - self.x;
+        visible: !root.item.header && root.item.source != "";
+        text: (root.item.due != "" ? "· " : "") + root.item.source;
+        font-size: 14px;
+        color: Theme.text-dim;
+        overflow: elide;
+    }
+
     touch := TouchArea {
         width: parent.width - 56px;
         x: 0;
+        enabled: !root.item.header;
         pointer-event(event) => {
             if event.kind == PointerEventKind.down {
                 root.fired = false;
             }
         }
         clicked => {
-            if !root.fired {
+            if root.fired {
+                return;
+            }
+            // One from notes: the box checks it off, the text shows what was said.
+            if root.item.noted && self.mouse-x > 56px {
+                ListsModel.show-context(root.item.id);
+            } else {
                 ListsModel.toggle(root.item.id, !root.item.done);
             }
         }
@@ -139,7 +199,7 @@ component ItemRow inherits Rectangle {
         }
     }
 
-    IconButton {
+    if !root.item.header: IconButton {
         x: parent.width - self.width - 4px;
         y: (parent.height - self.height) / 2;
         icon: Icons.close;
@@ -255,6 +315,95 @@ component LiveRowView inherits Rectangle {
     }
 }
 
+// A saved view: tap to open, hold to rename; the bin, then Delete within a few seconds, deletes it.
+component SavedViewRow inherits Rectangle {
+    in property <ViewEntry> view;
+    property <bool> armed;
+    // A long press opened the keyboard; the release isn't a tap.
+    property <bool> fired;
+    height: 64px;
+    background: touch.pressed ? Theme.surface-high : transparent;
+    touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.fired = false;
+            }
+        }
+        clicked => {
+            if !root.fired {
+                ListsModel.open-view(root.view.id);
+            }
+        }
+    }
+
+    Timer {
+        interval: 600ms;
+        running: touch.pressed && !root.fired;
+        triggered => {
+            root.fired = true;
+            KeyboardModel.title = "Rename";
+            KeyboardModel.text = root.view.name;
+            KeyboardModel.purpose = 3;
+            KeyboardModel.item-id = root.view.id;
+            KeyboardModel.open = true;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 8px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.view.name;
+                font-size: 18px;
+                color: Theme.text;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.armed ? "Deletes this saved view" : root.view.detail;
+                font-size: 14px;
+                color: root.armed ? Theme.danger : Theme.text-dim;
+                overflow: elide;
+            }
+        }
+
+        if !root.armed: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.delete;
+                tint: Theme.text-dim;
+                clicked => {
+                    root.armed = true;
+                }
+            }
+        }
+        if root.armed: VerticalLayout {
+            alignment: center;
+            Button {
+                height: 44px;
+                text: "Delete";
+                danger: true;
+                clicked => {
+                    root.armed = false;
+                    ListsModel.delete-view(root.view.id);
+                }
+            }
+        }
+    }
+
+    Timer {
+        interval: 5s;
+        running: root.armed;
+        triggered => {
+            root.armed = false;
+        }
+    }
+}
+
 export component ListsView inherits Rectangle {
     background: Theme.bg;
     // Swallow touches between controls.
@@ -268,7 +417,7 @@ export component ListsView inherits Rectangle {
                 padding-right: 4px;
                 spacing: 8px;
                 Text {
-                    text: "Lists";
+                    text: "Browse";
                     font-size: 24px;
                     font-weight: 700;
                     color: Theme.text;
@@ -300,25 +449,29 @@ export component ListsView inherits Rectangle {
                     ListView {
                         mouse-drag-pan-enabled: true;
                         for section[i] in ListsModel.sections: Rectangle {
-                            height: 58px;
+                            // One line each, so the rows after the lists show without scrolling.
+                            height: 44px;
                             background: i == ListsModel.selected ? Theme.surface-high : section-touch.pressed ? Theme.line : transparent;
-                            VerticalLayout {
+                            HorizontalLayout {
                                 padding-left: 14px;
-                                padding-right: 10px;
-                                alignment: center;
+                                padding-right: 12px;
+                                spacing: 8px;
                                 Text {
                                     text: section.title;
                                     font-size: 18px;
                                     font-weight: i == ListsModel.selected ? 700 : 400;
                                     color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
                                     overflow: elide;
                                 }
 
                                 if section.detail != "": Text {
                                     text: section.detail;
-                                    font-size: 14px;
+                                    font-size: 13px;
                                     color: Theme.text-dim;
-                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
                                 }
                             }
 
@@ -408,10 +561,51 @@ export component ListsView inherits Rectangle {
                             program: program;
                         }
                     }
+                    if ListsModel.section-kind == 3: ListView {
+                        mouse-drag-pan-enabled: true;
+                        for view in ListsModel.views: SavedViewRow {
+                            view: view;
+                        }
+                    }
                 }
 
-                if ListsModel.available && ListsModel.section-kind == 0 && ListsModel.sections.length > 2: HorizontalLayout {
+                if ListsModel.section-kind == 3 && ListsModel.views.length > 0: Text {
+                    text: "Tap: open it  ·  Hold: rename it";
+                    font-size: 14px;
+                    color: Theme.text-faint;
+                    horizontal-alignment: right;
+                }
+
+                if ListsModel.section-kind == 2 && ListsModel.live.length > 0: HorizontalLayout {
                     spacing: 16px;
+                    Text {
+                        text: "Turn the home screen's pages when idle";
+                        font-size: 14px;
+                        color: Theme.text-faint;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: ListsModel.turn-pages;
+                        primary: false;
+                        min-width: 160px;
+                        clicked => {
+                            ListsModel.turn-pages-next();
+                        }
+                    }
+                }
+
+                if ListsModel.available && ListsModel.section-kind == 0 && ListsModel.sections.length > 4: HorizontalLayout {
+                    spacing: 16px;
+                    if ListsModel.groupable: Button {
+                        text: ListsModel.grouping;
+                        primary: false;
+                        min-width: 150px;
+                        clicked => {
+                            ListsModel.group-next();
+                        }
+                    }
                     Text {
                         text: "Tap: say it  ·  Hold: type it";
                         font-size: 14px;
@@ -419,6 +613,7 @@ export component ListsView inherits Rectangle {
                         horizontal-alignment: right;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
+                        overflow: elide;
                     }
                     HoldButton {
                         text: "Add item";

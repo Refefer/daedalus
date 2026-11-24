@@ -7,6 +7,10 @@
 //!
 //! An item may have a due date; the firmware keeps a reminder for it (at 9:00 that day) in step
 //! with the lists through [`Lists::settle_reminders`].
+//!
+//! A to-do taken from a session's notes says where it came from ([`FromNotes`]): the screen
+//! groups by it and shows what was said, and taking one off the list while it's still to do is
+//! remembered in those notes ([`Lists::dismissed`]).
 
 use std::collections::BTreeSet;
 
@@ -31,13 +35,48 @@ pub struct Item {
     /// The reminder kept for the due date (its id in the reminders).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminder: Option<u32>,
+    /// The notes it was taken from, if it wasn't put here by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<FromNotes>,
 }
 
-/// An item to add: its text, and when it's due.
+/// Where a to-do taken from a session's notes came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FromNotes {
+    /// The session (its recording's id).
+    pub session: String,
+    /// Which of its to-dos (the position in [`crate::notes::Notes::todo_items`]).
+    pub todo: usize,
+    /// The session's title and day, as they were then.
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<LocalDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Whose it is, as named in the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+impl FromNotes {
+    fn is(&self, session: &str, todo: usize) -> bool {
+        self.session == session && self.todo == todo
+    }
+}
+
+/// An item to add: its text, when it's due, and the notes it's from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewItem {
     pub text: String,
     pub due: Option<LocalDate>,
+    pub from: Option<FromNotes>,
+}
+
+impl NewItem {
+    /// One put there by hand.
+    pub fn new(text: impl Into<String>, due: Option<LocalDate>) -> NewItem {
+        NewItem { text: text.into(), due, from: None }
+    }
 }
 
 /// What a change to the lists means for the due-date reminders (see [`Lists::settle_reminders`]).
@@ -100,6 +139,9 @@ impl List {
         }
         for item in &self.items {
             out.push_str(&format!("\n#{} [{}] {}", item.id, if item.done { "x" } else { " " }, item.text));
+            if let Some(owner) = item.from.as_ref().and_then(|f| f.owner.as_deref()) {
+                out.push_str(&format!(" ({owner})"));
+            }
             if let Some(due) = item.due {
                 out.push_str(&format!(" (due {} {due})", WEEKDAYS[usize::from(due.weekday())]));
             }
@@ -187,19 +229,29 @@ impl Lists {
     /// Adds items to the list (made if needed), skipping ones already on it and not done.
     /// Returns the list's name and how many were added.
     pub fn add_items(&mut self, name: &str, texts: &[String]) -> Result<(String, usize), String> {
-        let items: Vec<NewItem> = texts.iter().map(|text| NewItem { text: text.clone(), due: None }).collect();
+        let items: Vec<NewItem> = texts.iter().map(|text| NewItem::new(text.as_str(), None)).collect();
         self.add_entries(name, &items)
     }
 
-    /// As [`add_items`](Self::add_items), with due dates.
+    /// As [`add_items`](Self::add_items), with due dates. A to-do from notes is skipped when
+    /// that to-do is already on a list (whatever its text now is), and only then.
     pub fn add_entries(&mut self, name: &str, items: &[NewItem]) -> Result<(String, usize), String> {
         let index = self.create(name)?;
+        let elsewhere: Vec<(String, usize)> =
+            self.lists.iter().enumerate().filter(|(l, _)| *l != index).flat_map(|(_, l)| &l.items).filter_map(|it| it.from.as_ref()).map(|f| (f.session.clone(), f.todo)).collect();
         let list = &mut self.lists[index];
         let (had, next_id) = (list.items.len(), list.next_id);
         let mut added = 0;
         for item in items {
             let Some(text) = clean(&item.text, MAX_TEXT) else { continue };
-            if list.items.iter().any(|it| !it.done && it.text.eq_ignore_ascii_case(&text)) {
+            let there = match &item.from {
+                Some(from) => {
+                    list.items.iter().filter_map(|it| it.from.as_ref()).any(|f| f.is(&from.session, from.todo))
+                        || elsewhere.iter().any(|(session, todo)| from.is(session, *todo))
+                }
+                None => list.items.iter().any(|it| !it.done && it.text.eq_ignore_ascii_case(&text)),
+            };
+            if there {
                 continue;
             }
             if list.items.len() >= MAX_ITEMS {
@@ -209,7 +261,7 @@ impl Lists {
                 return Err(format!("\"{}\" has room for {} more (it holds {MAX_ITEMS}); none were added", list.name, MAX_ITEMS - had));
             }
             list.next_id += 1;
-            list.items.push(Item { id: list.next_id, text, done: false, due: item.due, reminder: None });
+            list.items.push(Item { id: list.next_id, text, done: false, due: item.due, reminder: None, from: item.from.clone() });
             added += 1;
         }
         Ok((list.name.clone(), added))
@@ -289,6 +341,22 @@ impl Lists {
         let before = l.items.len();
         l.items.retain(|it| it.id != id);
         l.items.len() != before
+    }
+
+    /// Takes a session's to-do off whichever list it's on; whether it was on one.
+    pub fn remove_from_notes(&mut self, session: &str, todo: usize) -> bool {
+        let before = self.items().count();
+        for list in &mut self.lists {
+            list.items.retain(|it| !it.from.as_ref().is_some_and(|f| f.is(session, todo)));
+        }
+        self.items().count() != before
+    }
+
+    /// After a change from `before`: the to-dos from notes that were taken off while still to
+    /// do (session, to-do). One that was done and then cleared isn't among them.
+    pub fn dismissed(&self, before: &Lists) -> Vec<(String, usize)> {
+        let open = before.items().filter(|it| !it.done).filter_map(|it| it.from.as_ref());
+        open.filter(|f| !self.items().filter_map(|it| it.from.as_ref()).any(|now| now.is(&f.session, f.todo))).map(|f| (f.session.clone(), f.todo)).collect()
     }
 
     fn item_at(&mut self, list: usize, id: u32) -> Option<&mut Item> {
@@ -380,12 +448,43 @@ mod tests {
     }
 
     #[test]
+    fn to_dos_from_notes_know_where_they_came_from() {
+        let from = |todo: usize, owner: Option<&str>| FromNotes { session: "rec-7".into(), todo, title: "Weekly sync".into(), date: None, topic: None, owner: owner.map(str::to_owned) };
+        let todo = |text: &str, n: usize, owner: Option<&str>| NewItem { text: text.into(), due: None, from: Some(from(n, owner)) };
+        let mut lists = Lists::default();
+        lists.add_items("To-do", &texts(&["Book the room"])).unwrap();
+        // One with the text of a hand-entered item is still added: it's another to-do.
+        let noted = [todo("Tell sales", 0, Some("Ana")), todo("Book the room", 1, None), todo("Order cake", 2, None)];
+        assert_eq!(lists.add_entries("To-do", &noted).unwrap().1, 3);
+        assert_eq!(lists.add_entries("To-do", &noted).unwrap().1, 0, "each to-do once");
+        assert_eq!(lists.add_entries("Other", &noted).unwrap().1, 0, "wherever it is");
+        assert!(lists.get("todo").unwrap().to_text().contains("#2 [ ] Tell sales (Ana)"));
+        // Edited, it's the same to-do.
+        lists.edit("todo", "#2", "Tell sales and support").unwrap();
+        assert_eq!(lists.add_entries("To-do", &noted[..1]).unwrap().1, 0);
+        // Taken off while to do: dismissed. Done and cleared: not.
+        let before = lists.clone();
+        lists.set_done("todo", "#3", true).unwrap();
+        assert!(lists.dismissed(&before).is_empty());
+        let before = lists.clone();
+        lists.clear_done("todo").unwrap();
+        assert!(lists.remove_at(0, 2) && lists.remove_at(0, 1));
+        assert_eq!(lists.dismissed(&before), vec![("rec-7".to_owned(), 0)]);
+        let before = lists.clone();
+        assert!(lists.remove_from_notes("rec-7", 2) && !lists.remove_from_notes("rec-7", 2));
+        assert_eq!(lists.dismissed(&before), vec![("rec-7".to_owned(), 2)]);
+        // Lists saved before this read as hand-entered.
+        let old: Item = serde_json::from_str(r#"{"id": 1, "text": "a"}"#).unwrap();
+        assert_eq!(old.from, None);
+    }
+
+    #[test]
     fn due_dates_and_their_reminders() {
         let day = |text: &str| LocalDate::parse(text);
         let mut lists = Lists::default();
         let items = [
-            NewItem { text: "Send the deck (Sam)".into(), due: day("2026-11-06") },
-            NewItem { text: "Book the room".into(), due: None },
+            NewItem::new("Send the deck (Sam)", day("2026-11-06")),
+            NewItem::new("Book the room", None),
         ];
         assert_eq!(lists.add_entries("To-do", &items).unwrap(), ("To-do".into(), 2));
         assert_eq!(

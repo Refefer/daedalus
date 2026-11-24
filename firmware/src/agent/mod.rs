@@ -12,7 +12,7 @@
 //! talk to each other, TVs talk); if not, the conversation closes silently. With a limit set,
 //! after `assistant.follow_ups` answered follow-ups it closes too; a reply that asked the user
 //! something (`voice_core::checks::asks_question`) waits for the answer, up to `QUESTION_GRACE`
-//! more. What the agent shows stays until the user taps Home ([`Request::SceneDismissed`]) or
+//! more. The view the agent shows stays open until the user closes it ([`Request::SceneDismissed`]) or
 //! the agent replaces or clears it.
 //!
 //! Interrupting doesn't wait for the agent thread: [`send`] cancels the running turn and
@@ -20,7 +20,7 @@
 
 pub(crate) mod api;
 pub(crate) mod http;
-mod tools;
+pub(crate) mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -75,8 +75,22 @@ pub enum Request {
     /// Listen for one phrase and add it as a list item or a list (the lists screen); no model,
     /// nothing spoken.
     Dictate(Dictation),
-    /// The user tapped Home: the agent's scene is gone.
+    /// The user closed the open view (✕).
     SceneDismissed,
+    /// The user opened saved view `id` from the browse screen: it's the open view now.
+    ViewOpened { id: u32, scene: Box<Scene> },
+    /// The user saved the open view (the bookmark), if it's `scene` still.
+    ViewSaved { id: u32, scene: Box<Scene> },
+    /// The user deleted saved view `id`: an open copy of it is unsaved now.
+    ViewDeleted(u32),
+}
+
+/// The view the agent has open on the screen: one scene, there until the user closes it or
+/// another takes its place (the user can go to the home screen and back meanwhile).
+pub(super) struct OpenView {
+    pub scene: Scene,
+    /// The saved view it is, unchanged since it was saved or opened.
+    pub saved: Option<u32>,
 }
 
 /// How long dictation waits for speech to start.
@@ -271,8 +285,8 @@ struct Agent {
     /// Waiting for a phrase to dictate, since when.
     dictation: Option<(Dictation, Instant)>,
     notes: Vec<String>,
-    /// A scene over the home screen, if any.
-    scene: Option<Scene>,
+    /// The open view, if any.
+    view: Option<OpenView>,
     home: Scene,
     /// Sentences actually queued for playback this turn.
     spoken: Vec<String>,
@@ -301,7 +315,7 @@ impl Agent {
             monologue: Monologue::default(),
             dictation: None,
             notes: Vec::new(),
-            scene: None,
+            view: None,
             home: crate::settings::home().unwrap_or_else(Scene::default_home),
             spoken: Vec::new(),
             turn_started: Instant::now(),
@@ -419,7 +433,20 @@ impl Agent {
                     }
                 }
                 Ok(Request::SceneDismissed) => {
-                    self.scene = None;
+                    self.view = None;
+                }
+                Ok(Request::ViewOpened { id, scene }) => {
+                    self.view = Some(OpenView { scene: *scene, saved: Some(id) });
+                }
+                Ok(Request::ViewSaved { id, scene }) => {
+                    if let Some(view) = self.view.as_mut().filter(|view| view.scene == *scene) {
+                        view.saved = Some(id);
+                    }
+                }
+                Ok(Request::ViewDeleted(id)) => {
+                    if let Some(view) = self.view.as_mut().filter(|view| view.saved == Some(id)) {
+                        view.saved = None;
+                    }
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -809,7 +836,7 @@ impl Agent {
             user = format!("[On screen: {}] {user}", self.notes.join(" "));
             self.notes.clear();
         }
-        let mut prompt = system_prompt(&settings, self.scene.as_ref(), &self.home);
+        let mut prompt = system_prompt(&settings, self.view.as_ref(), &self.home);
         if self.authoring {
             prompt.push_str("\n\n");
             prompt.push_str(voice_core::live::AUTHORING_GUIDE);
@@ -1060,6 +1087,7 @@ impl Agent {
             }
         }
         let calls = chat.take_tool_calls();
+        let usage = api.count_usage(chat.usage_or_estimate(body.len()));
         api.log("reply", || {
             json!({
                 "ms": started.elapsed().as_millis() as u64,
@@ -1067,7 +1095,7 @@ impl Agent {
                 "reasoning": (!reasoning.is_empty()).then_some(&reasoning),
                 "tool_calls": calls_json(&calls),
                 "finish_reason": chat.finish_reason(),
-                "usage": chat.usage(),
+                "usage": usage,
                 "complete": chat.done(),
                 "error": stream_error,
             })
@@ -1256,9 +1284,9 @@ fn narrate(api: &Api, player: &Player, words: &str) -> Option<std::thread::JoinH
 }
 
 /// The instructions for a turn: the owner's (or the default) prompt, then what the model should
-/// know now: the time, a recording, live programs, and what's on screen (`scene`, the one the
-/// agent showed, else `home`), so it can change or rearrange it.
-fn system_prompt(settings: &Settings, scene: Option<&Scene>, home: &Scene) -> String {
+/// know now: the time, a recording, live programs, and what's on screen (the open `view`, unless
+/// the user has gone to the home screen from it, else `home`), so it can change or rearrange it.
+fn system_prompt(settings: &Settings, view: Option<&OpenView>, home: &Scene) -> String {
     let mut prompt =
         settings.assistant.system_prompt.as_ref().map_or(DEFAULT_SYSTEM_PROMPT, |p| p.as_str()).to_owned();
     prompt.push_str("\n\n");
@@ -1291,37 +1319,54 @@ fn system_prompt(settings: &Settings, scene: Option<&Scene>, home: &Scene) -> St
     if !running.is_empty() {
         prompt.push_str(&format!(
             "\n\nLive programs keep these on the screen: {}. To change how one looks or what it shows, call \
-             live_edit with its name; ui_show only puts up a one-off scene and doesn't have the program's data.",
+             live_edit with its name; ui_show only puts up a one-off view and doesn't have the program's data.",
             running.join("; ")
         ));
     }
-    let preview = if scene.is_none() { crate::live::preview_shown() } else { None };
-    match (scene, preview) {
+    let preview = if view.is_none() { crate::live::preview_shown() } else { None };
+    // The user went to the home screen from the view (the Home button); it's open behind.
+    let behind = matches!(crate::ui::front(), w7c_ui::Front::Home { .. });
+    let saved = |view: &OpenView| {
+        view.saved.and_then(crate::views::name).map(|name| format!(", saved as \"{name}\"")).unwrap_or_default()
+    };
+    let home_now = |prompt: &mut String| {
+        let live = crate::live::scenes();
+        let live: Vec<_> = live.iter().map(|(placement, scene)| (*placement, scene)).collect();
+        prompt.push_str(&format!(
+            "\n\nOn screen now is the home screen{}: {}\n{}",
+            if running.is_empty() { "" } else { ", with the live programs' cards in the free slots around its own" },
+            home.to_compact_json(),
+            voice_core::live::on_screen(None, home, &live, crate::ui::home_page()).layout_map()
+        ))
+    };
+    match (view, preview) {
         (None, Some(preview)) => prompt.push_str(&format!(
             "\n\nOn screen now is the test round of the live program being written (live_preview), with the \
              approval card below its cards:\n{}",
             preview.layout_map()
         )),
-        (Some(scene), _) => prompt.push_str(&format!(
-            "\n\nOn screen now is the scene you showed (to change, rearrange or add to it, call ui_show with the whole \
-             scene, edited): {}\n{}",
-            scene.to_compact_json(),
-            scene.layout_map()
-        )),
-        (None, None) => {
-            let live = crate::live::scenes();
-            let live: Vec<_> = live.iter().map(|(placement, scene)| (*placement, scene)).collect();
+        (Some(view), _) if behind => {
             prompt.push_str(&format!(
-                "\n\nOn screen now is the home screen{}: {}\n{}",
-                if running.is_empty() { "" } else { ", with the live programs' cards in the free slots around its own" },
-                home.to_compact_json(),
-                voice_core::live::on_screen(None, home, &live, crate::ui::home_page()).layout_map()
-            ))
+                "\n\nThe view you showed{} is still open, but the user has gone to the home screen from it (their \
+                 Home button goes back and forth; ui_show puts a view in front again): {}",
+                saved(view),
+                view.scene.to_compact_json()
+            ));
+            home_now(&mut prompt);
         }
+        (Some(view), _) => prompt.push_str(&format!(
+            "\n\nOn screen now is the view you showed{} (to change, rearrange or add to it, call ui_show with the whole \
+             scene, edited). It stays open until the user closes it or you show another; view_save keeps it to open \
+             again later: {}\n{}",
+            saved(view),
+            view.scene.to_compact_json(),
+            view.scene.layout_map()
+        )),
+        (None, None) => home_now(&mut prompt),
     }
     if let Some(covering) = crate::ui::covering() {
         prompt.push_str(&format!(
-            "\n\nThe user has {covering} open in front of that, and sees it again when they close {covering}. A scene you \
+            "\n\nThe user has {covering} open in front of that, and sees it again when they close {covering}. A view you \
              show (ui_show) comes in front of the notes and lists screens, but not of settings."
         ));
     }

@@ -10,7 +10,7 @@ use voice_core::scene::{self, Keep, Scene};
 use voice_core::settings::{Percent, Theme};
 use w7c_ui::{Speaker, UiEvent};
 
-use super::Agent;
+use super::{Agent, OpenView};
 
 /// Longest tool result passed back to the model.
 const MAX_RESULT: usize = 4096;
@@ -53,6 +53,49 @@ impl ToolResult {
     }
 }
 
+/// The tools that only read what the device keeps. The assistant has them, and they are all
+/// an agent gets through the device's MCP server (`web/serve_mcp.rs`).
+pub const READ_TOOLS: [&str; 8] =
+    ["notes_list", "notes_get", "notes_search", "notes_transcript", "lists_get", "list_show", "reminder_list", "views_list"];
+
+/// The definitions of [`READ_TOOLS`], as chat requests take them.
+pub fn read_definitions() -> Vec<Value> {
+    let mut tools = definitions(&[], false);
+    tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str).is_some_and(|name| READ_TOOLS.contains(&name)));
+    tools
+}
+
+/// Runs one of [`READ_TOOLS`]: its text, or why it failed. `None` for any other name.
+pub fn read_tool(name: &str, args: &Map<String, Value>) -> Option<Result<String, String>> {
+    use crate::capture::notes;
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+    Some(match name {
+        "notes_get" => {
+            let id = text("id");
+            let live = match id {
+                None => notes::describe(40),
+                Some(id) if crate::capture::active_id().as_deref() == Some(id) => notes::describe(40),
+                Some(_) => None,
+            };
+            match live {
+                Some(text) => Ok(text),
+                None => notes::read_saved(id).map(|saved| match id {
+                    None => format!("No notes are being taken now. The most recent saved notes:\n\n{saved}"),
+                    Some(_) => saved,
+                }),
+            }
+        }
+        "notes_list" => Ok(notes::list_saved()),
+        "notes_search" => notes::search_saved(text("query").unwrap_or(""), text("id")),
+        "notes_transcript" => notes::read_transcript(text("id"), text("from")),
+        "lists_get" => crate::lists::read(|l| l.summary()),
+        "list_show" => crate::lists::read(|l| l.get(text("name").unwrap_or("")).map(|list| list.to_text())).and_then(|shown| shown),
+        "reminder_list" => crate::reminders::describe().map(|list| if list.is_empty() { "no reminders are set".to_owned() } else { list.join("\n") }),
+        "views_list" => crate::views::index(voice_core::views::Views::summary),
+        _ => return None,
+    })
+}
+
 fn no_parameters() -> Value {
     json!({ "type": "object", "properties": {} })
 }
@@ -76,7 +119,8 @@ pub const QUIET: &[&str] = &[
     "get_device_status", "set_volume", "set_brightness", "set_theme", "screen_off", "ui_show", "ui_update", "ui_clear", "ui_layout",
     "timer_set", "timer_list", "timer_cancel", "reminder_set", "reminder_list", "reminder_cancel", "recording_start",
     "recording_stop", "notes_start", "notes_correct", "list_add", "list_check", "list_edit", "list_remove", "list_delete",
-    "end_conversation", "live_pause", "live_resume", "live_delete", "live_show", "live_place",
+    "end_conversation", "live_pause", "live_resume", "live_delete", "live_show", "live_place", "view_save", "views_list",
+    "view_open", "view_delete",
 ];
 
 /// The tool definitions sent with every chat request: the device's own, then the approved tools
@@ -123,7 +167,7 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         ),
         function_tool(
             "ui_layout",
-            "Where every card and widget is on the screen now (your scene, or the home screen with any live programs' \
+            "Where every card and widget is on the screen now (your view, or the home screen with any live programs' \
              cards), as a map of the 4 × 6 grid with each card's position, size and widgets, and which slots are free. \
              For \"what's on the screen?\", or before changing part of what's shown.",
             no_parameters(),
@@ -142,9 +186,44 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         ),
         function_tool(
             "ui_clear",
-            "Remove the scene you showed, back to the home screen (as if the user tapped Home). Use it when the user \
-             says to clear or close what's shown; showing something else doesn't need it first.",
+            "Close the view you showed, back to the home screen (as if the user tapped its ✕). Use it when the user \
+             says to clear or close what's shown; showing something else doesn't need it first. A saved view stays saved.",
             no_parameters(),
+        ),
+        function_tool(
+            "view_save",
+            "Keep the view that's open (what you showed with ui_show) on the memory card, as it is now, to open again \
+             later (\"save this\", \"keep this view\"). Give it the name the user said; if they said none, a short \
+             name of your own for what it shows, from the conversation (\"Kitchen plan\"). The user can also save a \
+             view themselves with the bookmark at the top of the screen.",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "A few words, at most 40 characters." } },
+            }),
+        ),
+        function_tool(
+            "views_list",
+            "The saved views: their names and when each was saved (\"what views have I saved?\").",
+            no_parameters(),
+        ),
+        function_tool(
+            "view_open",
+            "Open a saved view on the screen, as it was when saved: a picture of then, not refreshed (\"open the \
+             kitchen plan\", \"show my saved flights\"). To bring it up to date, show a new view with ui_show.",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The saved view's name, or the words of it the user said." } },
+                "required": ["name"],
+            }),
+        ),
+        function_tool(
+            "view_delete",
+            "Delete a saved view from the memory card (asks the user to confirm on screen).",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The saved view's name, or the words of it the user said." } },
+                "required": ["name"],
+            }),
         ),
     ];
     if !super::images_refused() {
@@ -244,7 +323,7 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         ),
         function_tool(
             "notes_get",
-            "Notes from a conversation or meeting: summary, decisions, action items (with owners and due dates when \
+            "Notes from a conversation or meeting: summary, participants (those named in it), decisions, action items (with owners and due dates when \
              they were said), open questions, topics. With no id: the notes being taken now with the latest \
              transcript lines, or if none are being taken, the most recent saved notes. With an id (from \
              notes_list or notes_search): those saved notes. The final notes are written from the whole transcript \
@@ -257,7 +336,7 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         function_tool(
             "notes_list",
             "List the notes saved on the memory card from past note taking, newest first, with each one's id, \
-             title, date, length and topics.",
+             title, date, length, participants and topics.",
             no_parameters(),
         ),
         function_tool(
@@ -272,6 +351,19 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
                     "id": { "type": "string", "description": "Only search this saved session." }
                 },
                 "required": ["query"],
+            }),
+        ),
+        function_tool(
+            "notes_transcript",
+            "Read a saved conversation's transcript as it was said, a stretch at a time: for what exactly was said, \
+             who said what to whom, or what led up to something notes_search found (start a minute before that \
+             line's time). Returns the lines from the given time, and the time to continue from when there is more.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "A saved session's id (from notes_list or notes_search); the most recent without it." },
+                    "from": { "type": "string", "description": "Where to start, as time from the start of the conversation: hh:mm:ss, e.g. 00:12:30. The beginning without it." }
+                },
             }),
         ),
         function_tool(
@@ -447,7 +539,7 @@ fn live_tools(authoring: bool) -> Vec<Value> {
         function_tool(
             "live_show",
             "Put a live program in front of the user: the home screen turns to its page, or to the page its cards \
-             are on (\"show the headlines\", \"go to the weather\"). It closes a scene of yours.",
+             are on (\"show the headlines\", \"go to the weather\"). A view of yours stays open behind it.",
             name(),
         ),
         function_tool(
@@ -525,7 +617,7 @@ impl Agent {
         self.ui.send(UiEvent::Working(Some(status.map_or_else(|| doing(name, &args), str::to_owned))));
         let result = self.run_tool(name, &args);
         self.ui.send(UiEvent::Working(None));
-        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "ui_layout" | "notes_get" | "notes_list" | "notes_search" | "lists_get" | "list_show") {
+        if !result.content.starts_with("error") && !matches!(name, "get_device_status" | "timer_list" | "reminder_list" | "ui_update" | "ui_layout" | "notes_get" | "notes_list" | "notes_search" | "notes_transcript" | "lists_get" | "list_show" | "views_list") {
             self.ui.send(UiEvent::Transcript { speaker: Speaker::Notice, text: activity(name, &args) });
         }
         result
@@ -534,6 +626,14 @@ impl Agent {
     fn run_tool(&mut self, name: &str, args: &Map<String, Value>) -> ToolResult {
         let int = |key: &str| args.get(key).and_then(Value::as_i64);
         let text = |key: &str| args.get(key).and_then(Value::as_str);
+        if let Some(read) = read_tool(name, args) {
+            return match read {
+                // A stretch of transcript ends with where to go on from: not to be cut off.
+                Ok(lines) if name == "notes_transcript" => ToolResult::ok_up_to(lines, 2 * MAX_RESULT),
+                Ok(text) => ToolResult::ok(text),
+                Err(e) => ToolResult::error(e),
+            };
+        }
         match name {
             "get_device_status" => ToolResult::ok(self.status()),
             "set_volume" => {
@@ -597,9 +697,9 @@ impl Agent {
                         if scene.keep() == Keep::Home {
                             crate::settings::save_home(&scene);
                             self.home = scene.clone();
-                            self.scene = None;
+                            self.view = None;
                         } else {
-                            self.scene = Some(scene.clone());
+                            self.view = Some(OpenView { scene: scene.clone(), saved: None });
                         }
                         let notes = scene.notes(crate::settings::current().display.custom_colors);
                         let map = scene.layout_map();
@@ -615,10 +715,15 @@ impl Agent {
                 if fields.get("action").is_some_and(|a| a.get("event").is_some()) {
                     return ToolResult::error("only a live program's scene can use an \"event\" action");
                 }
-                let in_overlay = self.scene.as_mut().map(|s| s.update(id, fields));
+                let in_overlay = self.view.as_mut().map(|view| {
+                    // Changed, it's no longer the saved one (whose file stays as it was).
+                    view.scene.update(id, fields).map(|()| {
+                        view.saved = None;
+                        view.scene.clone()
+                    })
+                });
                 match in_overlay {
-                    Some(Ok(())) => {
-                        let scene = self.scene.clone().expect("checked");
+                    Some(Ok(scene)) => {
                         let notes = scene.notes(crate::settings::current().display.custom_colors);
                         let map = scene.layout_map();
                         self.ui.send(UiEvent::Scene(Box::new(scene)));
@@ -627,7 +732,7 @@ impl Agent {
                     _ => match self.home.update(id, fields) {
                         Ok(()) => {
                             crate::settings::save_home(&self.home);
-                            if self.scene.is_none() {
+                            if self.view.is_none() {
                                 self.ui.send(UiEvent::Scene(Box::new(self.home.clone())));
                             }
                             let notes = self.home.notes(crate::settings::current().display.custom_colors);
@@ -641,23 +746,74 @@ impl Agent {
                 }
             }
             "ui_clear" => {
-                self.scene = None;
+                self.view = None;
                 self.ui.send(UiEvent::ClearScene);
                 ToolResult::ok("cleared")
+            }
+            "view_save" => {
+                let Some(view) = self.view.as_mut() else {
+                    return ToolResult::error("there's no view of yours open to save (show one with ui_show first; a live program's test round can't be saved)");
+                };
+                if let Some(name) = view.saved.and_then(crate::views::name) {
+                    return ToolResult::ok(format!("it's already saved, as \"{name}\""));
+                }
+                match crate::views::save(&view.scene, text("name")) {
+                    Ok((id, name)) => {
+                        view.saved = Some(id);
+                        ToolResult::ok(format!("saved as \"{name}\"; the user finds it under Saved views, from the browse button at the top of the screen"))
+                    }
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "view_open" => {
+                let Some(name) = text("name") else { return ToolResult::error("name is required") };
+                let opened = crate::views::index(|views| views.find(name)).and_then(|id| id).and_then(|id| Ok((id, crate::views::open(id)?)));
+                match opened {
+                    Ok((id, view)) => {
+                        let map = view.scene.layout_map();
+                        self.view = Some(OpenView { scene: view.scene, saved: Some(id) });
+                        ToolResult::ok(format!("\"{}\" is on the screen, as it was when saved\n{map}", view.name))
+                    }
+                    Err(e) => ToolResult::error(e),
+                }
+            }
+            "view_delete" => {
+                let Some(name) = text("name") else { return ToolResult::error("name is required") };
+                let found = crate::views::index(|views| views.find(name).map(|id| (id, views.get(id).map(|row| row.name.clone()))));
+                let (id, name) = match found.and_then(|found| found) {
+                    Ok((id, Some(name))) => (id, name),
+                    Ok((_, None)) => return ToolResult::error("that view is gone"),
+                    Err(e) => return ToolResult::error(e),
+                };
+                match crate::confirm::ask(&format!("Delete the saved view \"{name}\"?"), "It's removed from the memory card.", super::cancelled) {
+                    crate::confirm::Answer::Approved => match crate::views::delete(id) {
+                        Ok(name) => {
+                            if let Some(view) = self.view.as_mut().filter(|view| view.saved == Some(id)) {
+                                view.saved = None;
+                            }
+                            ToolResult::ok(format!("the saved view \"{name}\" is deleted"))
+                        }
+                        Err(e) => ToolResult::error(e),
+                    },
+                    _ => ToolResult::ok("The user didn't confirm on screen; nothing was deleted."),
+                }
             }
             "ui_layout" => {
                 let live = crate::live::scenes();
                 let live: Vec<_> = live.iter().map(|(placement, scene)| (*placement, scene)).collect();
                 let preview = crate::live::preview_shown();
-                let shown = voice_core::live::on_screen(self.scene.as_ref().or(preview.as_ref()), &self.home, &live, crate::ui::home_page());
-                let what = match (&self.scene, &preview, live.is_empty()) {
-                    (Some(_), _, _) => "your scene",
+                // The view, unless the user has gone to the home screen from it.
+                let view = self.view.as_ref().filter(|_| !matches!(crate::ui::front(), w7c_ui::Front::Home { .. })).map(|view| &view.scene);
+                let behind = if self.view.is_some() && view.is_none() { " (your view is open behind it; the user's Home button goes back to it)" } else { "" };
+                let shown = voice_core::live::on_screen(view.or(preview.as_ref()), &self.home, &live, crate::ui::home_page());
+                let what = match (view, &preview, live.is_empty()) {
+                    (Some(_), _, _) => "your view",
                     (None, Some(_), _) => "the test round of the live program being written, with its approval card",
                     (None, None, true) => "the home screen",
                     (None, None, false) => "the home screen with live programs' cards",
                 };
                 let covering = crate::ui::covering().map(|c| format!(" The user has {c} open in front of it.")).unwrap_or_default();
-                ToolResult::ok(format!("On screen: {what}.{covering}\n{}", shown.layout_map()))
+                ToolResult::ok(format!("On screen: {what}{behind}.{covering}\n{}", shown.layout_map()))
             }
             "timer_set" => {
                 let (Some(seconds), Some(label)) = (int("seconds"), text("label")) else {
@@ -677,11 +833,6 @@ impl Agent {
                     Err(e) => ToolResult::error(e),
                 }
             }
-            "reminder_list" => match crate::reminders::describe() {
-                Ok(list) if list.is_empty() => ToolResult::ok("no reminders are set"),
-                Ok(list) => ToolResult::ok(list.join("\n")),
-                Err(e) => ToolResult::error(e),
-            },
             "reminder_cancel" => match crate::reminders::cancel(text("label").unwrap_or("")) {
                 Ok(label) => ToolResult::ok(format!("cancelled the reminder \"{label}\"")),
                 Err(e) => ToolResult::error(e),
@@ -726,33 +877,6 @@ impl Agent {
                     Err(e) => ToolResult::error(e),
                 }
             }
-            "notes_get" => {
-                let id = text("id").map(str::trim).filter(|id| !id.is_empty());
-                let live = match id {
-                    None => crate::capture::notes::describe(40),
-                    Some(id) if crate::capture::active_id().as_deref() == Some(id) => crate::capture::notes::describe(40),
-                    Some(_) => None,
-                };
-                match live {
-                    Some(text) => ToolResult::ok(text),
-                    None => match crate::capture::notes::read_saved(id) {
-                        Ok(notes) if id.is_none() => {
-                            ToolResult::ok(format!("No notes are being taken now. The most recent saved notes:\n\n{notes}"))
-                        }
-                        Ok(notes) => ToolResult::ok(notes),
-                        Err(e) => ToolResult::error(e),
-                    },
-                }
-            }
-            "notes_list" => ToolResult::ok(crate::capture::notes::list_saved()),
-            "lists_get" => match crate::lists::read(|l| l.summary()) {
-                Ok(text) => ToolResult::ok(text),
-                Err(e) => ToolResult::error(e),
-            },
-            "list_show" => match crate::lists::read(|l| l.get(text("name").unwrap_or("")).map(|list| list.to_text())) {
-                Ok(Ok(text)) => ToolResult::ok(text),
-                Ok(Err(e)) | Err(e) => ToolResult::error(e),
-            },
             "list_add" => {
                 let items: Result<Vec<NewItem>, String> = match args.get("items") {
                     Some(Value::Array(items)) => items.iter().map(new_item).collect(),
@@ -873,13 +997,6 @@ impl Agent {
                 }
                 ToolResult::ok(fixed)
             }
-            "notes_search" => match crate::capture::notes::search_saved(
-                text("query").unwrap_or(""),
-                text("id").map(str::trim).filter(|id| !id.is_empty()),
-            ) {
-                Ok(found) => ToolResult::ok(found),
-                Err(e) => ToolResult::error(e),
-            },
             "recording_stop" => match crate::capture::stop() {
                 Ok(meta) => ToolResult::ok(format!(
                     "stopped {} after {}; saved as {}{}",
@@ -952,8 +1069,8 @@ impl Agent {
                 };
                 match crate::live::preview(draft, event, super::cancelled) {
                     Ok(report) => {
-                        // The test round replaced any scene of ours on screen.
-                        self.scene = None;
+                        // The test round took the place of any view of ours on screen.
+                        self.view = None;
                         ToolResult::ok_up_to(report, 6000)
                     }
                     Err(e) => ToolResult::error(format!("{e:#}")),
@@ -1022,11 +1139,7 @@ impl Agent {
             "live_show" => {
                 let Some(program) = text("name") else { return ToolResult::error("name is required") };
                 match crate::live::show(program) {
-                    Ok(program) => {
-                        self.scene = None;
-                        self.ui.send(UiEvent::ClearScene);
-                        ToolResult::ok(format!("{program} is on the screen"))
-                    }
+                    Ok(program) => ToolResult::ok(format!("{program} is on the screen")),
                     Err(e) => ToolResult::error(format!("{e:#}")),
                 }
             }
@@ -1176,7 +1289,10 @@ fn activity(name: &str, args: &Map<String, Value>) -> String {
             Some(title) => format!("Showed: {title}"),
             None => "Showed a card".into(),
         },
-        "ui_clear" => "Cleared the screen".into(),
+        "ui_clear" => "Closed the view".into(),
+        "view_save" => "Saved the view".into(),
+        "view_open" => format!("Opened the saved view {}", get("name")),
+        "view_delete" => format!("Saved view {}: delete asked", get("name")),
         "timer_set" => format!("Timer \"{}\" set", get("label")),
         "timer_cancel" => match get("label") {
             label if label.trim().is_empty() => "Alarm silenced".into(),
@@ -1210,11 +1326,14 @@ fn doing(name: &str, args: &Map<String, Value>) -> String {
         "screen_look" => "Looking at the screen".into(),
         "ui_show" | "ui_update" | "ui_clear" => "Updating the screen".into(),
         "ui_layout" => "Looking at the screen".into(),
+        "view_save" => "Saving the view".into(),
+        "view_open" | "views_list" => "Looking at the saved views".into(),
         "live_start" => "Starting a program".into(),
         "live_edit" => format!("Opening {}", get("name")),
         "live_preview" | "live_test" => "Testing the program".into(),
         "notes_search" => format!("Searching notes for \u{201c}{}\u{201d}", get("query")),
         "notes_get" | "notes_list" => "Reading notes".into(),
+        "notes_transcript" => "Reading the transcript".into(),
         "recording_start" | "notes_start" => "Starting".into(),
         "recording_stop" => "Stopping the recording".into(),
         tool => match tool.split_once("__") {
@@ -1241,14 +1360,14 @@ fn with_notes(done: &str, notes: &[String]) -> String {
 /// A `list_add` item: its text, or `{"text", "due": "YYYY-MM-DD"}`.
 fn new_item(value: &Value) -> Result<NewItem, String> {
     match value {
-        Value::String(text) => Ok(NewItem { text: text.clone(), due: None }),
+        Value::String(text) => Ok(NewItem::new(text.as_str(), None)),
         Value::Object(o) => {
             let text = o.get("text").and_then(Value::as_str).ok_or("each item needs its text")?.to_owned();
             let due = match o.get("due").and_then(Value::as_str).map(str::trim) {
                 None | Some("") => None,
                 Some(date) => Some(LocalDate::parse(date).ok_or_else(|| format!("due must be a date like 2026-11-06, not {date:?}"))?),
             };
-            Ok(NewItem { text, due })
+            Ok(NewItem::new(text, due))
         }
         other => Err(format!("an item is its text or {{\"text\", \"due\"}}, not {other}")),
     }

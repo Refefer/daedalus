@@ -8,7 +8,7 @@ use voice_core::capture::SessionKind;
 use voice_core::web::RecordingId;
 use esp_idf_svc::hal::cpu::Core;
 use w7c_ui::{
-    Backend, CaptureKind, Change, Dictation, Front, ListAction, LocalTime, NotesAction, ScreenPower, Speaker, Talk, UiEvent, UiHandle, WidgetInput,
+    Backend, CaptureKind, Change, Dictation, Front, ListAction, LocalTime, NotesAction, ScreenPower, Speaker, Talk, UiEvent, UiHandle, ViewAction, WidgetInput,
 };
 
 use crate::agent::{self, Request};
@@ -73,13 +73,15 @@ impl Backend for FirmwareBackend {
             }
             Change::Theme
             | Change::SleepAfter
+            | Change::TurnPages
             | Change::NightMode
             | Change::NightScreen
             | Change::WakeWord
             | Change::AfterAnswer
             | Change::HourFormat
             | Change::ForgetNetwork(_)
-            | Change::WebEnabled => {}
+            | Change::WebEnabled
+            | Change::WebMcp => {}
         }
         // Apply just this change to the shared settings: another thread (Wi-Fi setup) may have
         // changed something else since the UI's copy was made.
@@ -88,6 +90,7 @@ impl Backend for FirmwareBackend {
             Change::Volume => stored.audio.volume = settings.audio.volume,
             Change::Theme => stored.display.theme = settings.display.theme,
             Change::SleepAfter => stored.display.sleep_after = settings.display.sleep_after,
+            Change::TurnPages => stored.display.turn_pages = settings.display.turn_pages,
             Change::NightMode => stored.display.night.enabled = settings.display.night.enabled,
             Change::NightScreen => stored.display.night.screen = settings.display.night.screen,
             Change::WakeWord => stored.assistant.wake_word = settings.assistant.wake_word,
@@ -98,10 +101,12 @@ impl Backend for FirmwareBackend {
                 stored.wifi.remove(ssid);
             }
             Change::WebEnabled => stored.web.enabled = settings.web.enabled,
+            Change::WebMcp => stored.web.mcp = settings.web.mcp,
         });
         match change {
             Change::ForgetNetwork(_) => crate::net::networks_changed(),
             Change::WebEnabled => crate::net::web_changed(),
+            Change::WebMcp => crate::web::report(),
             _ => {}
         }
     }
@@ -146,23 +151,27 @@ impl Backend for FirmwareBackend {
         let spawned = crate::task::spawn(c"notes-act", Core::Core1, 3, crate::task::Stack::Psram(16 * 1024), move || {
             crate::alloc::prefer_psram();
             let line = match action {
-                NotesAction::AddTodos { id, picked } => match crate::capture::notes::add_todos(&id, &picked) {
-                    Ok(0) => "Those to-dos are already on your To-do list.".to_owned(),
-                    Ok(1) => "Added 1 to-do to your To-do list.".to_owned(),
-                    Ok(n) => format!("Added {n} to-dos to your To-do list."),
-                    Err(e) => format!("Couldn't add the to-dos: {e}."),
-                },
+                // The tick on the notes screen says it; only a failure needs words.
+                NotesAction::Track { id, todo, on } => {
+                    crate::capture::notes::track(&id, todo, on).err().map(|e| format!("Couldn't change your To-do list: {e}."))
+                }
+                NotesAction::Context { id, noted } => {
+                    UiHandle.send(UiEvent::NoteContext(Box::new(crate::capture::notes::context(&id, noted))));
+                    None
+                }
                 NotesAction::Delete { id } => {
                     let deleted = RecordingId::parse(&id).ok_or_else(|| anyhow::anyhow!("no such notes")).and_then(|id| crate::capture::delete(&id));
                     // The list again, without it (or with it, if it couldn't go).
                     UiHandle.send(UiEvent::NoteSessions(crate::capture::notes::sessions()));
                     match deleted {
-                        Ok(()) => "Deleted those notes, with their audio and transcript.".to_owned(),
-                        Err(e) => format!("Couldn't delete those notes: {e:#}."),
+                        Ok(()) => Some("Deleted those notes, with their audio and transcript.".to_owned()),
+                        Err(e) => Some(format!("Couldn't delete those notes: {e:#}.")),
                     }
                 }
             };
-            UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line });
+            if let Some(line) = line {
+                UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line });
+            }
             // SAFETY: plain query of the running task, which is about to end.
             crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
         });
@@ -172,6 +181,7 @@ impl Backend for FirmwareBackend {
     }
 
     fn refresh_lists(&self) {
+        crate::views::refresh();
         crate::lists::refresh();
         crate::reminders::refresh();
         crate::live::refresh();
@@ -231,6 +241,10 @@ impl Backend for FirmwareBackend {
         crate::web::new_token();
     }
 
+    fn new_mcp_token(&self) {
+        crate::web::new_mcp_token();
+    }
+
     fn cancel_setup(&self) {
         crate::net::cancel_setup();
     }
@@ -248,8 +262,48 @@ impl Backend for FirmwareBackend {
     }
 
     fn front_changed(&self, front: Front) {
-        log::info!("in front: {front:?}");
+        // Not every page the home screen turns to.
+        if !matches!((super::front(), front), (Front::Home { .. }, Front::Home { .. })) {
+            log::info!("in front: {front:?}");
+        }
         super::set_front(front);
+    }
+
+    fn view_action(&self, action: ViewAction) {
+        // Reading and writing the card: off the UI thread's small stack.
+        let spawned = crate::task::spawn(c"view-act", Core::Core1, 3, crate::task::Stack::Psram(16 * 1024), move || {
+            crate::alloc::prefer_psram();
+            let line = match action {
+                ViewAction::Save(scene) => {
+                    // Says so itself, for the bookmark to go back.
+                    crate::views::save_shown(*scene);
+                    None
+                }
+                ViewAction::Open(id) => match crate::views::open(id) {
+                    Ok(view) => {
+                        agent::send(Request::ViewOpened { id, scene: Box::new(view.scene) });
+                        None
+                    }
+                    Err(e) => Some(format!("Couldn't open that view: {e}.")),
+                },
+                ViewAction::Rename { id, name } => crate::views::rename(id, &name).err().map(|e| format!("Couldn't rename that view: {e}.")),
+                ViewAction::Delete(id) => match crate::views::delete(id) {
+                    Ok(name) => {
+                        agent::send(Request::ViewDeleted(id));
+                        Some(format!("Deleted the saved view \"{name}\"."))
+                    }
+                    Err(e) => Some(format!("Couldn't delete that view: {e}.")),
+                },
+            };
+            if let Some(text) = line {
+                UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text });
+            }
+            // SAFETY: plain query of the running task, which is about to end.
+            crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
+        });
+        if let Err(e) = spawned {
+            log::warn!("view action: {e:#}");
+        }
     }
 
     fn scene_dismissed(&self) {

@@ -21,11 +21,12 @@ export struct NoteLine {
     kind: int,
     text: string,
     detail: string,
-    // A to-do: its position among the notes' to-dos (to pick it in the final notes); -1 otherwise.
+    // A to-do: its position among the notes' to-dos; -1 otherwise.
     todo: int,
-    selected: bool,
-    // Already on the To-do list.
-    added: bool,
+    // A decision: its position among the notes' decisions; -1 otherwise.
+    decision: int,
+    // A to-do of the final notes: 1 on the To-do list, 2 taken off it, 0 neither.
+    tracking: int,
 }
 
 // Where a session's notes are.
@@ -34,7 +35,7 @@ export enum NotesPhase {
     taking,
     // Stopped: finishing the transcript and writing the final notes.
     finishing,
-    // Final: to-dos can be added to the To-do list.
+    // Final: the to-dos are on the To-do list unless unticked; a tap shows what was said.
     done,
 }
 
@@ -57,9 +58,6 @@ export global NotesModel {
     // The page shown: a tab, or a topic after the tabs (tabs.length + its index).
     in-out property <int> selected;
     in property <[NoteLine]> lines;
-    // To-dos that can still be added, and how many of them are picked.
-    in property <int> pickable;
-    in property <int> picked;
     // Showing the list of saved sessions instead of one session's notes.
     in-out property <bool> browsing;
     in property <[NoteSession]> sessions;
@@ -71,9 +69,11 @@ export global NotesModel {
     // Back: to All notes when the notes were opened from there, else off the notes screen.
     callback close();
     callback stop();
-    callback toggle-todo(int);
-    callback pick-all-todos();
-    callback add-todos();
+    // Puts a to-do of the final notes on the To-do list (true) or takes it off.
+    callback track-todo(int, bool);
+    // Shows what was said around a to-do or a decision.
+    callback show-todo(int);
+    callback show-decision(int);
 }
 
 // A saved session in All notes: tap to open; the bin, then Delete within a few seconds, deletes it.
@@ -319,8 +319,6 @@ export component NotesView inherits Rectangle {
 
             Panel {
                 horizontal-stretch: 1;
-                // Adding the picked to-dos to the To-do list: only once some are picked.
-                property <length> bar-height: NotesModel.picked > 0 ? 60px : 0px;
                 if NotesModel.lines.length == 0: Text {
                     text: NotesModel.phase == NotesPhase.taking ? "Listening. Notes appear as the conversation goes on." : NotesModel.phase == NotesPhase.finishing ? "Writing the notes…" : "No notes.";
                     font-size: 18px;
@@ -331,14 +329,16 @@ export component NotesView inherits Rectangle {
                 }
                 ListView {
                     y: 0;
-                    height: parent.height - parent.bar-height;
+                    height: parent.height;
                     mouse-drag-pan-enabled: true;
                     for line in NotesModel.lines: Rectangle {
                         // Sized by hand: a layout would measure wrapped text at its unwrapped width.
                         property <bool> tagged: line.kind >= 3 && line.kind <= 6;
-                        // A to-do that can be picked (or already added): a box instead of the tag.
+                        // A to-do of the final notes: a box (ticked: on the To-do list) instead of the tag.
                         property <bool> boxed: line.todo >= 0 && NotesModel.phase == NotesPhase.done;
-                        background: boxed && !line.added && line-touch.pressed ? Theme.surface-high : transparent;
+                        // What was said around it can be shown.
+                        property <bool> tappable: NotesModel.phase == NotesPhase.done && (line.todo >= 0 || line.decision >= 0);
+                        background: line-touch.pressed ? Theme.surface-high : transparent;
                         property <length> top: line.kind == 0 ? 14px : line.kind == 7 ? 12px : 6px;
                         height: top + body.height + (line.detail != "" ? detail.height + 2px : 0px) + (line.kind == 7 ? 10px : 6px);
                         if line.kind == 2: Text {
@@ -353,8 +353,8 @@ export component NotesView inherits Rectangle {
                             y: top;
                             width: 24px;
                             height: 24px;
-                            source: line.selected || line.added ? Icons.box-checked : Icons.box-empty;
-                            colorize: line.added ? Theme.text-faint : line.selected ? Theme.accent : Theme.text-dim;
+                            source: line.tracking == 1 ? Icons.box-checked : Icons.box-empty;
+                            colorize: line.tracking == 1 ? Theme.accent : line.tracking == 2 ? Theme.text-faint : Theme.text-dim;
                         }
                         if tagged && !boxed: Text {
                             x: 16px;
@@ -372,7 +372,7 @@ export component NotesView inherits Rectangle {
                             text: line.text;
                             font-size: line.kind == 0 || line.kind == 7 ? 14px : 18px;
                             font-weight: line.kind == 0 ? 700 : 400;
-                            color: line.kind == 0 || line.kind == 6 || line.kind == 7 || line.added ? Theme.text-dim : Theme.text;
+                            color: line.kind == 0 || line.kind == 6 || line.kind == 7 || line.tracking == 2 ? Theme.text-dim : Theme.text;
                             wrap: word-wrap;
                         }
 
@@ -388,50 +388,15 @@ export component NotesView inherits Rectangle {
                         }
 
                         line-touch := TouchArea {
-                            enabled: boxed && !line.added;
+                            enabled: tappable;
                             clicked => {
-                                NotesModel.toggle-todo(line.todo);
-                            }
-                        }
-                    }
-                }
-
-                if NotesModel.picked > 0: Rectangle {
-                    y: parent.height - parent.bar-height;
-                    height: parent.bar-height;
-                    background: Theme.surface-high;
-                    HorizontalLayout {
-                        padding-left: 16px;
-                        padding-right: 8px;
-                        spacing: 8px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: NotesModel.picked == 1 ? "1 to-do picked" : "\{NotesModel.picked} to-dos picked";
-                            font-size: 16px;
-                            color: Theme.text;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-
-                        if NotesModel.picked < NotesModel.pickable: VerticalLayout {
-                            alignment: center;
-                            Button {
-                                height: 44px;
-                                text: "Pick all \{NotesModel.pickable}";
-                                primary: false;
-                                clicked => {
-                                    NotesModel.pick-all-todos();
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            alignment: center;
-                            Button {
-                                height: 44px;
-                                text: "Add to To-do";
-                                clicked => {
-                                    NotesModel.add-todos();
+                                // The box puts a to-do on the To-do list or takes it off.
+                                if boxed && self.mouse-x < 52px {
+                                    NotesModel.track-todo(line.todo, line.tracking != 1);
+                                } else if line.todo >= 0 {
+                                    NotesModel.show-todo(line.todo);
+                                } else {
+                                    NotesModel.show-decision(line.decision);
                                 }
                             }
                         }

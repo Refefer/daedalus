@@ -10,7 +10,7 @@ export global KeyboardModel {
     in-out property <string> title;
     in-out property <string> text;
     // What Done does (the controller reads these): 0 add an item, 1 edit item `item-id`,
-    // 2 make a list.
+    // 2 make a list, 3 rename saved view `item-id`.
     in-out property <int> purpose;
     in-out property <int> item-id;
     callback done(string);

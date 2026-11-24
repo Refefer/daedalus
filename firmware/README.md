@@ -1,12 +1,11 @@
-# 7C firmware (Rust on ESP-IDF + Slint)
+# Daedalus firmware (Rust on ESP-IDF + Slint)
 
-Firmware for the Waveshare ESP32-S3-Touch-LCD-7C: a local voice assistant against your own
+Firmware for Daedalus on the Waveshare ESP32-S3-Touch-LCD-7C: a local voice assistant against your own
 OpenAI-compatible endpoint. Rust on ESP-IDF 5.5 (std), with Espressif's C components (RGB panel,
 audio codecs, speech front end) through FFI and the UI in Slint's software renderer.
 
 Status: milestone 2 (voice agent) plus the web page (questions, recordings, settings), recording
-to the memory card and the note taker. MCP comes next. The xiaozhi
-firmware in `../xiaozhi-esp32` stays as a fallback.
+to the memory card and the note taker. MCP comes next.
 
 ## Layout
 
@@ -159,7 +158,7 @@ speak the text for its own microphone to hear, which tests recordings and the no
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
   uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
   on its schedule: every so many minutes or at times of day, and when the screen wakes if it asked. Programs
-  made the home screen are pages you swipe between; the top bar's apps button (or "show the headlines", "make the
+  made the home screen are pages you swipe between; Live programs on the browse screen (or "show the headlines", "make the
   weather my home screen") picks which is shown, which comes first and which are cards instead. Its
   buttons, toggles, sliders, steppers, list items and tiles can call back into it (`{"event": ...}`), with tools held to what you
   allowed that program, and it can get your attention (`notify`: a line on screen, and a sound or speech
@@ -174,7 +173,7 @@ speak the text for its own microphone to hear, which tests recordings and the no
   and a runner for these checks are in `tools/evals`.
 - **Lists:** "Computer, add milk and eggs to my groceries list", "I got the eggs", "what's on my
   to-do list?" (`lists_get`, `list_show`, `list_add`, `list_check`, `list_edit`, `list_remove`,
-  `list_delete`), or the lists button: tap an item to check it off, ✕ to remove it, hold it to
+  `list_delete`), or the browse button (lists, reminders, live programs, saved views, and the way to All notes): tap an item to check it off, ✕ to remove it, hold it to
   edit it on the on-screen keyboard; Add item / New list — tap to say it (one phrase, no model,
   nothing spoken), hold to type it. Kept in `/sdcard/w7c/lists.json`. An item can have a due
   date ("add send the report to my to-do list, due Friday"; `list_edit` changes or clears it):
@@ -185,7 +184,7 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Reminders:** "Computer, remind me Monday at 9 to call Jessie" or "every weekday at 9:30"
   (`reminder_set`, `reminder_list`, `reminder_cancel`). They survive restarts
   (`/sdcard/w7c/reminders.json`), sound the alarm and wake the screen when due, and show under
-  Reminders on the lists screen (✕ cancels). One missed while the device was off goes off once
+  Reminders on the browse screen (✕ cancels). One missed while the device was off goes off once
   when it's back. Timers stay for up to 24 hours (and don't survive a restart).
 - **Timers ringing:** a timer that runs out rings: the alarm (about 1.6 s) sounds with 4 s of
   quiet between, and a card with **Dismiss** covers every screen but setup. It rings until
@@ -205,9 +204,17 @@ speak the text for its own microphone to hear, which tests recordings and the no
   assistant gives only sizes and the device places cards in order. The tool's reply has the map
   of the grid (a letter per card, sizes, free slots) and notes what the device changed (custom
   colours shown as tones, chart labels thinned, empty rows); `ui_layout` gives the same map for
-  what's on screen now, live programs' cards included, and the prompt carries it too. What the assistant shows stays, across questions and
-  after the conversation, until the user taps Home in the top bar (which also declines a
-  confirmation or test round on screen) or the assistant replaces or clears it. A scene pinned
+  what's on screen now, live programs' cards included, and the prompt carries it too. What the assistant shows is a
+  **view**: one rendering, drawn once and not refreshed (the home screen is where live programs run). One is open at a time and it
+  stays open, across questions and after the conversation, until the user closes it with ✕ in the top bar (which also
+  declines a test round on screen) or the assistant replaces or clears it. While a view is open the top bar's Home
+  button goes between it and the home screen's page behind it. The bookmark beside ✕ (or "save this view",
+  `view_save`) keeps the view on the card (`/sdcard/w7c/views/<id>.json`, up to 40) under its title, the name
+  said, or one the model makes up from what it shows; **Saved views** on the browse screen lists them (tap to
+  open, hold to rename, the bin and then **Delete** to delete), as do `views_list`, `view_open` and
+  `view_delete` (which asks for a tap first). A saved view opens as it was: its numbers are as old as the save,
+  its countdowns start again from their full length, and its buttons still work; changing one makes a new
+  unsaved view and leaves the saved one alone. A scene pinned
   with `keep: home` becomes the idle screen and survives reboots. The prompt names the live programs on screen, so "make the highs red"
   goes to `live_edit`. While a tool runs, the top bar says what it's doing ("Searching for …",
   "Reading example.com", "Testing the program") where it otherwise says "Thinking". Every tool
@@ -290,7 +297,8 @@ speak the text for its own microphone to hear, which tests recordings and the no
   speech to text (a stretch is a position in the file, never a copy in memory; with audio turned
   off, `audio.wav` is still written as a working file and deleted once everything is
   transcribed). On a second thread, as soon as a few lines are new (at most every 20 s; a lone
-  line waits at most 90 s, a setting), the model updates the notes: summary, topics,
+  line waits at most 90 s, a setting), the model updates the notes: summary, participants (the people the conversation names as
+  taking part; who is speaking isn't known, so someone never named isn't listed), topics,
   decisions, action items with owners, open questions, and a title for the session once it's
   clear (a title the user gave is kept). A slow model never holds up the transcript.
   The live notes replace the home screen while it runs (the assistant's own cards still go over
@@ -307,13 +315,23 @@ speak the text for its own microphone to hear, which tests recordings and the no
   every session, the one being taken among them; a session's bin, then **Delete** within five
   seconds, deletes its audio, transcript and notes, except the one running). On the notes
   screen's left, under the title and ✕ (✕ goes back to All notes when the notes were opened from
-  there), three tabs (Summary with the open questions, To-dos and Decisions, every one with its
-  topic, each tab with its count) sit over the outline: each topic with when it starts. On the final notes, tap to-dos (on To-dos or their topic's page)
-  and **Add to To-do** in the bar that appears: they go on the To-do list (made if missing) with
-  their due dates, so their reminders follow, and show as "On your To-do list". Ask "what did we
+  there), three tabs (Summary with the participants and the open questions, To-dos and Decisions, every one with its
+  topic, each tab with its count) sit over the outline: each topic with when it starts. When the final notes are written, their to-dos go on the To-do list by themselves (made if
+  missing; all or none, so a full list takes none and says so) with their due dates, so their
+  reminders follow. Each remembers its session, topic and owner (the name as said in the
+  conversation: who is speaking isn't known). Untick one in the notes, or take it off the list
+  while it's still to do, and the notes remember it's not wanted (`"tracking": "dismissed"` in
+  `notes.json`); tick it to put it back. The To-do list keeps them flat and the browse screen
+  groups them as a view, the button beside **Add item** turning through By meeting, By topic, By
+  owner ("No owner" for the rest), By due date and Not grouped (the choice lasts until a
+  restart); what you added by hand is under "Added by you". Tap a to-do from notes (on the list
+  or in the notes) or a decision to see its topic, what the notes say there and the transcript
+  around the moment it was said, that line marked: a to-do carries the time the model gave it,
+  a decision is found within its topic's stretch by the words it shares. Ask "what did we
   decide?" during the meeting and the assistant reads the notes (`notes_get`); afterwards it
   searches every saved session's notes and transcript (`notes_search`, `notes_list`,
-  `notes_get` with an id). "Desi is actually Jessie" fixes a misheard name in a session's
+  `notes_get` with an id) and reads a stretch of a transcript as it was said (`notes_transcript`,
+  from a time, about 6 KB a call). "Desi is actually Jessie" fixes a misheard name in a session's
   transcript and notes (`notes_correct`) and remembers it (Settings → Recording → Transcription
   fixes on the web page) for later transcripts, the notes model and the assistant's own
   speech-to-text. Only the notes
@@ -341,6 +359,17 @@ speak the text for its own microphone to hear, which tests recordings and the no
   `POST /api/ask` (`{"question", "context": "live"|"none"|<recording id>, "conversation"?}`) then
   `GET /api/ask/<job>?from=<chars>` until `done`; downloads are `GET /dl/<ticket>/<file>`
   (tickets last 10 minutes; `Range` works).
+- **For agents (MCP server):** off by default; Settings → Web page → "Let agents read notes
+  (MCP)" (or the web page's settings). The device then serves MCP over Streamable HTTP at
+  `https://w7c-xxxx.local/mcp` (or the IP), with `Authorization: Bearer <agents' access code>`:
+  a code of its own, shown under the web page's on the same screen, so an agent can't use the
+  rest of the API; "New agents' code" replaces it (`GET /api/agents`, with the web page's code,
+  gives the address and the agents' code for pasting into a client). Reading only: `notes_list`, `notes_get`,
+  `notes_search`, `notes_transcript`, `lists_get`, `list_show`, `reminder_list`, `views_list`,
+  the same tools the assistant has (`agent::tools::READ_TOOLS`). Tools only (no resources,
+  prompts, sessions or event stream); every answer is one JSON body, up to 16 KB of text a tool,
+  one request at a time. The certificate is the web page's self-signed one, so the MCP client
+  has to be told to trust it (or not to verify).
 - **Debugging over the network** (opening the serial port restarts the board, clearing whatever
   went wrong): `GET /api/log` (the last 48 KB of the log; after a restart it starts with the last 4 KB
   logged before it, kept in RTC memory), `GET /api/screen` (a PNG of the
@@ -351,11 +380,24 @@ speak the text for its own microphone to hear, which tests recordings and the no
   copy times, pixels and lines shifted (copied from the frame before while scrolling), and frame totals (`frames`) to time a scripted scroll. The assistant's
   `screen_look` tool sends the same screenshot to the chat model as a picture (offered unless the
   model refuses pictures).
+- **Tokens used** (`src/usage.rs`, always on): every answer from a language model adds its
+  token counts (the server's `usage`, else the same estimate the saved chats use) to the day's
+  total for that model, kept in `/sdcard/w7c/usage.json` for the last 31 days with any. The web
+  page's Status tab shows each model's tokens in and out and requests, today and since the
+  first day kept (`usage` in `/api/status`); Settings → Assistant on the device shows the three
+  most used. A model's `price_in` / `price_out` (per million input / output tokens, in whatever
+  currency the provider charges; the model listing of an OpenAI-compatible server carries no
+  prices, so they're typed in) add the cost, worked out from the current prices when shown.
+  Speech-to-text and text-to-speech aren't counted: they aren't billed by the token. Nothing is
+  counted before the clock is set.
 - **Saved chats** (Settings → Debugging → Save chats, off by default; `src/chatlog.rs`): every
   request to the language models and its answer, as JSON lines in `/sdcard/w7c/chats/`. A
   conversation with the assistant gets its own file (`<date>-<time>-conversation.jsonl`: what was
   heard, each request exactly as sent, each reply with any reasoning, tool calls, finish reason
-  and token counts, each tool's result, the turn's end); checks, web page questions and live
+  and token counts (`usage`: the server's, asked for with `stream_options.include_usage`, or
+  when it sends none an estimate at four bytes to a token, marked `"estimated": true`; a server
+  that refuses the option takes `{"stream_options": null}` in the model's extra request fields),
+  each tool's result, the turn's end); checks, web page questions and live
   programs made outside a conversation go to a file a day each (`<date>-checks.jsonl`, `-ask`,
   `-live`). The note taker's requests aren't saved: it runs for hours on a small stack beside the
   recorder, and keeps its own transcript and notes. The oldest go past 200 files or 64 MB.

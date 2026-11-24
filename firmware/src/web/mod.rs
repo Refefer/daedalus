@@ -13,6 +13,7 @@ mod live;
 mod mcp;
 mod httpd;
 mod recordings;
+mod serve_mcp;
 
 use std::ffi::{CStr, CString};
 use std::sync::{Mutex, OnceLock};
@@ -119,6 +120,7 @@ pub fn report() {
                 url: format!("https://{}.local", hostname()),
                 ip_url: format!("https://{ip}"),
                 token: keys.token.grouped(),
+                mcp_token: keys.mcp.as_ref().filter(|_| crate::settings::current().web.mcp).map(Token::grouped),
                 fingerprint: fingerprint.clone(),
             },
             _ => WebStatus::Offline,
@@ -137,6 +139,16 @@ pub fn new_token() {
     }
 }
 
+/// Replaces the MCP server's access code: every agent needs the new one.
+pub fn new_mcp_token() {
+    if let Some(mut keys) = crate::settings::web_keys() {
+        keys.mcp = Some(random_token());
+        crate::settings::set_web_keys(keys);
+        log::info!("new MCP access code");
+        report();
+    }
+}
+
 fn random_token() -> Token {
     let mut bytes = [0u8; 13];
     // SAFETY: fills `bytes` from the hardware RNG (true random while the radio is on).
@@ -146,7 +158,11 @@ fn random_token() -> Token {
 
 /// The stored credentials, or new ones (a P-256 key, a self-signed certificate, a token).
 fn ensure_keys() -> Result<WebKeys> {
-    if let Some(keys) = crate::settings::web_keys() {
+    if let Some(mut keys) = crate::settings::web_keys() {
+        if keys.mcp.is_none() {
+            keys.mcp = Some(random_token());
+            crate::settings::set_web_keys(keys.clone());
+        }
         return Ok(keys);
     }
     let host = CString::new(format!("{}.local", hostname()))?;
@@ -163,7 +179,7 @@ fn ensure_keys() -> Result<WebKeys> {
         let text = CStr::from_bytes_until_nul(buf).context("PEM not terminated")?;
         Ok(text.to_str()?.to_owned())
     };
-    let keys = WebKeys { cert: pem(&cert)?, key: pem(&key)?, token: random_token() };
+    let keys = WebKeys { cert: pem(&cert)?, key: pem(&key)?, token: random_token(), mcp: Some(random_token()) };
     log::info!("made the web page's certificate");
     crate::settings::set_web_keys(keys.clone());
     Ok(keys)
@@ -261,6 +277,7 @@ fn routes(server: &mut Server) -> Result<()> {
     chats::routes(server)?;
     ask::routes(server)?;
     mcp::routes(server)?;
+    serve_mcp::routes(server)?;
     live::routes(server)?;
     // Last: routes match in order.
     server.route(Method::Get, "/*", |req| req.json(404, &json!({ "error": "not found" })))?;
@@ -417,6 +434,7 @@ fn status() -> Value {
         "brightness": settings.display.brightness.get(),
         "memory": { "internal_free": internal, "psram_free": psram },
         "audio": crate::audio::health(),
+        "usage": crate::usage::status(),
         "capture": crate::capture::status().map(|(meta, running_s, dropped_s)| json!({
             "meta": meta, "running_s": running_s, "dropped_s": dropped_s,
         })),

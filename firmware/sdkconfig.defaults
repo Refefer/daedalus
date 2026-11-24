@@ -13,6 +13,10 @@ CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
 # Internal RAM held back for DMA and explicitly-internal allocations
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+# Code and constants are copied into PSRAM (10.5 MB of its 16 MB). Both are needed, and not only
+# for speed: with both, the cache stays on while flash is written, which is what lets tasks with
+# PSRAM stacks write settings. With either off, the first such write asserts
+# (esp_task_stack_is_sane_cache_disabled) and the board restarts in a loop.
 CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 

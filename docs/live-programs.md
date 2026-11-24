@@ -22,7 +22,7 @@ It may look at the data first (call the tool, read the page), then drafts the pr
    tool writes); the owner must have approved the tool for the assistant on the web page's Tools
    tab before.
 3. The result shows on the screen, with **Make it the home screen**, **Add it to home as a card** and
-   **Not now**. The assistant gets a report: errors with their line, `log()` lines, and the start
+   **Not now** (✕ in the top bar is Not now too; a test round can't be saved as a view). The assistant gets a report: errors with their line, `log()` lines, and the start
    of every call's result, and fixes the program until it looks right.
 4. A tap on one of the first two saves the program to the card, starts it and turns the screen to
    it. Only a tap can
@@ -37,7 +37,7 @@ approved"), and `notify` only shows its line. To try a tap first, the assistant 
 The report also says what a script can get wrong without an error: `undefined`, `NaN` or
 `[object Object]` put on the screen, list items with no text or all the same, an `attention`
 of chime or speak with no `notify()` in the script, a countdown with no `again()` on a schedule
-sparser than every minute, a saved state past half its 2 KB, and a tap that left the screen
+sparser than every minute, a saved state past half its 16 KB, and a tap that left the screen
 exactly as it was.
 
 ### Tests
@@ -90,6 +90,11 @@ Tools tab (run log included).
 ## Where a program shows
 
 The home screen has pages, swiped left and right (dots in the top bar show which one is up).
+They can also turn by themselves while nobody is using the device: the button under the live
+programs on the browse screen sets how often (off, every 15 s, 30 s, minute or 5 minutes; the web
+page's `display.turn_pages` takes any 5 to 3600 seconds). They wait a minute after a touch or a
+turn with the assistant, and stop while notes are taken or another screen (or a view) is in front. The top bar
+shows when the program on the page last ran well ("Updated 14:32").
 Each program is in one of three places (`voice_core::live::Place`):
 
 - **the first page**: its scene is the page the home screen opens on. **Make it the home screen**
@@ -98,10 +103,11 @@ Each program is in one of three places (`voice_core::live::Place`):
 - **a card**: its cards sit together on the last page, beside the home screen's own (the clock,
   or whatever was pinned there).
 
-Once there is a program, the top bar has an apps button. It opens the list of programs, each
+**Live programs** on the browse screen (the top bar's list button) lists the programs, each
 with **Show** (turn the home screen to it), **Make it a page** / **Make it a card**, **Make it
 first**, **Run now**, **Pause** / **Resume** and **Delete**. By voice: "show the headlines"
-(`live_show`), "make the weather my home screen", "make the calendar a card" (`live_place` with
+(`live_show`, which turns the home screen to it; a view the assistant showed stays open behind,
+a tap on the top bar's Home button away), "make the weather my home screen", "make the calendar a card" (`live_place` with
 `first_page`, `page` or `card`). The pages' order is kept on the card (`live-order.txt`).
 
 ## The program
@@ -117,7 +123,7 @@ A program defines `render(ctx, state)` and returns a scene, the same JSON as `ui
 | `ask(instruction, input, shape)` | a structured answer from the model reading `input`, no tools (`voice_core::structured`) | `llm_per_hour` (0–12) |
 | `grounded(items, source)` | whether each item appears in the source (code, no model) | |
 | `agent(goal, {tools, max_steps})` | a model calling the program's granted tools (and `page` within its hosts) | unrestricted programs only; each step counts against `llm_per_hour`; untrusted results screened; outgoing requests checked for private data (in code, then by the checker) |
-| `log(...)`, `save(state)` | a line for the report and run log; a small object (2 KB) for the next run | |
+| `log(...)`, `save(state)` | a line for the report and run log; an object (16 KB) for the next run, read from the card for each run and written whole on each save | |
 | `store.set(key, value)`, `store.get(key)`, `store.remove(key)`, `store.keys()` | what doesn't fit the state, kept on the card by name: fetched lists, long texts, a history. A value up to 32 KB of JSON, 64 keys, 512 KB a program; a key is 1–40 of a-z, 0-9, `_`, `-`. The state goes into every run, a stored value is read only when asked for. A draft's rounds write nothing until it is approved; a tap tried in `live_preview` sees what the round before stored. | at most 200 uses a run |
 | `again(minutes)` | run once more in this many minutes, whatever the schedule says | 1–1440; the last call wins; ignored when the run fails |
 | `notify(text, how)` | gets the owner's attention: `"notice"` (default), `"chime"` or `"speak"`; returns what happened: `"shown"`, `"chimed"`, `"spoken"` or `"dropped"` | 200 characters; 4 an hour; no more than the `attention` the owner approved |

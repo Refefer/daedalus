@@ -22,7 +22,9 @@ mod reminders;
 mod settings;
 mod task;
 mod timers;
+mod views;
 mod ui;
+mod usage;
 mod web;
 mod web_fetch;
 mod web_search;
@@ -134,6 +136,8 @@ fn main() -> Result<()> {
         agent::start(audio.clone())?;
     }
     lists::load();
+    views::load();
+    usage::load();
     reminders::start(audio.as_ref().map(|a| a.player().clone()))?;
     if let Err(e) = live::start(audio.as_ref().map(|a| a.player().clone())) {
         log::warn!("live programs: {e:#}");

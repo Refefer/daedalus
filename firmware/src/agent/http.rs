@@ -76,7 +76,9 @@ impl Tls {
             cfg.crt_bundle_attach = Some(sys::esp_crt_bundle_attach);
         } else {
             // No certificate source: esp-tls doesn't verify (CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY).
-            cfg.skip_common_name = true;
+            // esp-tls only sends the server's name (SNI) when it isn't skipped, and a server
+            // that hosts several names refuses a handshake without it; an address isn't a name.
+            cfg.skip_common_name = host.parse::<std::net::IpAddr>().is_ok();
         }
         // SAFETY: `cfg` and `name` outlive the call; `raw` is a fresh session on our socket.
         let ret = unsafe { sys::esp_tls_conn_new_sync(name.as_ptr(), host.len() as i32, 0, &cfg, raw) };

@@ -106,7 +106,9 @@ impl Message {
 }
 
 /// The body of `POST /chat/completions` (streamed). `tools` is an array of OpenAI tool
-/// definitions; an empty array sends none. Unset options are left out.
+/// definitions; an empty array sends none. Unset options are left out. The token counts are
+/// asked for (`stream_options.include_usage`); `"stream_options": null` in the extra parameters
+/// leaves that out, for a server that refuses it.
 pub fn build_request<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>, tools: &[Value], options: &RequestOptions) -> String {
     request_text(model, messages, tools, options, true)
 }
@@ -117,6 +119,10 @@ pub fn build_request<'a>(model: &str, messages: impl IntoIterator<Item = &'a Mes
 /// the device that tree was several times the size of the text).
 fn request_text<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>, tools: &[Value], options: &RequestOptions, stream: bool) -> String {
     let mut head = json!({ "stream": stream });
+    if stream {
+        // A streamed answer has its token counts only when asked.
+        head["stream_options"] = json!({ "include_usage": true });
+    }
     if !model.is_empty() {
         // No model id set: the server's default.
         head["model"] = model.into();
@@ -145,6 +151,9 @@ fn request_text<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>
         fields.remove("tools");
         // Ours too: the caller reads the answer as a stream, or as one JSON document.
         fields.insert("stream".into(), stream.into());
+        if !stream || fields.get("stream_options").is_some_and(Value::is_null) {
+            fields.remove("stream_options");
+        }
     }
     let mut out = head.to_string().into_bytes();
     out.pop(); // the closing brace
@@ -320,7 +329,12 @@ pub struct ChatStream {
     tool_calls: Vec<ToolCall>,
     /// The token counts, when the server sends them.
     usage: Option<Value>,
+    /// The size of what the model wrote (content, reasoning, tool calls), for estimating them.
+    reply_bytes: usize,
 }
+
+/// Bytes to a token, roughly, for counts the server didn't send.
+pub(crate) const BYTES_PER_TOKEN: usize = 4;
 
 impl ChatStream {
     /// Feeds one SSE data payload. `[DONE]` marks the end; an error object becomes an error.
@@ -344,9 +358,11 @@ impl ChatStream {
         let d = &choice["delta"];
         if let Some(content) = d.get("content").and_then(Value::as_str) {
             delta.content = content.to_string();
+            self.reply_bytes += content.len();
         }
         if let Some(reasoning) = d.get("reasoning_content").or_else(|| d.get("reasoning")).and_then(Value::as_str) {
             delta.reasoning = reasoning.to_string();
+            self.reply_bytes += reasoning.len();
         }
         if let Some(calls) = d.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -365,9 +381,11 @@ impl ChatStream {
                 let function = &call["function"];
                 if let Some(name) = function.get("name").and_then(Value::as_str) {
                     tc.name.push_str(name);
+                    self.reply_bytes += name.len();
                 }
                 if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
                     tc.arguments.push_str(arguments);
+                    self.reply_bytes += arguments.len();
                 }
             }
         }
@@ -388,6 +406,17 @@ impl ChatStream {
 
     pub fn usage(&self) -> Option<&Value> {
         self.usage.as_ref()
+    }
+
+    /// The token counts for the chat log: the server's, or when it sent none, an estimate from
+    /// the sizes of the request (`request_bytes`) and of the reply so far, marked
+    /// `"estimated": true`.
+    pub fn usage_or_estimate(&self, request_bytes: usize) -> Value {
+        if let Some(usage) = &self.usage {
+            return usage.clone();
+        }
+        let (prompt, completion) = (request_bytes.div_ceil(BYTES_PER_TOKEN), self.reply_bytes.div_ceil(BYTES_PER_TOKEN));
+        json!({ "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, "estimated": true })
     }
 
     /// The tool calls in index order. Calls without an id get `call_<index>`; nameless ones are
@@ -541,6 +570,7 @@ mod tests {
         assert!(s.feed("not json").is_err());
         assert_eq!(s.feed(r#"{"usage":{"total_tokens":5},"choices":[]}"#).unwrap(), ChatDelta::default());
         assert_eq!(s.usage(), Some(&json!({"total_tokens": 5})));
+        assert_eq!(s.usage_or_estimate(4000), json!({"total_tokens": 5}), "the server's counts stand");
         assert!(s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":99}]}}]}"#).is_err());
     }
 
@@ -574,6 +604,7 @@ mod tests {
             json!({
                 "model": "m",
                 "stream": true,
+                "stream_options": {"include_usage": true},
                 "messages": [
                     {"role": "system", "content": "Be brief."},
                     {"role": "user", "content": "Volume to 3"},
@@ -632,6 +663,25 @@ mod tests {
         let options: RequestOptions = serde_json::from_str(r#"{"extra_params":{"stream":false}}"#).unwrap();
         let body: Value = serde_json::from_str(&build_request("m", &messages, &tools, &options)).unwrap();
         assert_eq!(body["stream"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn streamed_requests_ask_for_token_counts_and_absent_ones_are_estimated() {
+        let messages = [Message::new(Role::User, "hi")];
+        let body: Value = serde_json::from_str(&build_request("m", &messages, &[], &RequestOptions::default())).unwrap();
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        let once: Value = serde_json::from_str(&build_request_once("m", &messages, &RequestOptions::default())).unwrap();
+        assert_eq!(once.get("stream_options"), None, "a whole answer has its counts anyway");
+        // A server that refuses the option: null in the extra parameters leaves it out.
+        let options: RequestOptions = serde_json::from_str(r#"{"extra_params":{"stream_options":null}}"#).unwrap();
+        let body: Value = serde_json::from_str(&build_request("m", &messages, &[], &options)).unwrap();
+        assert_eq!(body.get("stream_options"), None);
+        // No counts in the stream: an estimate, four bytes to a token, of the request and of
+        // everything the model wrote.
+        let mut s = ChatStream::default();
+        s.feed(r#"{"usage":null,"choices":[{"delta":{"content":"12345678","reasoning_content":"1234"}}]}"#).unwrap();
+        s.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"abcd","arguments":"{\"x\":1}"}}]}}]}"#).unwrap();
+        assert_eq!(s.usage_or_estimate(401), json!({"prompt_tokens": 101, "completion_tokens": 6, "total_tokens": 107, "estimated": true}));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Board support for the Waveshare ESP32-S3-Touch-LCD-7C.
 //!
 //! Pin assignments and init sequences are carried over from the working xiaozhi board code
-//! (xiaozhi-esp32/main/boards/waveshare/esp32-s3-touch-lcd-7c).
+//! (`main/boards/waveshare/esp32-s3-touch-lcd-7c` in https://github.com/78/xiaozhi-esp32).
 
 pub mod battery;
 pub mod codec;
