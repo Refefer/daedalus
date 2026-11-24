@@ -1,6 +1,37 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="Daedalus" width="120">
+  </picture>
+</p>
+
 # Daedalus: a fully local voice assistant you build on
 
 Daedalus is a Waveshare ESP32-S3-Touch-LCD-7C made into a voice assistant that works entirely on the local network against your own models.
+
+<p align="center"><img src="docs/images/screen-answer.png" alt="An answer spoken and drawn on the screen" width="640"></p>
+
+## What it does
+
+- **Answers out loud and on screen.** Say the wake word and ask; the reply is spoken and drawn as cards: text, stats, charts, tables, lists, gauges, buttons.
+- **Keeps what's worth keeping.** A view the assistant drew can be saved to the memory card and opened again later.
+- **Runs small programs it writes with you.** "Keep today's calendar on the screen" becomes a live program that refreshes its own page of the home screen.
+- **Takes notes.** It records a meeting to the card and writes a summary, topics, decisions and to-dos, which land on your lists.
+- **Uses your models.** Chat, speech-to-text and text-to-speech each point at any OpenAI-compatible endpoint you choose, and the device counts the tokens.
+- **Is set up from a web page** on the device, which also serves its notes and lists to your other agents over MCP.
+
+| | |
+|---|---|
+| ![The home screen](docs/images/screen-home.png) The home screen: clock, weather, what's next, timers | ![A weather view](docs/images/screen-weather.png) A view the assistant laid out on the grid |
+| ![Charts](docs/images/screen-charts.png) Bars, lines and areas | ![A live program](docs/images/screen-live-program.png) A live program with its own controls |
+| ![Live programs](docs/images/screen-live-list.png) Live programs: run, pause, show, delete | ![Saved views](docs/images/screen-saved-views.png) Saved views on the Browse screen |
+| ![Meeting notes](docs/images/screen-notes.png) The note taker's final notes | ![The web page's Status tab](docs/images/web-status.png) The web page: status and tokens used |
+
+<p align="center"><img src="docs/images/web-settings.png" alt="The web page's Settings tab" width="480"><br>Settings on the web page: models, conversation, providers</p>
+
+The device screens are rendered by the simulator, which draws the UI pixel for pixel as the device does; all of the data shown is sample data.
+
+## What's in the repository
 
 | Path | What it is |
 |---|---|
