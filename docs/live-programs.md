@@ -21,10 +21,10 @@ It may look at the data first (call the tool, read the page), then drafts the pr
    gcal__list_events?* Allow grants that tool to this program (reading, or changing things if the
    tool writes); the owner must have approved the tool for the assistant on the web page's Tools
    tab before.
-3. The result shows on the screen, with **Make it the home screen**, **Add it to home as a card** and
+3. The result shows on the screen, under a card with **Make it the home screen** (for a change to a saved program: **Save Changes**, which keeps it where it is) and
    **Not now** (✕ in the top bar is Not now too; a test round can't be saved as a view). The assistant gets a report: errors with their line, `log()` lines, and the start
    of every call's result, and fixes the program until it looks right.
-4. A tap on one of the first two saves the program to the card, starts it and turns the screen to
+4. A tap on the first saves the program to the card, starts it and turns the screen to
    it. Only a tap can
    approve: the buttons carry a reserved action with a random id, answered by the UI directly.
    The approval card says when it will run, and whether it may play a sound or speak.

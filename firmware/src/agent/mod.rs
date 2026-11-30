@@ -1342,7 +1342,7 @@ fn system_prompt(settings: &Settings, view: Option<&OpenView>, home: &Scene) -> 
     match (view, preview) {
         (None, Some(preview)) => prompt.push_str(&format!(
             "\n\nOn screen now is the test round of the live program being written (live_preview), with the \
-             approval card below its cards:\n{}",
+             approval card above its cards:\n{}",
             preview.layout_map()
         )),
         (Some(view), _) if behind => {

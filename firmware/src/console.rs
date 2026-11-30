@@ -63,13 +63,13 @@ fn run() {
                         "/confirm yes" | "/confirm no" => {
                             println!("confirm: {}", crate::confirm::answer_pending(text.ends_with("yes")));
                         }
-                        "/approve home" | "/approve card" | "/approve none" => {
-                            let placement = match &text[9..] {
-                                "home" => Some(voice_core::live::Placement::Home),
-                                "card" => Some(voice_core::live::Placement::Card),
-                                _ => None,
+                        "/approve home" | "/approve save" | "/approve none" => {
+                            let verdict = match &text[9..] {
+                                "home" => voice_core::live::Verdict::Home,
+                                "save" => voice_core::live::Verdict::Save,
+                                _ => voice_core::live::Verdict::Dismiss,
                             };
-                            println!("approve: {}", crate::live::approve_pending(placement));
+                            println!("approve: {}", crate::live::approve_pending(verdict));
                         }
                         _ => agent::send(Request::Text(text)),
                     }

@@ -61,6 +61,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("settings-wifi", "settings: Wi-Fi"),
     ("settings-assistant", "settings: assistant"),
     ("settings-web", "settings: web page, access code shown"),
+    ("settings-web-scrolled", "settings: web page, dragged up to the buttons"),
     ("recording", "a recording running, a timer, and the stop dialog"),
     ("notes", "the note taker's live notes: the summary"),
     ("notes-over-scene", "note taking started while the assistant's scene was up: the notes come to the front"),
@@ -565,7 +566,7 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             }
         }
         "notes-menu" => app.window().global::<Status>().set_capture_menu(true),
-        "settings-web" => {
+        "settings-web" | "settings-web-scrolled" => {
             app.handle(UiEvent::Web(WebStatus::Serving {
                 url: "https://w7c-59ec.local".into(),
                 ip_url: "https://192.168.1.57".into(),
@@ -576,6 +577,16 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             settings_section(app, 5);
             app.window().global::<SettingsModel>().set_web_revealed(true);
             app.window().global::<SettingsModel>().set_web_mcp(true);
+            if name == "settings-web-scrolled" {
+                use w7c_ui::slint::platform::{PointerEventButton, WindowEvent};
+                let window = app.window().window();
+                let at = |y: f32| w7c_ui::slint::LogicalPosition::new(500.0, y);
+                window.dispatch_event(WindowEvent::PointerPressed { position: at(420.0), button: PointerEventButton::Left });
+                for y in [380.0, 300.0, 220.0, 140.0] {
+                    window.dispatch_event(WindowEvent::PointerMoved { position: at(y) });
+                }
+                window.dispatch_event(WindowEvent::PointerReleased { position: at(140.0), button: PointerEventButton::Left });
+            }
         }
         "setup" => setup(app),
         "setup-failed" => {

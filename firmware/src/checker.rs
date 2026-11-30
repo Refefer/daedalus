@@ -1,7 +1,8 @@
 //! The quick checks and the structured answerer (`voice_core::checks`, `voice_core::structured`)
 //! as requests to the quick checks' language model (Settings → Assistant → Quick checks, else the
 //! chat model), with no sampling randomness. Whatever makes a model answer quickly (its thinking
-//! off, say) is that model's own request fields: nothing model-specific is assumed here.
+//! off, say) is that model's own request fields: nothing model-specific is assumed here. A model
+//! that reasons before it answers is given room to: the limits below count its reasoning too.
 
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +21,11 @@ use crate::agent::api::{Api, HttpStatus};
 /// The follow-up check's wait for the server (someone is waiting to be answered); slower counts as
 /// a check that couldn't run. Other checks wait as long as any request.
 const ADDRESSED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Longest structured answer.
-const EXTRACT_TOKENS: u32 = 2048;
+/// Longest one-word answer, with any reasoning before it (a model that doesn't reason stops
+/// after the word).
+const CHECK_TOKENS: u32 = 4096;
+/// Longest structured answer, with any reasoning before it.
+const EXTRACT_TOKENS: u32 = 6144;
 /// The server refused `response_format` once; until a reboot, ask without it.
 static NO_SCHEMA: AtomicBool = AtomicBool::new(false);
 
@@ -51,7 +55,7 @@ impl Checker {
     /// Asks `check`; whether the guarded work may go on (each check fails to its own safe side).
     pub fn check(&self, check: &Check) -> bool {
         let mut options = self.options.clone();
-        options.max_tokens = NonZeroU32::new(3);
+        options.max_tokens = NonZeroU32::new(CHECK_TOKENS);
         let request = self.request(&[Message::new(Role::User, check.prompt(&nonce()))], &options).to_string();
         let started = Instant::now();
         let api = if matches!(check, Check::Addressed { .. }) { &self.quick } else { &self.full };

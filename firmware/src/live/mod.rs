@@ -28,7 +28,7 @@ use esp_idf_svc::sys;
 use serde_json::{Value, json};
 use voice_core::checks::Check;
 use voice_core::live::{
-    Attention, Day, Draft, Grants, NOTIFY_PER_HOUR, OnWake, Place, Placement, Program, ProgramId, Stamp, TAP_ACTION, Tap, TimeOfDay, Trigger, bind, events,
+    Attention, Day, Draft, Grants, NOTIFY_PER_HOUR, OnWake, Place, Placement, Program, ProgramId, Stamp, TAP_ACTION, Tap, TimeOfDay, Trigger, Verdict, bind, events,
     next_timer, schedule_text,
 };
 use voice_core::live::store::{Changes, Kept, Nothing, Shelf, StoreKey};
@@ -117,14 +117,14 @@ struct Pending {
     store: Changes,
     /// What the round drew, to tell whether a tap tried next changes it.
     scene: Option<Scene>,
-    /// What's on screen: the test round's cards and the approval card.
+    /// What's on screen: the approval card and the test round's cards.
     shown: Option<Scene>,
 }
 
 enum Job {
     Preview { draft: Draft, event: Option<Event>, reply: Sender<String> },
     Test { test: Test, reply: Sender<Result<String, String>> },
-    Approve { id: u32, placement: Option<Placement> },
+    Approve { id: u32, verdict: Verdict },
     RunNow(ProgramId),
     /// The owner used a program's widget. `turn`: which tap this is (see [`LATEST_TAP`]).
     Tap { tap: Tap, value: Option<Value>, turn: u32 },
@@ -271,7 +271,7 @@ fn thread(jobs: Receiver<Job>) {
             Ok(Job::Test { test, reply }) => {
                 reply.send(test_now(&test)).ok();
             }
-            Ok(Job::Approve { id, placement }) => approve_now(id, placement),
+            Ok(Job::Approve { id, verdict }) => approve_now(id, verdict),
             Ok(Job::RunNow(id)) => run_program(&id, Trigger::Manual, true, None),
             Ok(Job::Tap { tap, value, turn }) => tap_now(tap, value, turn),
             Ok(Job::Woke) => {
@@ -443,7 +443,7 @@ fn finish(program: &Program, report: Report, trigger: Trigger) {
 /// The owner used a widget on a program's card.
 fn tap_now(tap: Tap, value: Option<Value>, turn: u32) {
     let (id, event) = match tap {
-        Tap::Approve { id, placement } => return approve_now(id, placement),
+        Tap::Approve { id, verdict } => return approve_now(id, verdict),
         Tap::Preview => return,
         Tap::Event { program, event, args } => (program, Ok(Event { name: event.as_str().to_owned(), args, value })),
         Tap::Tool { program, tool, args, value_arg } => (program, Err((tool, args, value_arg, value))),
@@ -682,7 +682,7 @@ fn preview_now(draft: Draft, event: Option<Event>) -> String {
                 ));
             }
             if let Some(map) = map.as_deref().filter(|_| rendered) {
-                out.push_str(&format!("\nOn screen now, its cards with the approval card below them:\n{map}"));
+                out.push_str(&format!("\nOn screen now, the approval card with its cards below it:\n{map}"));
             }
         }
         None if report.error.is_none() => out.push_str("\nrender() returned null: nothing would show."),
@@ -702,52 +702,66 @@ fn preview_now(draft: Draft, event: Option<Event>) -> String {
         out.push_str(&format!("\ncall: {call}"));
     }
     if report.error.is_none() {
-        out.push_str("\nThe result is on the screen with Approve buttons; the user taps one to keep the program running.");
+        out.push_str("\nThe result is on the screen under a card with its buttons; the user taps the first to keep the program (a change to a saved program is saved where that program is).");
     }
     out
 }
 
-/// A test round's button: keep the program there, or (`None`) not.
-fn approve_button(id: u32, label: &str, placement: Option<Placement>) -> Value {
-    json!({ "type": "button", "label": label, "action": Action::Tool(Tap::Approve { id, placement }.to_action()) })
+/// A test round's button: the owner's answer.
+fn approve_button(id: u32, label: &str, verdict: Verdict) -> Value {
+    json!({ "type": "button", "label": label, "action": Action::Tool(Tap::Approve { id, verdict }.to_action()) })
 }
 
-fn approve_buttons(id: u32) -> [Value; 3] {
-    [
-        approve_button(id, "Make it the home screen", Some(Placement::Home)),
-        approve_button(id, "Add it to home as a card", Some(Placement::Card)),
-        approve_button(id, "Not now", None),
-    ]
+/// A change to a saved program (`revision`) is saved where the program is; a new one becomes
+/// the home screen.
+fn approve_buttons(id: u32, revision: bool) -> [Value; 2] {
+    let keep = if revision {
+        approve_button(id, "Save Changes", Verdict::Save)
+    } else {
+        approve_button(id, "Make it the home screen", Verdict::Home)
+    };
+    [keep, approve_button(id, "Not now", Verdict::Dismiss)]
 }
 
-/// Shows the test round's scene with an approval card (or just the error); what is shown.
+/// Whether a program of that name is saved: a draft with it is a change to that program.
+fn is_saved(name: &voice_core::live::Name) -> bool {
+    PROGRAMS.lock().expect("live lock").iter().any(|e| &e.program.name == name)
+}
+
+/// Shows the test round's scene under an approval card (or just the error); what is shown. The
+/// approval card comes first: below a long scene its buttons would be off the screen.
 fn show_preview(id: u32, program: &Program, report: &Report) -> Option<Scene> {
-    let mut cards: Vec<Value> = Vec::new();
-    if let Some(scene) = &report.scene {
-        // Its widgets do nothing yet: there's no program for a tap to come back to.
-        for card in bind(scene.clone(), None).cards().iter().take(6) {
-            cards.push(serde_json::to_value(card).unwrap_or_default());
-        }
-    }
+    let revision = is_saved(&program.name);
     let approval = match &report.error {
         None => {
             let mut widgets = Vec::new();
             if let Some(allows) = program.attention.allows() {
                 widgets.push(json!({ "type": "text", "text": format!("To get your attention, it {allows}.") }));
             }
-            widgets.extend(approve_buttons(id));
+            widgets.extend(approve_buttons(id, revision));
             let when = schedule_text(&program.schedule, program.on_wake);
-            json!({ "span": 4, "title": format!("Keep \"{}\" running {when}?", program.name.as_str()), "widgets": widgets })
+            let title = if revision {
+                format!("Save the changes to \"{}\"? It runs {when}.", program.name.as_str())
+            } else {
+                format!("Keep \"{}\" running {when}?", program.name.as_str())
+            };
+            json!({ "span": 4, "title": title, "widgets": widgets })
         }
         Some(e) => json!({ "span": 4, "title": "The test round failed", "widgets": [
-            { "type": "text", "text": e.chars().take(600).collect::<String>() }, approve_button(id, "Close", None),
+            { "type": "text", "text": e.chars().take(600).collect::<String>() }, approve_button(id, "Close", Verdict::Dismiss),
         ] }),
     };
-    cards.push(approval);
+    let mut cards = vec![approval];
+    if let Some(scene) = &report.scene {
+        // Its widgets do nothing yet: there's no program for a tap to come back to.
+        for card in bind(scene.clone(), None).cards().iter().take(6) {
+            cards.push(serde_json::to_value(card).unwrap_or_default());
+        }
+    }
     let scene = json!({ "title": format!("Test round: {}", program.name.as_str()), "keep": "session", "cards": cards });
     let scene = Scene::parse(&scene.to_string()).or_else(|e| {
         log::warn!("live preview scene: {e}");
-        let approval = json!({ "span": 4, "title": format!("Keep \"{}\" running?", program.name.as_str()), "widgets": approve_buttons(id) });
+        let approval = json!({ "span": 4, "title": format!("Keep \"{}\" running?", program.name.as_str()), "widgets": approve_buttons(id, revision) });
         let fallback = json!({ "title": "Test round", "keep": "session", "cards": [approval] });
         Scene::parse(&fallback.to_string())
     });
@@ -765,7 +779,7 @@ pub fn preview_shown() -> Option<Scene> {
 pub fn dismiss_preview() {
     let id = PENDING.lock().expect("pending lock").as_ref().map(|p| p.id);
     if let Some(id) = id {
-        send(Job::Approve { id, placement: None }).ok();
+        send(Job::Approve { id, verdict: Verdict::Dismiss }).ok();
     }
 }
 
@@ -776,8 +790,8 @@ pub fn answer(action: &ToolAction, value: Option<Value>) -> bool {
         return false;
     }
     match Tap::parse(action) {
-        Some(Tap::Approve { id, placement }) => {
-            send(Job::Approve { id, placement }).ok();
+        Some(Tap::Approve { id, verdict }) => {
+            send(Job::Approve { id, verdict }).ok();
         }
         Some(Tap::Preview) => {
             UiHandle.send(UiEvent::Line { speaker: Speaker::Notice, text: "Buttons work once the program is approved.".into() });
@@ -804,7 +818,7 @@ pub fn answer(action: &ToolAction, value: Option<Value>) -> bool {
     true
 }
 
-fn approve_now(id: u32, placement: Option<Placement>) {
+fn approve_now(id: u32, verdict: Verdict) {
     let pending = {
         let mut slot = PENDING.lock().expect("pending lock");
         if slot.as_ref().is_none_or(|p| p.id != id) {
@@ -814,18 +828,20 @@ fn approve_now(id: u32, placement: Option<Placement>) {
     };
     UiHandle.send(UiEvent::EndTestRound);
     FINISHED.store(true, Ordering::Release);
-    let Some(placement) = placement else {
-        crate::agent::send(crate::agent::Request::Note("The user dismissed the test round.".into()));
-        return;
+    let keep = match verdict {
+        Verdict::Dismiss => {
+            crate::agent::send(crate::agent::Request::Note("The user dismissed the test round.".into()));
+            return;
+        }
+        Verdict::Home => Keep::AsHome,
+        Verdict::Save => Keep::InPlace,
     };
-    let saved = save_new(pending, placement);
-    // "Make it the home screen": the page the home screen opens on.
-    let place = if placement == Placement::Home { Place::FirstPage } else { Place::Card };
-    let place = format!("as {}", place.text());
+    let saved = save_new(pending, keep);
     // The owner reads one line; the assistant is told what happened.
     let (shown, note) = match &saved {
-        Ok(program) => {
+        Ok((program, place)) => {
             let every = schedule_text(&program.schedule, program.on_wake);
+            let place = format!("as {}", place.text());
             (
                 format!("Saved \"{}\": runs {every}, {place}.", program.name.as_str()),
                 format!("The user approved the live program \"{}\": it now runs {every}, {place}.", program.name.as_str()),
@@ -835,16 +851,29 @@ fn approve_now(id: u32, placement: Option<Placement>) {
     };
     UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: shown });
     crate::agent::send(crate::agent::Request::Note(note));
-    if let Ok(program) = saved {
+    if let Ok((program, _)) = saved {
         UiHandle.send(UiEvent::ShowLive { id: program.id.as_str().to_owned() });
         run_program(&program.id, Trigger::Start, false, None);
     }
 }
 
-fn save_new(pending: Pending, placement: Placement) -> Result<Program> {
+/// Where an approved draft goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Keep {
+    /// The page the home screen opens on.
+    AsHome,
+    /// Where the saved program of its name is (as the home screen if there's none after all).
+    InPlace,
+}
+
+/// Saves the approved draft and starts it; the program and where it now is.
+fn save_new(pending: Pending, keep: Keep) -> Result<(Program, Place)> {
     let mut programs = PROGRAMS.lock().expect("live lock");
     // The same name replaces the program (a revision); otherwise a new id.
     let existing = programs.iter().position(|e| e.program.name == pending.draft.name);
+    // A revision saved in place stays where it was, in the order too.
+    let in_place = existing.filter(|_| keep == Keep::InPlace);
+    let placement = in_place.map_or(Placement::Home, |i| programs[i].program.placement);
     if existing.is_none() && programs.len() >= MAX_PROGRAMS {
         bail!("at most {MAX_PROGRAMS} live programs; delete one first");
     }
@@ -867,22 +896,28 @@ fn save_new(pending: Pending, placement: Placement) -> Result<Program> {
         log::warn!("live {}: writing its store: {e}", id.as_str());
     }
     let entry = Entry::new(program.clone(), Duration::ZERO);
-    match existing {
-        Some(i) => {
-            UiHandle.send(UiEvent::ClearLive { id: id.as_str().to_owned() });
-            programs.remove(i);
+    if existing.is_some() {
+        UiHandle.send(UiEvent::ClearLive { id: id.as_str().to_owned() });
+    }
+    let at = match (in_place, existing) {
+        (Some(i), _) => {
+            programs[i] = entry;
+            i
         }
-        None => {}
-    }
-    // The newest home page comes first; a card's place in the order doesn't show.
-    match placement {
-        Placement::Home => programs.insert(0, entry),
-        Placement::Card => programs.push(entry),
-    }
+        // "Make it the home screen": the newest home page comes first.
+        (None, existing) => {
+            if let Some(i) = existing {
+                programs.remove(i);
+            }
+            programs.insert(0, entry);
+            0
+        }
+    };
+    let place = place_of(&programs, at);
     save_order(&programs);
     drop(programs);
     refresh();
-    Ok(program)
+    Ok((program, place))
 }
 
 /// A program as listed to the owner and the assistant.
@@ -1103,9 +1138,9 @@ pub fn log_tail(query: &str, lines: usize) -> Result<String> {
 
 /// Answers the test round on screen, if any (the dev console's `/approve`, for testing).
 #[cfg(feature = "dev-console")]
-pub fn approve_pending(placement: Option<Placement>) -> bool {
+pub fn approve_pending(verdict: Verdict) -> bool {
     let id = PENDING.lock().expect("pending lock").as_ref().map(|p| p.id);
-    id.is_some_and(|id| send(Job::Approve { id, placement }).is_ok())
+    id.is_some_and(|id| send(Job::Approve { id, verdict }).is_ok())
 }
 
 fn capitalized(text: &str) -> String {

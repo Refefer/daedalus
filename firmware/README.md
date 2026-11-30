@@ -156,7 +156,7 @@ speak the text for its own microphone to hear, which tests recordings and the no
   apart and cached for 10 minutes. Off under Settings → Web pages.
 - **Live programs:** "Computer, keep today's calendar on the screen" — the assistant writes a
   small JavaScript program with you, runs it once as a test round on the screen (asking before it
-  uses each tool), and a tap on **Make it the home screen** or **Add it to home as a card** keeps it running
+  uses each tool), and a tap on **Make it the home screen** (or **Save Changes**, for a change to a saved program) keeps it running
   on its schedule: every so many minutes or at times of day, and when the screen wakes if it asked. Programs
   made the home screen are pages you swipe between; Live programs on the browse screen (or "show the headlines", "make the
   weather my home screen") picks which is shown, which comes first and which are cards instead. Its
@@ -168,7 +168,8 @@ speak the text for its own microphone to hear, which tests recordings and the no
 - **Quick checks** (Settings → Assistant → Quick checks: a language model, else the chat model):
   quick yes/no checks and structured answers (the follow-up check, page screening). List the
   chat's server model a second time with its own request fields (its thinking off, say) to make
-  them fast.
+  them fast. A model that reasons first still works (each check leaves room for its reasoning),
+  only slower.
   The follow-up check gives up after 5 s (and answers); the others wait like any request. Cases
   and a runner for these checks are in `tools/evals`.
 - **Lists:** "Computer, add milk and eggs to my groceries list", "I got the eggs", "what's on my

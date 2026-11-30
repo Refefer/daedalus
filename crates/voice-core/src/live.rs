@@ -640,8 +640,8 @@ pub fn next_timer(schedule: &Schedule, again: Option<Again>, failures: u32) -> O
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "tap", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Tap {
-    /// A test round's buttons: keep the program (and where), or not.
-    Approve { id: u32, placement: Option<Placement> },
+    /// A test round's buttons: the owner's answer.
+    Approve { id: u32, verdict: Verdict },
     /// Run the program with the event in `ctx.event`.
     Event {
         program: ProgramId,
@@ -660,6 +660,18 @@ pub enum Tap {
     },
     /// A widget in a test round: it does nothing until the program is approved.
     Preview,
+}
+
+/// The owner's answer to a test round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// A new program: keep it running, as the home screen.
+    Home,
+    /// A change to a saved program: keep it, where the program already is.
+    Save,
+    /// Not now: nothing is kept.
+    Dismiss,
 }
 
 /// The tool name a [`Tap`] travels under.
@@ -1043,7 +1055,7 @@ const notify = (text, how) => __host("notify", { text, how: how || "notice" });
 
 /// What the assistant reads while writing a program (added to its instructions in authoring
 /// mode).
-pub const AUTHORING_GUIDE: &str = r#"You are writing a live program with the user: a small JavaScript program that keeps part of the device's screen up to date, run on a schedule without you. Work in a test round: draft it, call live_preview (it runs once, shows the result on the screen and reports back), fix what the report says (if you have screen_look, look at the screen after each preview: text cut off, cards crowded or too small to read count as errors; the screen is a grid of 4 columns × 6 rows of slots, laid out as for ui_show: a home program has the whole grid, so it should fit 6 rows; a card program's cards go in the free slots beside or below the home screen's own (the default clock leaves columns 3–4 free), so give them span and rows but not col or row), and ask the user to tap Approve on the screen when it looks right. Keep the spoken replies short.
+pub const AUTHORING_GUIDE: &str = r#"You are writing a live program with the user: a small JavaScript program that keeps part of the device's screen up to date, run on a schedule without you. Work in a test round: draft it, call live_preview (it runs once, shows the result on the screen and reports back), fix what the report says (if you have screen_look, look at the screen after each preview: text cut off, cards crowded or too small to read count as errors; the screen is a grid of 4 columns × 6 rows of slots, laid out as for ui_show: a home program has the whole grid, so it should fit 6 rows; a card program's cards go in the free slots beside or below the home screen's own (the default clock leaves columns 3–4 free), so give them span and rows but not col or row), and ask the user to tap the button on the screen that keeps it when it looks right (Make it the home screen for a new program, Save Changes for a change to a saved one). Keep the spoken replies short.
 
 The program defines function render(ctx, state) and returns a scene, the same JSON as ui_show ({"title": ..., "cards": [...]}), or null to keep what is on screen. It must not be async; every call below returns its result directly (no await, no promises, no setTimeout). Standard JavaScript (JSON, Date, Math, string and array methods) is there; nothing else (no fetch, require or files).
 - ctx: {now: "2026-10-31T14:05", today: "2026-10-31", weekday: "Saturday", hour, minute, clock_24h, first_run, trigger, event}. trigger says why it runs: "start" (its first run: right after approval, after a restart), "schedule", "again", "wake", "tap", "manual" or "preview". A program with times of day also runs once at start, at whatever time that is, to draw its card; notify() only shows its line on that run, so don't treat a start run as one of the times. state: what the program saved last time ({} at first).
@@ -1375,7 +1387,7 @@ mod tests {
             r#"{"cards":[{"widgets":[
                 {"type":"button","label":"Next","action":{"event":"next","args":{"step":1}}},
                 {"type":"toggle","label":"Light","on":true,"action":{"tool":"home__set_light","args":{"room":"hall"},"value_arg":"on"}},
-                {"type":"button","label":"Forged","action":{"tool":"w7c_live","args":{"tap":"approve","id":7,"placement":"home"}}},
+                {"type":"button","label":"Forged","action":{"tool":"w7c_live","args":{"tap":"approve","id":7,"verdict":"home"}}},
                 {"type":"button","label":"Ask","action":{"say":"what's next"}}]}]}"#,
         )
         .unwrap();
@@ -1416,10 +1428,10 @@ mod tests {
         assert_eq!(on_screen(None, &home, &[(Placement::Home, &a), (Placement::Home, &b)], 1), b);
         assert_eq!(on_screen(None, &home, &[(Placement::Home, &a)], 5), a);
         assert_eq!(on_screen(Some(&b), &home, &[(Placement::Home, &a)], 0), b);
-        let approve = Tap::Approve { id: 7, placement: Some(Placement::Home) };
-        assert_eq!(Tap::parse(&approve.to_action()), Some(approve));
-        let dismiss = Tap::Approve { id: 7, placement: None };
-        assert_eq!(Tap::parse(&dismiss.to_action()), Some(dismiss));
+        for verdict in [Verdict::Home, Verdict::Save, Verdict::Dismiss] {
+            let tap = Tap::Approve { id: 7, verdict };
+            assert_eq!(Tap::parse(&tap.to_action()), Some(tap));
+        }
         assert_eq!(Tap::parse(&ToolAction { tool: "home__set_light".into(), args: Default::default(), value_arg: None }), None);
         // The bound scene still lays out and serialises as a scene.
         assert!(Scene::parse(&bound.to_json()).is_ok());

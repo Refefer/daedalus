@@ -240,10 +240,13 @@ pub fn completion_text(body: &str) -> Result<String, String> {
     if let Some(error) = value.get("error") {
         return Err(format!("the server answered with an error: {error}"));
     }
-    let content = value
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "the answer has no message".to_string())?;
+    let content = value.pointer("/choices/0/message/content").and_then(Value::as_str).ok_or_else(|| {
+        if value.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length") {
+            "the answer was cut off at its token limit before any text (the model's reasoning used it up)".to_string()
+        } else {
+            "the answer has no message".to_string()
+        }
+    })?;
     let mut think = crate::text::ThinkFilter::default();
     let mut text = think.push(content);
     text.push_str(&think.finish());
@@ -537,6 +540,8 @@ mod tests {
         assert_eq!(completion_text(answer).unwrap(), "{\"a\":1}");
         assert!(completion_text(r#"{"error":{"message":"overloaded"}}"#).unwrap_err().contains("overloaded"));
         assert!(completion_text("<html>").is_err());
+        let cut = r#"{"choices":[{"message":{"content":null,"reasoning":"The"},"finish_reason":"length"}]}"#;
+        assert!(completion_text(cut).unwrap_err().contains("token limit"));
     }
 
     #[test]

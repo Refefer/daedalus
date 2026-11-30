@@ -44,8 +44,8 @@ for path in files:
     bad, times = 0, []
     for raw in cases:
         case = json.loads(raw)
-        body = {"model": model, "messages": [{"role": "user", "content": case["prompt"]}], "max_tokens": 3,
-                "temperature": 0}
+        body = {"model": model, "messages": [{"role": "user", "content": case["prompt"]}], "max_tokens": 4096,
+                "temperature": 0}  # as the device: room for a model that reasons first
         merge(merge(body, extra), check_params)
         headers = {"Content-Type": "application/json"}
         if get("LLM_API_KEY"):

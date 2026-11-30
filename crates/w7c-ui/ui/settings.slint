@@ -535,134 +535,145 @@ export component SettingsScreen inherits Rectangle {
                     }
                 }
 
-                if SettingsModel.section == 5: VerticalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Group {
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text {
-                                text: "Serve the web page";
-                                font-size: 18px;
-                                color: Theme.text;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-
-                            Switch {
-                                on: SettingsModel.web-enabled;
-                                toggled(on) => {
-                                    SettingsModel.web-enabled = on;
-                                    SettingsModel.web-enabled-changed(on);
-                                }
-                            }
-                        }
-
-                        Text {
-                            text: SettingsModel.web-status;
-                            font-size: 14px;
-                            color: Theme.text-dim;
-                            wrap: word-wrap;
-                        }
-
-                        if SettingsModel.web-enabled: HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                alignment: center;
+                // Taller than the screen with both codes shown, so it scrolls.
+                if SettingsModel.section == 5: Flickable {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.width;
+                    // Wrapped lines aren't in the preferred height: room for two.
+                    content-height: web-rows.preferred-height + 40px;
+                    mouse-drag-pan-enabled: true;
+                    web-rows := VerticalLayout {
+                        x: 0;
+                        width: parent.content-width;
+                        spacing: 12px;
+                        alignment: start;
+                        Group {
+                            HorizontalLayout {
+                                spacing: 12px;
                                 Text {
-                                    text: "Let agents read notes (MCP)";
+                                    text: "Serve the web page";
                                     font-size: 18px;
                                     color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
                                 }
 
-                                Text {
-                                    text: "Notes, transcripts, lists, reminders and saved views, to read only, at /mcp on the address below.";
-                                    font-size: 14px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
+                                Switch {
+                                    on: SettingsModel.web-enabled;
+                                    toggled(on) => {
+                                        SettingsModel.web-enabled = on;
+                                        SettingsModel.web-enabled-changed(on);
+                                    }
                                 }
                             }
 
-                            Switch {
-                                on: SettingsModel.web-mcp;
-                                toggled(on) => {
-                                    SettingsModel.web-mcp = on;
-                                    SettingsModel.web-mcp-changed(on);
-                                }
+                            Text {
+                                text: SettingsModel.web-status;
+                                font-size: 14px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
                             }
-                        }
-                    }
 
-                    if SettingsModel.web-serving: Group {
-                        HorizontalLayout {
-                            spacing: 16px;
-                            if SettingsModel.web-revealed: Rectangle {
-                                background: #ffffff;
-                                border-radius: 12px;
-                                width: web-qr-image.width + 24px;
-                                height: web-qr-image.height + 24px;
-                                web-qr-image := Image {
-                                    source: SettingsModel.web-qr;
-                                    image-rendering: pixelated;
-                                }
-                            }
-                            VerticalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                horizontal-stretch: 1;
-                                for row in [
-                                    { text: "Address", detail: SettingsModel.web-url + "  or  " + SettingsModel.web-ip-url },
-                                    { text: "Access code", detail: SettingsModel.web-revealed ? SettingsModel.web-token : "Hidden" },
-                                    { text: "Agents' access code (MCP)", detail: SettingsModel.web-mcp-token == "" ? "Off" : SettingsModel.web-revealed ? SettingsModel.web-mcp-token : "Hidden" },
-                                    { text: "Certificate fingerprint", detail: SettingsModel.web-fingerprint },
-                                ]: VerticalLayout {
+                            if SettingsModel.web-enabled: HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
                                     Text {
-                                        text: row.text;
-                                        font-size: 14px;
-                                        color: Theme.text-dim;
+                                        text: "Let agents read notes (MCP)";
+                                        font-size: 18px;
+                                        color: Theme.text;
                                     }
 
                                     Text {
-                                        text: row.detail;
-                                        font-size: 18px;
-                                        color: Theme.text;
+                                        text: "Notes, transcripts, lists, reminders and saved views, to read only, at /mcp on the address below.";
+                                        font-size: 14px;
+                                        color: Theme.text-dim;
                                         wrap: word-wrap;
                                     }
                                 }
 
-                                Text {
-                                    text: SettingsModel.web-revealed ? "Scan to open the page signed in. The browser warns about the certificate once." : "Show the access code to sign in a browser.";
-                                    font-size: 14px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
+                                Switch {
+                                    on: SettingsModel.web-mcp;
+                                    toggled(on) => {
+                                        SettingsModel.web-mcp = on;
+                                        SettingsModel.web-mcp-changed(on);
+                                    }
+                                }
+                            }
+                        }
+
+                        if SettingsModel.web-serving: Group {
+                            HorizontalLayout {
+                                spacing: 16px;
+                                if SettingsModel.web-revealed: Rectangle {
+                                    background: #ffffff;
+                                    border-radius: 12px;
+                                    width: web-qr-image.width + 24px;
+                                    height: web-qr-image.height + 24px;
+                                    web-qr-image := Image {
+                                        source: SettingsModel.web-qr;
+                                        image-rendering: pixelated;
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    horizontal-stretch: 1;
+                                    for row in [
+                                        { text: "Address", detail: SettingsModel.web-url + "\n" + SettingsModel.web-ip-url },
+                                        { text: "Access code", detail: SettingsModel.web-revealed ? SettingsModel.web-token : "Hidden" },
+                                        { text: "Agents' access code (MCP)", detail: SettingsModel.web-mcp-token == "" ? "Off" : SettingsModel.web-revealed ? SettingsModel.web-mcp-token : "Hidden" },
+                                        { text: "Certificate fingerprint", detail: SettingsModel.web-fingerprint },
+                                    ]: VerticalLayout {
+                                        Text {
+                                            text: row.text;
+                                            font-size: 14px;
+                                            color: Theme.text-dim;
+                                        }
+
+                                        Text {
+                                            text: row.detail;
+                                            font-size: 18px;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: SettingsModel.web-revealed ? "Scan to open the page signed in. Expect one certificate warning." : "Show the access code to sign in a browser.";
+                                font-size: 14px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+                                Button {
+                                    text: SettingsModel.web-revealed ? "Hide" : "Show codes";
+                                    primary: false;
+                                    clicked => {
+                                        SettingsModel.web-revealed = !SettingsModel.web-revealed;
+                                    }
                                 }
 
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    alignment: start;
-                                    Button {
-                                        text: SettingsModel.web-revealed ? "Hide" : "Show codes";
-                                        primary: false;
-                                        clicked => {
-                                            SettingsModel.web-revealed = !SettingsModel.web-revealed;
-                                        }
+                                Button {
+                                    text: "New code";
+                                    primary: false;
+                                    clicked => {
+                                        SettingsModel.web-new-token();
                                     }
+                                }
 
-                                    Button {
-                                        text: "New code";
-                                        primary: false;
-                                        clicked => {
-                                            SettingsModel.web-new-token();
-                                        }
-                                    }
-
-                                    if SettingsModel.web-mcp-token != "": Button {
-                                        text: "New agents' code";
-                                        primary: false;
-                                        clicked => {
-                                            SettingsModel.web-new-mcp-token();
-                                        }
+                                if SettingsModel.web-mcp-token != "": Button {
+                                    text: "New agents' code";
+                                    primary: false;
+                                    clicked => {
+                                        SettingsModel.web-new-mcp-token();
                                     }
                                 }
                             }
