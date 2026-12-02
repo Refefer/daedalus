@@ -620,7 +620,7 @@ bounded!(
 
 pub mod models;
 pub use models::{
-    Fingerprint, LanguageModel, LanguageModels, Name, Named, PinnedCertificate, Provider, Providers, RequestOptions, Resolved,
+    ContextWindow, Fingerprint, LanguageModel, LanguageModels, Name, Named, PinnedCertificate, Provider, Providers, RequestOptions, Resolved,
     SpeechToTextModel, SpeechToTextModels, TextToSpeechModel, TextToSpeechModels,
 };
 

@@ -13,6 +13,13 @@ assistant calls `live_start` and enters authoring mode: its instructions gain th
 (`voice_core::live::AUTHORING_GUIDE`, also returned by `live_start` itself), it may take more
 tool rounds, and follow-ups aren't capped while you work on it together (each is still checked,
 so room talk doesn't get answered). Authoring ends when the test round is approved or dismissed.
+
+From the first test round until it is answered, the saved programs are set aside: they are off the
+screen and don't run on their schedules, so the work has the device's memory and network to itself.
+They come back as they were when the round is approved or dismissed (or after five minutes with
+nothing happening), and those that came due meanwhile run then. A test round that fails, or whose
+script is the same as the saved program's, says so in its report, and nothing can be kept from a
+failed one.
 It may look at the data first (call the tool, read the page), then drafts the program and calls
 `live_preview`:
 
@@ -105,7 +112,9 @@ Each program is in one of three places (`voice_core::live::Place`):
 
 **Live programs** on the browse screen (the top bar's list button) lists the programs, each
 with **Show** (turn the home screen to it), **Make it a page** / **Make it a card**, **Make it
-first**, **Run now**, **Pause** / **Resume** and **Delete**. By voice: "show the headlines"
+first**, **Run now**, **Pause** / **Resume** and **Delete**, and beside its name an up and a down
+arrow that move it one place in the list. The list's order is the order of the home screen's
+pages, and of the programs' cards on the last page, so the arrows rearrange the home screen. By voice: "show the headlines"
 (`live_show`, which turns the home screen to it; a view the assistant showed stays open behind,
 a tap on the top bar's Home button away), "make the weather my home screen", "make the calendar a card" (`live_place` with
 `first_page`, `page` or `card`). The pages' order is kept on the card (`live-order.txt`).

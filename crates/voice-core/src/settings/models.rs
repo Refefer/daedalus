@@ -206,6 +206,39 @@ pub struct LanguageModel {
     /// answers with: for the cost shown with the tokens used. Unset: no cost is shown.
     pub price_in: Option<Price>,
     pub price_out: Option<Price>,
+    /// How many tokens the model takes in one request, its answer included. Unset: no limit is
+    /// assumed, so nothing is ever cut into parts to fit.
+    pub context_window: Option<ContextWindow>,
+}
+
+/// A model's context window in tokens (stored as a whole number), at least enough for a prompt
+/// and an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct ContextWindow(u32);
+
+impl ContextWindow {
+    pub const MIN: u32 = 2048;
+
+    pub fn tokens(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for ContextWindow {
+    type Error = Invalid;
+    fn try_from(value: u64) -> Result<Self, Invalid> {
+        match u32::try_from(value) {
+            Ok(tokens) if tokens >= Self::MIN => Ok(Self(tokens)),
+            _ => Err(Invalid(format!("a context window must be {} tokens or more", Self::MIN))),
+        }
+    }
+}
+
+impl From<ContextWindow> for u64 {
+    fn from(value: ContextWindow) -> u64 {
+        value.0.into()
+    }
 }
 
 impl LanguageModel {
@@ -271,6 +304,8 @@ struct RawLanguageModel {
     price_in: Option<Price>,
     #[serde(default)]
     price_out: Option<Price>,
+    #[serde(default)]
+    context_window: Option<ContextWindow>,
 }
 
 impl From<RawLanguageModel> for LanguageModel {
@@ -289,6 +324,7 @@ impl From<RawLanguageModel> for LanguageModel {
             },
             price_in: r.price_in,
             price_out: r.price_out,
+            context_window: r.context_window,
         }
     }
 }
@@ -308,6 +344,7 @@ impl From<LanguageModel> for RawLanguageModel {
             extra_params: o.extra_params,
             price_in: m.price_in,
             price_out: m.price_out,
+            context_window: m.context_window,
         }
     }
 }

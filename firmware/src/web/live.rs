@@ -19,6 +19,7 @@ fn programs() -> Value {
         .into_iter()
         .map(|p| {
             let log = crate::live::log_tail(&p.id, 12).unwrap_or_default();
+            let script = crate::live::draft_of(&p.id).ok().map(|(draft, _)| draft.script.as_str().to_owned());
             json!({
                 "id": p.id,
                 "name": p.name,
@@ -36,7 +37,9 @@ fn programs() -> Value {
                 "needs_permission": p.needs_permission,
                 "tools": p.tools,
                 "hosts": p.hosts,
+                "usage": p.usage.map(|u| json!({ "today": crate::usage::spent_json(&u.today), "kept": crate::usage::spent_json(&u.kept) })),
                 "log": log,
+                "script": script,
             })
         })
         .collect();

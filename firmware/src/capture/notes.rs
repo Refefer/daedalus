@@ -9,11 +9,13 @@
 //!   topic and only ever grow (`voice_core::notes`), as soon as a few lines are new (or one has
 //!   waited `notes_every_s`), never while the last update is still fresh. A slow model never holds
 //!   up the transcript. When the session ends, it writes the notes again from the whole
-//!   transcript, with a title and the conversation's to-dos (owners and due dates when said).
+//!   transcript, with a title and the conversation's to-dos (owners and due dates when said):
+//!   in one request, unless the language model's context window (a setting) is too small for
+//!   it; then in parts, which one more request sets against each other ([`final_notes`]).
 //!
 //! The notes are saved whole at each update as `notes.json` and `notes.md`, and shown on the
-//! notes screen. The finished notes' to-dos go on the To-do list by themselves ([`Writer::finish`]),
-//! each knowing the notes it's from; unticking one in the notes or taking it off the list is
+//! notes screen. A finished session's to-dos stay in its notes until the user ticks one there, which
+//! puts it on the To-do list knowing the notes it's from; unticking it or taking it off the list is
 //! remembered in the notes ([`track`], [`dismissed`]), and the screen can ask what was said around
 //! a to-do or a decision ([`context`]).
 
@@ -29,8 +31,8 @@ use voice_core::capture::{RecordingMeta, Segment};
 use voice_core::chat::{build_request, build_request_once};
 use voice_core::lists::{FromNotes, NewItem};
 use voice_core::notes::{
-    ActionItem, FinalNotes, Noted, Notes, Query, Tracking, Update, combine_messages, excerpt, final_messages, parse_at,
-    parse_combined, split_transcript, timestamp, transcript_line,
+    ActionItem, FinalNotes, Noted, Notes, Query, Reconciled, Tracking, Update, excerpt, final_messages, parse_at, part_bytes,
+    reconcile_messages, split_transcript, timestamp, transcript_line,
 };
 use voice_core::reminders::LocalDate;
 use voice_core::settings::{Correction, Corrections};
@@ -55,9 +57,6 @@ const RETRY_AFTER: Duration = Duration::from_secs(15);
 const ENOUGH_LINES: usize = 3;
 /// ...once this long has passed since the last one ended.
 const MIN_GAP: Duration = Duration::from_secs(20);
-/// The most transcript sent at once for the final notes (about 12k tokens); a longer one goes in
-/// parts.
-const FINAL_PART_BYTES: usize = 48 * 1024;
 /// The longest final notes answer read.
 const FINAL_ANSWER_MAX: usize = 96 * 1024;
 /// The list to-dos from notes go to (found loosely: "todo", "To-dos"; made if missing).
@@ -798,10 +797,9 @@ impl Writer {
     /// transcript (or, if that fails, the live notes with the last lines added).
     fn finish(self, id: &RecordingId, mut notes: Notes, pending: &[String]) {
         let had_lines = with_live(|l| l.lines > 0).unwrap_or(false);
-        let mut listed = Ok(0);
         if had_lines {
             change_live(&self.meta.id, |l| l.phase = Phase::Writing);
-            match self.final_notes(id) {
+            match final_notes(&self.meta.id, id, self.meta.started.as_deref()) {
                 Ok(written) => notes = written,
                 Err(e) => {
                     log::warn!("notes {}: final notes from the transcript failed ({e:#}); finishing the live notes", self.meta.id);
@@ -809,14 +807,6 @@ impl Writer {
                 }
             }
             let title = self.title(&notes);
-            // Its to-dos go on the To-do list, to be taken off there or unticked in the notes.
-            let entries = todo_entries(&self.meta.id, &title, self.meta.started.as_deref(), &notes, |_, a| a.tracking == Tracking::Untracked);
-            listed = put_on_list(&entries);
-            if listed.is_ok() {
-                for (todo, _) in &entries {
-                    notes.set_tracking(*todo, Tracking::Listed);
-                }
-            }
             {
                 let _saved = SAVED.lock().expect("saved notes lock");
                 save_notes(id, &notes, &title, self.meta.started.as_deref());
@@ -847,13 +837,8 @@ impl Writer {
                 notes,
             })));
         }
-        let line = match (had_lines, listed) {
-            (false, _) => "Nothing was said, so there are no notes.".to_owned(),
-            (true, Ok(0)) => "The final notes are ready.".to_owned(),
-            (true, Ok(1)) => "The final notes are ready, and their to-do is on your To-do list.".to_owned(),
-            (true, Ok(n)) => format!("The final notes are ready, and their {n} to-dos are on your To-do list."),
-            (true, Err(e)) => format!("The final notes are ready. Their to-dos aren't on your To-do list: {e}."),
-        };
+        // Its to-dos stay in the notes: the user ticks the ones they want on the To-do list.
+        let line = if had_lines { "The final notes are ready." } else { "Nothing was said, so there are no notes." }.to_owned();
         UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line });
         log::info!("notes {}: done (stack left {} B)", self.meta.id, crate::task::stack_left());
         #[cfg(feature = "dev-console")]
@@ -861,62 +846,156 @@ impl Writer {
         // SAFETY: plain query of the running task, which is about to end.
         crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
     }
+}
 
-    /// The notes written from the whole transcript: in parts when it's long (each told the
-    /// topics found before it), then combined.
-    fn final_notes(&self, id: &RecordingId) -> anyhow::Result<Notes> {
-        let api = api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
-        let started = Instant::now();
-        let fixes = corrections(&self.meta.id);
-        let transcript = {
-            let _transcript = TRANSCRIPT.lock().expect("transcript lock");
-            std::fs::read_to_string(path(id, RecordingFile::Transcript))?
-        };
-        let transcript: String = transcript.lines().map(|line| format!("{}\n", fixes.apply(line))).collect();
-        let date = self.meta.started.as_deref().and_then(|s| s.get(..10)).and_then(LocalDate::parse);
-        let words = vocabulary(&fixes);
-        let parts = split_transcript(&transcript, FINAL_PART_BYTES);
-        let mut written: Vec<FinalNotes> = Vec::new();
-        for (i, part) in parts.iter().enumerate() {
-            let earlier: Vec<String> = written.iter().flat_map(|w| w.topics.iter().map(|t| t.title.clone())).collect();
-            let earlier: Vec<&str> = earlier.iter().map(String::as_str).collect();
-            let messages = final_messages(part, (i + 1, parts.len()), &earlier, date, &words);
-            let answer = api.chat_text(&build_request(api.model_id(), &messages, &[], api.options()), FINAL_ANSWER_MAX)?;
-            written.push(FinalNotes::parse(&answer, part).map_err(|e| anyhow::anyhow!("part {} of {}: {e}", i + 1, parts.len()))?);
-        }
-        let combined = if written.len() > 1 {
-            let summaries: Vec<String> = written.iter().filter_map(|w| w.summary.clone()).collect();
-            let topics: Vec<&str> = written.iter().flat_map(|w| w.topics.iter().map(|t| t.title.as_str())).collect();
-            let request = build_request(api.model_id(), &combine_messages(&summaries, &topics, date), &[], api.options());
-            // Without it, the first part's title and summary stand.
-            match api.chat_text(&request, FINAL_ANSWER_MAX).map(|answer| parse_combined(&answer)) {
-                Ok(Ok(combined)) => Some(combined),
-                Ok(Err(e)) => {
-                    log::warn!("notes {}: the combined summary didn't parse: {e}", self.meta.id);
-                    None
-                }
-                Err(e) => {
-                    log::warn!("notes {}: combining the parts failed: {e:#}", self.meta.id);
-                    None
+/// Session `session`'s notes written from its whole transcript. In one request when the model
+/// has no stated context window or the transcript and the answer fit it; else in parts (each told
+/// the topics found before it, and no more of the others), after which one more request gives
+/// the whole conversation's title and summary and says which of the parts' decisions, to-dos and
+/// open questions the rest of the conversation overtook.
+fn final_notes(session: &str, id: &RecordingId, started: Option<&str>) -> anyhow::Result<Notes> {
+    let api = api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
+    let began = Instant::now();
+    let fixes = corrections(session);
+    let transcript = {
+        let _transcript = TRANSCRIPT.lock().expect("transcript lock");
+        std::fs::read_to_string(path(id, RecordingFile::Transcript))?
+    };
+    let transcript: String = transcript.lines().map(|line| format!("{}\n", fixes.apply(line))).collect();
+    let date = started.and_then(|s| s.get(..10)).and_then(LocalDate::parse);
+    let words = vocabulary(&fixes);
+    let limit = part_bytes(api.context_window(), api.options().max_tokens.map(|n| n.get()));
+    let parts = split_transcript(&transcript, limit);
+    let mut written: Vec<FinalNotes> = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let earlier: Vec<String> = written.iter().flat_map(|w| w.topics.iter().map(|t| t.title.clone())).collect();
+        let earlier: Vec<&str> = earlier.iter().map(String::as_str).collect();
+        let messages = final_messages(part, (i + 1, parts.len()), &earlier, date, &words);
+        let answer = api.chat_text(&build_request(api.model_id(), &messages, &[], api.options()), FINAL_ANSWER_MAX)?;
+        written.push(FinalNotes::parse(&answer, part).map_err(|e| anyhow::anyhow!("part {} of {}: {e}", i + 1, parts.len()))?);
+    }
+    let summaries: Vec<String> = written.iter().filter_map(|w| w.summary.clone()).collect();
+    let mut notes = Notes::from_final(written);
+    let mut settled = None;
+    if parts.len() > 1 {
+        // Without it, the parts stand as they were noted, under the first part's title and summary.
+        let request = build_request(api.model_id(), &reconcile_messages(&notes, &summaries, date), &[], api.options());
+        match api.chat_text(&request, FINAL_ANSWER_MAX).map(|answer| Reconciled::parse(&answer)) {
+            Ok(Ok(reconciled)) => {
+                settled = notes.reconcile(reconciled);
+                if settled.is_none() {
+                    log::warn!("notes {session}: setting the parts against each other would drop most of them; all are kept");
                 }
             }
-        } else {
-            None
+            Ok(Err(e)) => log::warn!("notes {session}: setting the parts against each other didn't parse: {e}"),
+            Err(e) => log::warn!("notes {session}: setting the parts against each other failed: {e:#}"),
+        }
+    }
+    notes.correct(&fixes);
+    log::info!(
+        "notes {session}: final notes from {} lines ({} KB, {} parts, {} items overtaken) in {} ms: {} topics, {} to-dos, {} participants",
+        transcript.lines().count(),
+        transcript.len() / 1024,
+        parts.len(),
+        settled.unwrap_or(0),
+        began.elapsed().as_millis(),
+        notes.topics.len(),
+        notes.todos.len(),
+        notes.participants.len()
+    );
+    Ok(notes)
+}
+
+/// Writes a finished session's notes again from its transcript ([`final_notes`]), in place of
+/// the ones saved. Its to-dos keep what's known of them (on the To-do list, or taken off for
+/// good); those on the list follow the notes, and ones the notes no longer have come off it (new
+/// ones wait in the notes to be ticked, as always). If the notes can't be written or the list can't
+/// be changed, the saved notes and the list stay as they were. Says what changed.
+#[cfg(feature = "dev-console")]
+pub fn rewrite(session: &str) -> Result<String, String> {
+    if with_live(|l| l.id == session).unwrap_or(false) {
+        return Err("these notes are still being taken".into());
+    }
+    let id = RecordingId::parse(session).ok_or("there are no such notes")?;
+    let meta = super::read_meta(&id);
+    let started = meta.as_ref().and_then(|m| m.started.clone());
+    let mut notes = final_notes(session, &id, started.as_deref()).map_err(|e| format!("{e:#}"))?;
+    if notes.topics.is_empty() {
+        return Err("the model noted nothing".into());
+    }
+    let old = read_notes(&id);
+    let now = old.as_ref().map(|old| notes.carry_tracking(old)).unwrap_or_default();
+    // A name the model gave it follows the new notes; the user's own stays.
+    let named_by_model = meta.as_ref().is_some_and(|m| m.title.is_none() || m.title == old.as_ref().and_then(|o| o.title.clone()));
+    let own = meta.as_ref().and_then(|m| m.title.as_deref()).filter(|_| !named_by_model);
+    let title = title_for(own, &notes);
+    let off = crate::lists::change_for_notes(|lists| Ok(lists.renumber_from_notes(session, &now)))?;
+    {
+        let _saved = SAVED.lock().expect("saved notes lock");
+        save_notes(&id, &notes, &title, started.as_deref());
+    }
+    if named_by_model
+        && let Some(named) = &notes.title
+        && let Some(mut meta) = meta
+        && meta.title.as_ref() != Some(named)
+    {
+        meta.title = Some(named.clone());
+        if let Err(e) = super::write_meta(&meta) {
+            log::warn!("notes {session}: naming it: {e:#}");
+        }
+    }
+    show_saved(&id);
+    let count = |notes: &Notes| (notes.decisions().count(), notes.todo_items().len(), notes.open_questions().count());
+    let (decisions, todos, questions) = count(&notes);
+    let was = old.as_ref().map(count).map_or(String::new(), |(d, t, q)| format!(" (were {d}, {t}, {q})"));
+    Ok(format!(
+        "{} topics, {decisions} decisions, {todos} to-dos, {questions} open questions{was}; {off} to-dos off the list",
+        notes.topics.len()
+    ))
+}
+
+/// Development console (`/renote`): writes again the notes of session `which`, or with
+/// `over <KB>` of every finished session whose transcript is longer than that (the ones an
+/// earlier limit cut into parts), one after the other on a task of its own (the console's stack
+/// is too small even to list the sessions).
+#[cfg(feature = "dev-console")]
+pub fn rewrite_from_console(which: &str) {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    let over = match which.trim().strip_prefix("over ").map(|kb| kb.trim().parse::<u64>()) {
+        Some(Ok(kb)) => Some(kb),
+        Some(Err(_)) => return println!("renote: over how many KB?"),
+        None => None,
+    };
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return println!("renote: already writing notes again");
+    }
+    let which = which.trim().to_owned();
+    let spawned = crate::task::spawn(c"renote", Core::Core1, 2, crate::task::Stack::Psram(24 * 1024), move || {
+        crate::alloc::prefer_psram();
+        let sessions: Vec<String> = match over {
+            Some(kb) => saved()
+                .into_iter()
+                .filter(|(id, _)| std::fs::metadata(path(id, RecordingFile::Transcript)).is_ok_and(|m| m.len() > kb * 1024))
+                .map(|(id, _)| id.as_str().to_owned())
+                .collect(),
+            None => vec![which],
         };
-        let mut notes = Notes::from_final(written, combined);
-        notes.correct(&fixes);
-        log::info!(
-            "notes {}: final notes from {} lines ({} KB, {} parts) in {} ms: {} topics, {} to-dos, {} participants",
-            self.meta.id,
-            transcript.lines().count(),
-            transcript.len() / 1024,
-            parts.len(),
-            started.elapsed().as_millis(),
-            notes.topics.len(),
-            notes.todos.len(),
-            notes.participants.len()
-        );
-        Ok(notes)
+        log::info!("renote: {} sessions: {}", sessions.len(), sessions.join(", "));
+        for session in &sessions {
+            match rewrite(session) {
+                Ok(what) => log::info!("renote {session}: {what}"),
+                Err(e) => log::warn!("renote {session}: left as it was: {e}"),
+            }
+        }
+        log::info!("renote: done (stack left {} B)", crate::task::stack_left());
+        RUNNING.store(false, Ordering::Release);
+        // SAFETY: plain query of the running task, which is about to end.
+        crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
+    });
+    if let Err(e) = spawned {
+        RUNNING.store(false, Ordering::Release);
+        println!("renote: {e:#}");
     }
 }
 

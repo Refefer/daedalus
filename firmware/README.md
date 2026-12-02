@@ -84,7 +84,7 @@ on such a device; once the device has providers, its own settings win):
 | Variable | Makes |
 |---|---|
 | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_HEADERS`, `LLM_TIMEOUT_S` | provider `default`: OpenAI-compatible base URL with `/v1`, bearer key, extra headers (JSON object; one named there replaces the device's own, so `Authorization` replaces the key), timeout 5–300 s |
-| `LLM_MODEL`, `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_STOP` (`\|`-separated), `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` (JSON objects) | language model `chat` on it, used for chat. Whatever your model takes goes in the free fields, e.g. `{"reasoning_effort":"low","top_k":20}`; the device assumes nothing about thinking or effort |
+| `LLM_MODEL`, `LLM_CONTEXT_WINDOW` (tokens; unset: no limit), `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`, `LLM_STOP` (`\|`-separated), `LLM_CHAT_TEMPLATE_KWARGS`, `LLM_EXTRA_PARAMS` (JSON objects) | language model `chat` on it, used for chat. Whatever your model takes goes in the free fields, e.g. `{"reasoning_effort":"low","top_k":20}`; the device assumes nothing about thinking or effort |
 | `LLM_CHECK_PARAMS` | language model `checks`: `chat` with these fields merged into its extra request fields (e.g. whatever makes your model answer without thinking), used for the quick checks |
 | (always) | speech models `speech-to-text` and `text-to-speech` on `default`, the server's defaults |
 | `LLM_MAX_TOOL_ROUNDS` | model rounds per turn that may call tools, 0–16 (default 6; 0 turns tools off). One more round without tools makes the model answer in words |
@@ -97,7 +97,10 @@ device opens the setup hotspot.
 `scripts/build.sh --features dev-console` makes each line typed on the USB serial console a
 question to the agent (`/wake` and `/stop` act like the wake word and the stop button; `/token`
 prints the web page's access code, for scripted tests of the API; `/say <text>` makes the device
-speak the text for its own microphone to hear, which tests recordings and the note taker).
+speak the text for its own microphone to hear, which tests recordings and the note taker;
+`/renote <session id>` writes a finished session's notes again from its transcript, keeping its
+to-dos' places on the To-do list, and `/renote over <KB>` does that for every session whose
+transcript is longer than that).
 
 ## Using it
 
@@ -309,17 +312,22 @@ speak the text for its own microphone to hear, which tests recordings and the no
   they happened, each starting at a transcript line's time (the prompt says how long the
   conversation ran and about how many topics that's worth), with its points, decisions, open
   questions and to-dos (owners when named; a due date only when the words that said it, quoted by
-  the model, are in the transcript). A long transcript goes in parts of 48 KB, each told the
-  topics found before it, then one call combines their summaries; the answer is streamed, so it
+  the model, are in the transcript). The transcript goes in one request unless the language
+  model has a **Context window** set (Settings → Language models, in tokens; empty means no
+  limit) and the transcript with room for the answer wouldn't fit it. Then it goes in parts that
+  do fit, each told the topics found before it, and one more call sets the parts against each
+  other: it writes the whole conversation's title and summary and names the decisions and to-dos
+  a later part reversed, called off or repeated (dropped) and the open questions a later part
+  answered (marked answered); an answer naming more than half of them is ignored. The answer is streamed, so it
   never waits out the timeout, and one cut off is read as far as it goes. If that fails, the live
   notes are finished as before. The model's title names the session in "All notes" (the notes button's **View notes**:
   every session, the one being taken among them; a session's bin, then **Delete** within five
   seconds, deletes its audio, transcript and notes, except the one running). On the notes
   screen's left, under the title and ✕ (✕ goes back to All notes when the notes were opened from
   there), three tabs (Summary with the participants and the open questions, To-dos and Decisions, every one with its
-  topic, each tab with its count) sit over the outline: each topic with when it starts. When the final notes are written, their to-dos go on the To-do list by themselves (made if
-  missing; all or none, so a full list takes none and says so) with their due dates, so their
-  reminders follow. Each remembers its session, topic and owner (the name as said in the
+  topic, each tab with its count) sit over the outline: each topic with when it starts. The final notes' to-dos stay in the notes: nothing goes on the To-do list by itself. Tick one
+  to put it there (the list is made if missing) with its due date, so its reminder follows.
+  Each remembers its session, topic and owner (the name as said in the
   conversation: who is speaking isn't known). Untick one in the notes, or take it off the list
   while it's still to do, and the notes remember it's not wanted (`"tracking": "dismissed"` in
   `notes.json`); tick it to put it back. The To-do list keeps them flat and the browse screen
@@ -386,7 +394,10 @@ speak the text for its own microphone to hear, which tests recordings and the no
   total for that model, kept in `/sdcard/w7c/usage.json` for the last 31 days with any. The web
   page's Status tab shows each model's tokens in and out and requests, today and since the
   first day kept (`usage` in `/api/status`); Settings → Assistant on the device shows the three
-  most used. A model's `price_in` / `price_out` (per million input / output tokens, in whatever
+  most used. What a live program's own runs use (its `ask()` and `agent()`, and the checks made
+  for it; not the test rounds while it is written) is counted under the program too
+  (`usage-live.json`), and shown with it on the device's Browse screen and the web page's Tools
+  tab (`usage` in `/api/live`), until the program is deleted. A model's `price_in` / `price_out` (per million input / output tokens, in whatever
   currency the provider charges; the model listing of an OpenAI-compatible server carries no
   prices, so they're typed in) add the cost, worked out from the current prices when shown.
   Speech-to-text and text-to-speech aren't counted: they aren't billed by the token. Nothing is

@@ -6,9 +6,12 @@
 //! to a model that only remembers the latest part of the meeting. Only the overall summary is
 //! rewritten each time.
 //!
-//! When the conversation ends, the notes are written again from the whole transcript (in parts
-//! when it's long: [`split_transcript`], [`final_messages`], [`Notes::from_final`]), with sensible
-//! topics, a title and the conversation's to-dos (owners and due dates when they were said).
+//! When the conversation ends, the notes are written again from the whole transcript
+//! ([`final_messages`], [`Notes::from_final`]), with sensible topics, a title and the
+//! conversation's to-dos (owners and due dates when they were said). Only a transcript too long for
+//! the model's context window ([`part_bytes`]) goes in parts ([`split_transcript`]); each part is
+//! then noted without the others, so one more request sets the parts' decisions, to-dos and open
+//! questions against each other ([`reconcile_messages`], [`Notes::reconcile`]).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,7 +39,7 @@ const OVERFLOW_TOPIC: &str = "Other";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tracking {
-    /// Not put there (the notes aren't final, or the list had no room).
+    /// Not put there: the user hasn't ticked it (nothing goes on the list by itself).
     #[default]
     Untracked,
     /// Put on the list (and maybe done and cleared since).
@@ -172,9 +175,15 @@ const FINAL_SYSTEM: &str = r#"You write the notes on a conversation (often a mee
 - todos: the concrete tasks someone took on or was asked to do in that stretch ("I'll send it", "can you look at…"), each once. owner: the person's name, only if the transcript says who; speakers aren't labelled, so "I'll do it" alone has no owner. at: the time of the line where the task was taken on, copied exactly from the transcript. due: only if a day or date was said for that task, worked out from the conversation's date ("by Friday" is the Friday after it), with due_said, the words that said it, copied from the transcript ("today", "by Friday"); else leave both out.
 - Leave out empty lists. Don't invent names, numbers, dates or decisions. Speech-to-text makes mistakes; read through them."#;
 
-const COMBINE_SYSTEM: &str = r#"A long conversation's notes were written in parts. From the parts' summaries and the topics, write the whole conversation's title and summary. Reply with only a JSON object: {"title": "...", "summary": "..."}
+const RECONCILE_SYSTEM: &str = r#"A long conversation's notes were written in parts, each part without seeing the others. You get the parts' summaries and, in the order they came up, the decisions, to-dos and open questions the parts noted, each with an id. Write the whole conversation's title and summary, and say which items no longer stand now that the whole conversation is known. Reply with only a JSON object: {"title": "...", "summary": "...", "superseded": ["D2", "T5", "Q1"]}
 - title: a short name (2–6 words) for what the conversation was about.
-- summary: a few sentences on the whole conversation, not part by part."#;
+- summary: a few sentences on the whole conversation, not part by part, saying what was settled in the end.
+- superseded: the ids of
+  - a decision that a later decision reversed or replaced (the later one stays);
+  - a decision or to-do that says the same as another one (the more complete one stays; if they're alike, the earlier);
+  - a to-do that a later decision called off or made pointless;
+  - an open question that a later decision or to-do answers.
+- Of two items that say the same, exactly one is superseded, never both. An item is superseded only by what the list itself shows; when in doubt it stands. Leave "superseded" empty when everything stands."#;
 
 fn clip(text: &str, max: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -412,15 +421,85 @@ impl FinalNotes {
     }
 }
 
-/// The overall title and summary of a conversation noted in parts (see [`combine_messages`]).
-pub fn parse_combined(answer: &str) -> Result<(Option<String>, Option<String>), String> {
-    let update = Update::from_value(&object(answer)?, &Said(None));
-    Ok((update.title, update.summary))
+/// A decision, to-do or open question of notes written in parts, by its position in
+/// [`Notes::decisions`], the notes' to-dos or [`Notes::open_questions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PartItem {
+    Decision(usize),
+    Todo(usize),
+    Question(usize),
 }
 
-/// A transcript in parts of at most `max` bytes, cut between lines (a longer line on its own is
-/// cut where it must); blank parts are left out.
-pub fn split_transcript(text: &str, max: usize) -> Vec<&str> {
+impl PartItem {
+    /// As the model is shown it: `D1`, `T2`, `Q3` (from 1).
+    fn id(self) -> String {
+        match self {
+            PartItem::Decision(i) => format!("D{}", i + 1),
+            PartItem::Todo(i) => format!("T{}", i + 1),
+            PartItem::Question(i) => format!("Q{}", i + 1),
+        }
+    }
+
+    fn parse(id: &str) -> Option<PartItem> {
+        let id = id.trim();
+        let number: usize = id.get(1..)?.parse().ok()?;
+        let index = number.checked_sub(1)?;
+        match id.get(..1)? {
+            "D" | "d" => Some(PartItem::Decision(index)),
+            "T" | "t" => Some(PartItem::Todo(index)),
+            "Q" | "q" => Some(PartItem::Question(index)),
+            _ => None,
+        }
+    }
+}
+
+/// What the whole conversation makes of notes written in parts (see [`reconcile_messages`]): its
+/// title and summary, and the items that no longer stand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub superseded: Vec<PartItem>,
+}
+
+impl Reconciled {
+    /// As leniently as [`Update::parse`]; ids that aren't ids are passed over.
+    pub fn parse(answer: &str) -> Result<Reconciled, String> {
+        let value = object(answer)?;
+        let update = Update::from_value(&value, &Said(None));
+        let ids = value.get("superseded").or_else(|| value.get("remove")).and_then(Value::as_array);
+        let mut superseded: Vec<PartItem> =
+            ids.into_iter().flatten().filter_map(Value::as_str).filter_map(PartItem::parse).collect();
+        superseded.sort_unstable();
+        superseded.dedup();
+        Ok(Reconciled { title: update.title, summary: update.summary, superseded })
+    }
+}
+
+/// Bytes of a transcript to a token, on the careful side (a transcript's timestamps and names
+/// take more tokens than plain prose does).
+const BYTES_PER_TOKEN: usize = 3;
+/// Tokens kept for the final-notes prompt around a transcript (the rules, names to spell, the
+/// earlier parts' topics).
+const PROMPT_TOKENS: usize = 2000;
+/// The least transcript worth a request of its own.
+const LEAST_PART_BYTES: usize = 2 * 1024;
+
+/// The most transcript one final-notes request may carry so that it and the answer fit the
+/// model's `context_window` (tokens); `None` when the model has no stated limit, so the transcript
+/// goes whole. The answer is given `max_tokens` when the model has that set, else a quarter of the
+/// window, and never more than half of it.
+pub fn part_bytes(context_window: Option<u32>, max_tokens: Option<u32>) -> Option<usize> {
+    let window = context_window? as usize;
+    let answer = max_tokens.map_or(window / 4, |n| n as usize).min(window / 2);
+    let transcript = window.saturating_sub(answer).saturating_sub(PROMPT_TOKENS);
+    Some((transcript * BYTES_PER_TOKEN).max(LEAST_PART_BYTES))
+}
+
+/// A transcript in parts of at most `max` bytes (see [`part_bytes`]; `None`: whole), cut between
+/// lines (a longer line on its own is cut where it must); blank parts are left out.
+pub fn split_transcript(text: &str, max: Option<usize>) -> Vec<&str> {
+    let Some(max) = max else { return if text.trim().is_empty() { Vec::new() } else { vec![text] } };
     // At least one character of any width fits, so every cut moves on.
     let max = max.max(4);
     let mut parts = Vec::new();
@@ -508,8 +587,10 @@ pub fn final_messages(
     vec![Message::new(Role::System, system), Message::new(Role::User, user)]
 }
 
-/// The request for the whole conversation's title and summary from its parts' summaries.
-pub fn combine_messages(summaries: &[String], topics: &[&str], date: Option<LocalDate>) -> Vec<Message> {
+/// The request that sets the parts of `notes` (written from a transcript in parts, see
+/// [`Notes::from_final`]) against each other: the parts' `summaries`, and every decision, to-do
+/// and open question with its id, time and topic.
+pub fn reconcile_messages(notes: &Notes, summaries: &[String], date: Option<LocalDate>) -> Vec<Message> {
     let mut user = String::new();
     if let Some(date) = date {
         user.push_str(&format!("The conversation was on {}.\n", day_words(date)));
@@ -517,8 +598,45 @@ pub fn combine_messages(summaries: &[String], topics: &[&str], date: Option<Loca
     for (i, summary) in summaries.iter().enumerate() {
         user.push_str(&format!("Part {}: {summary}\n", i + 1));
     }
-    user.push_str(&format!("Topics: {}.", topics.join("; ")));
-    vec![Message::new(Role::System, COMBINE_SYSTEM.to_owned()), Message::new(Role::User, user)]
+    let titles: Vec<&str> = notes.topics.iter().map(|t| t.title.as_str()).collect();
+    user.push_str(&format!("Topics: {}.\n", titles.join("; ")));
+    let place = |at_ms: Option<u64>, topic: Option<&str>| match (at_ms, topic) {
+        (Some(ms), Some(topic)) => format!("[{} · {topic}] ", timestamp(ms)),
+        (Some(ms), None) => format!("[{}] ", timestamp(ms)),
+        (None, Some(topic)) => format!("[{topic}] "),
+        (None, None) => String::new(),
+    };
+    let mut section = |name: &str, lines: Vec<String>| {
+        if !lines.is_empty() {
+            user.push_str(&format!("\n{name}:\n{}\n", lines.join("\n")));
+        }
+    };
+    section(
+        "Decisions",
+        notes
+            .decisions()
+            .enumerate()
+            .map(|(i, (t, d))| format!("{} {}{d}", PartItem::Decision(i).id(), place(t.at_ms, Some(&t.title))))
+            .collect(),
+    );
+    section(
+        "To-dos",
+        notes
+            .todos
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("{} {}{}", PartItem::Todo(i).id(), place(a.at_ms, a.topic.as_deref()), action_text(a)))
+            .collect(),
+    );
+    section(
+        "Open questions",
+        notes
+            .open_questions()
+            .enumerate()
+            .map(|(i, (t, q))| format!("{} {}{}", PartItem::Question(i).id(), place(t.at_ms, Some(&t.title)), q.text))
+            .collect(),
+    );
+    vec![Message::new(Role::System, RECONCILE_SYSTEM.to_owned()), Message::new(Role::User, user)]
 }
 
 fn add<T>(list: &mut Vec<T>, items: Vec<T>, text: impl Fn(&T) -> &str) {
@@ -718,10 +836,11 @@ impl Notes {
         }
     }
 
-    /// The notes written from a whole transcript, in `parts`: their topics merged by name (as
-    /// updates are), their participants and to-dos once each, and the title and summary from `combined` when the
-    /// parts were combined (else the first part's).
-    pub fn from_final(parts: Vec<FinalNotes>, combined: Option<(Option<String>, Option<String>)>) -> Notes {
+    /// The notes written from a whole transcript, in `parts` (one, unless it was too long for
+    /// the model): their topics merged by name (as updates are), their participants and to-dos
+    /// once each, and the first part's title and summary (see [`reconcile`](Self::reconcile) for
+    /// the whole conversation's).
+    pub fn from_final(parts: Vec<FinalNotes>) -> Notes {
         let mut notes = Notes { whole: true, ..Notes::default() };
         let (mut title, mut summary) = (None, None);
         for part in parts {
@@ -729,10 +848,6 @@ impl Notes {
             summary = summary.or(part.summary);
             notes.merge(Update { topics: part.topics, participants: part.participants, ..Update::default() });
             add(&mut notes.todos, part.todos, |a| a.text.as_str());
-        }
-        if let Some((combined_title, combined_summary)) = combined {
-            title = combined_title.or(title);
-            summary = combined_summary.or(summary);
         }
         notes.title = title;
         notes.summary = summary.unwrap_or_default();
@@ -747,6 +862,78 @@ impl Notes {
         todos.sort_by_key(|todo| place(todo));
         notes.todos = todos;
         notes
+    }
+
+    /// Applies what the whole conversation makes of notes written in parts: its title and
+    /// summary, superseded decisions and to-dos dropped, superseded questions marked answered
+    /// (`reconciled` names them as [`reconcile_messages`] listed them, so nothing may change in
+    /// between). How many items that settled; `None`, with nothing dropped, when the answer
+    /// names more than half of them (a model that misread the task shouldn't empty the notes).
+    pub fn reconcile(&mut self, reconciled: Reconciled) -> Option<usize> {
+        if let Some(title) = reconciled.title {
+            self.title = Some(title);
+        }
+        if let Some(summary) = reconciled.summary {
+            self.summary = summary;
+        }
+        let decisions: Vec<(usize, usize)> =
+            self.topics.iter().enumerate().flat_map(|(t, topic)| (0..topic.decisions.len()).map(move |d| (t, d))).collect();
+        let questions: Vec<(usize, usize)> = self
+            .topics
+            .iter()
+            .enumerate()
+            .flat_map(|(t, topic)| topic.questions.iter().enumerate().filter(|(_, q)| !q.answered).map(move |(q, _)| (t, q)))
+            .collect();
+        let known = |item: &PartItem| match *item {
+            PartItem::Decision(i) => i < decisions.len(),
+            PartItem::Todo(i) => i < self.todos.len(),
+            PartItem::Question(i) => i < questions.len(),
+        };
+        let superseded: Vec<PartItem> = reconciled.superseded.into_iter().filter(known).collect();
+        if superseded.len() * 2 > decisions.len() + self.todos.len() + questions.len() {
+            return None;
+        }
+        // From the last to the first, so the positions before a dropped one still hold.
+        for item in superseded.iter().rev() {
+            match *item {
+                PartItem::Decision(i) => {
+                    let (topic, decision) = decisions[i];
+                    self.topics[topic].decisions.remove(decision);
+                }
+                PartItem::Todo(i) => {
+                    self.todos.remove(i);
+                }
+                PartItem::Question(i) => {
+                    let (topic, question) = questions[i];
+                    self.topics[topic].questions[question].answered = true;
+                }
+            }
+        }
+        Some(superseded.len())
+    }
+
+    /// Gives these notes' to-dos the tracking `old` (the same conversation's notes, written
+    /// before) has for them: a to-do with the same words, else one taken on at the same moment.
+    /// Where each of `old`'s to-dos is now (positions in [`todo_items`](Self::todo_items)); `None`
+    /// for one these notes don't have.
+    pub fn carry_tracking(&mut self, old: &Notes) -> Vec<(usize, Option<usize>)> {
+        let before = old.todo_items();
+        let mut now: Vec<Option<usize>> = vec![None; before.len()];
+        let mut taken = vec![false; self.todos.len()];
+        let same_words = |a: &ActionItem, b: &ActionItem| key(&a.text) == key(&b.text);
+        let same_moment = |a: &ActionItem, b: &ActionItem| a.at_ms.is_some() && a.at_ms == b.at_ms;
+        for same in [&same_words as &dyn Fn(&ActionItem, &ActionItem) -> bool, &same_moment] {
+            for (i, (_, was)) in before.iter().enumerate() {
+                if now[i].is_some() {
+                    continue;
+                }
+                if let Some(j) = (0..self.todos.len()).find(|&j| !taken[j] && same(was, &self.todos[j])) {
+                    (now[i], taken[j]) = (Some(j), true);
+                    self.todos[j].tracking = was.tracking;
+                }
+            }
+        }
+        now.into_iter().enumerate().collect()
     }
 
     pub fn open_questions(&self) -> impl Iterator<Item = (&Topic, &Question)> {
@@ -1283,7 +1470,6 @@ mod tests {
         let todos: Vec<String> = f.todos.iter().map(action_text).collect();
         assert_eq!(todos, vec!["Send the deck (Sam, due Fri 2026-11-06)", "Book the room", "Order pizza", "Tell sales (Ana)"]);
         assert_eq!(f.todos[3].topic.as_deref(), Some("Launch date"));
-        assert_eq!(parse_combined(r#"{"title": "All hands", "summary": "Two parts."}"#).unwrap(), (Some("All hands".into()), Some("Two parts.".into())));
     }
 
     #[test]
@@ -1293,7 +1479,7 @@ mod tests {
         let first = FinalNotes::parse(answer, transcript).unwrap();
         assert_eq!(first.participants, vec!["Sam", "Ana Ruiz"], "once each; a name the transcript doesn't have is left out");
         let second = FinalNotes::parse(r#"{"participants": ["Ana Ruiz", "Desi"]}"#, "[00:20:00] Ana Ruiz, Desi, over to you.").unwrap();
-        let mut notes = Notes::from_final(vec![first, second], None);
+        let mut notes = Notes::from_final(vec![first, second]);
         assert_eq!(notes.participants, vec!["Sam", "Ana Ruiz", "Desi"]);
         assert!(notes.to_markdown("t", None).contains("## Participants\n\nSam, Ana Ruiz, Desi\n\n"));
         let hits = notes.search(&Query::parse("Ruiz").unwrap());
@@ -1353,7 +1539,7 @@ mod tests {
             { "topic": "Untimed" },
             { "topic": "Opening", "at": "00:00:00" },
         ]});
-        let notes = Notes::from_final(vec![FinalNotes::parse(&answer.to_string(), "").unwrap()], None);
+        let notes = Notes::from_final(vec![FinalNotes::parse(&answer.to_string(), "").unwrap()]);
         let topics: Vec<&str> = notes.topics.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(topics, vec!["Opening", "Gold set", "Code", "Untimed"]);
         let todos: Vec<&str> = notes.todos.iter().map(|a| a.text.as_str()).collect();
@@ -1386,13 +1572,13 @@ mod tests {
     #[test]
     fn transcripts_split_between_lines() {
         let text = "[00:00:01] one\n[00:00:02] two\n[00:00:03] three\n";
-        assert_eq!(split_transcript(text, 1000), vec![text]);
-        assert_eq!(split_transcript(text, 32), vec!["[00:00:01] one\n[00:00:02] two\n", "[00:00:03] three\n"]);
+        assert_eq!(split_transcript(text, Some(1000)), vec![text]);
+        assert_eq!(split_transcript(text, Some(32)), vec!["[00:00:01] one\n[00:00:02] two\n", "[00:00:03] three\n"]);
         let long = format!("{}\nshort\n", "é".repeat(10));
-        let parts = split_transcript(&long, 7);
+        let parts = split_transcript(&long, Some(7));
         assert!(parts.iter().all(|p| p.len() <= 7), "{parts:?}");
         assert_eq!(parts.concat(), long, "nothing lost, cut on character boundaries");
-        assert!(split_transcript(" \n\n", 10).is_empty());
+        assert!(split_transcript(" \n\n", Some(10)).is_empty());
     }
 
     #[test]
@@ -1402,10 +1588,10 @@ mod tests {
             "todos": [{ "text": "Send the deck", "owner": "Sam" }] }));
         let two = part(json!({ "summary": "Part two.", "topics": [{ "topic": "dates", "points": ["19th"] }, { "topic": "Budget" }],
             "todos": [{ "text": "send the deck" }, { "text": "Ask finance" }] }));
-        let notes = Notes::from_final(vec![one.clone()], None);
+        let notes = Notes::from_final(vec![one.clone()]);
         assert_eq!((notes.title.as_deref(), notes.summary.as_str(), notes.whole), (Some("Launch"), "Part one.", true));
-        let notes = Notes::from_final(vec![one, two], Some((Some("Launch review".into()), Some("Both parts.".into()))));
-        assert_eq!((notes.title.as_deref(), notes.summary.as_str()), (Some("Launch review"), "Both parts."));
+        let notes = Notes::from_final(vec![one, two]);
+        assert_eq!((notes.title.as_deref(), notes.summary.as_str()), (Some("Launch"), "Part one."));
         assert_eq!(notes.topics.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["Dates", "Budget"]);
         assert_eq!(notes.topics[0].points, vec!["12th", "19th"]);
         assert_eq!(notes.todos.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), vec!["Send the deck", "Ask finance"]);
@@ -1420,7 +1606,7 @@ mod tests {
         assert!(live.set_tracking(1, Tracking::Listed) && !live.set_tracking(1, Tracking::Listed) && !live.set_tracking(9, Tracking::Listed));
         assert_eq!(live.topics[0].actions.iter().map(|a| a.tracking).collect::<Vec<_>>(), vec![Tracking::Untracked, Tracking::Listed]);
 
-        let mut whole = Notes::from_final(vec![FinalNotes::parse(r#"{"todos": [{"text": "Send the deck", "due": "2026-11-06", "due_said": "Friday"}, "Ask finance"]}"#, "by Friday").unwrap()], None);
+        let mut whole = Notes::from_final(vec![FinalNotes::parse(r#"{"todos": [{"text": "Send the deck", "due": "2026-11-06", "due_said": "Friday"}, "Ask finance"]}"#, "by Friday").unwrap()]);
         whole.set_tracking(0, Tracking::Listed);
         whole.set_tracking(1, Tracking::Dismissed);
         let md = whole.to_markdown("Launch", None);
@@ -1442,7 +1628,7 @@ mod tests {
               "todos": [{ "text": "Tell sales about the new date", "owner": "Ana", "at": "00:02:10" }, "Book the room"] },
             { "topic": "Budget", "at": "00:05:00", "decisions": ["Hire a contractor for the tests"] }
         ]});
-        let notes = Notes::from_final(vec![FinalNotes::parse(&answer.to_string(), "").unwrap()], None);
+        let notes = Notes::from_final(vec![FinalNotes::parse(&answer.to_string(), "").unwrap()]);
         let said = |ms: u64, text: &str| transcript_line(ms, text);
         let transcript = vec![
             said(30_000, "Morning everyone."),
@@ -1496,8 +1682,90 @@ mod tests {
         let request = crate::chat::build_request("m", &messages, &[], &Default::default());
         assert!(request.contains("Monday, 2026-11-02") && request.contains("part 2 of 3") && request.contains("Dates; Budget"));
         assert!(request.contains("[00:00:01] hi") && request.contains("this way (speech-to-text often gets them wrong): Jessie."));
-        let combine = combine_messages(&["One.".into(), "Two.".into()], &["Dates"], date);
-        let request = crate::chat::build_request("m", &combine, &[], &Default::default());
-        assert!(request.contains("Part 1: One.") && request.contains("Part 2: Two."));
+    }
+
+    /// Notes from two parts that disagree: the date moved, a to-do was noted twice in other
+    /// words, and a question was answered later.
+    fn parts_that_disagree() -> Notes {
+        let part = |answer: Value| FinalNotes::parse(&answer.to_string(), "").unwrap();
+        let one = part(json!({ "title": "Launch", "summary": "Part one.", "topics": [{ "topic": "Dates", "at": "00:01:00",
+            "decisions": ["Launch on the 12th"], "questions": ["Who tells sales?"],
+            "todos": [{ "text": "Send the deck", "owner": "Sam", "at": "00:02:00" }, { "text": "Book the room", "at": "00:03:00" }] }] }));
+        let two = part(json!({ "summary": "Part two.", "topics": [{ "topic": "Dates, again", "at": "00:50:00",
+            "decisions": ["Launch on the 19th instead", "Ana tells sales"],
+            "todos": [{ "text": "Sam sends the deck to everyone", "at": "00:51:00" }] }] }));
+        Notes::from_final(vec![one, two])
+    }
+
+    #[test]
+    fn parts_are_set_against_each_other() {
+        let mut notes = parts_that_disagree();
+        let request = crate::chat::build_request(
+            "m",
+            &reconcile_messages(&notes, &["One.".into(), "Two.".into()], LocalDate::parse("2026-11-02")),
+            &[],
+            &Default::default(),
+        );
+        for shown in [
+            "Monday, 2026-11-02",
+            "Part 1: One.",
+            "Part 2: Two.",
+            "D1 [00:01:00 · Dates] Launch on the 12th",
+            "D3 [00:50:00 · Dates, again] Ana tells sales",
+            "T1 [00:02:00 · Dates] Send the deck (Sam)",
+            "T3 [00:51:00 · Dates, again] Sam sends the deck to everyone",
+            "Q1 [00:01:00 · Dates] Who tells sales?",
+        ] {
+            assert!(request.contains(shown), "{shown} in {request}");
+        }
+        let answer = r#"Here: {"title": "Launch review", "summary": "It moved to the 19th.", "superseded": ["D1", "t3", "Q1", "Q1", "X9", "D40", 7]}"#;
+        let reconciled = Reconciled::parse(answer).unwrap();
+        assert_eq!(reconciled.superseded, vec![PartItem::Decision(0), PartItem::Decision(39), PartItem::Todo(2), PartItem::Question(0)]);
+        assert_eq!(notes.reconcile(reconciled), Some(3), "an id the notes don't have is passed over");
+        assert_eq!((notes.title.as_deref(), notes.summary.as_str()), (Some("Launch review"), "It moved to the 19th."));
+        let decisions: Vec<&str> = notes.decisions().map(|(_, d)| d.as_str()).collect();
+        assert_eq!(decisions, vec!["Launch on the 19th instead", "Ana tells sales"]);
+        assert_eq!(notes.todos.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), vec!["Send the deck", "Book the room"]);
+        assert_eq!(notes.open_questions().count(), 0);
+        assert!(notes.topics[0].questions[0].answered, "an answered question is kept, marked");
+    }
+
+    #[test]
+    fn an_answer_that_drops_most_of_the_notes_drops_nothing() {
+        let mut notes = parts_that_disagree();
+        let before = notes.clone();
+        let all = Reconciled::parse(r#"{"summary": "s", "superseded": ["D1", "D2", "D3", "T1", "T2", "T3", "Q1"]}"#).unwrap();
+        assert_eq!(notes.reconcile(all), None);
+        assert_eq!((notes.topics.clone(), notes.todos.clone()), (before.topics, before.todos));
+        assert_eq!(notes.summary, "s", "its summary still stands");
+        assert_eq!(notes.reconcile(Reconciled::default()), Some(0));
+    }
+
+    #[test]
+    fn rewritten_notes_keep_what_was_tracked() {
+        let mut old = parts_that_disagree();
+        old.set_tracking(0, Tracking::Listed);
+        old.set_tracking(1, Tracking::Dismissed);
+        old.set_tracking(2, Tracking::Listed);
+        let part = |answer: Value| FinalNotes::parse(&answer.to_string(), "").unwrap();
+        // Written again: one to-do reworded (same moment), one the same, one gone, one new.
+        let mut new = Notes::from_final(vec![part(json!({ "topics": [{ "topic": "Dates", "at": "00:01:00", "todos": [
+            { "text": "Find a room" }, { "text": "book the room!" }, { "text": "Sam to send the deck", "at": "00:02:00" }] }] }))]);
+        assert_eq!(new.carry_tracking(&old), vec![(0, Some(2)), (1, Some(1)), (2, None)]);
+        let tracking: Vec<Tracking> = new.todos.iter().map(|a| a.tracking).collect();
+        assert_eq!(tracking, vec![Tracking::Untracked, Tracking::Dismissed, Tracking::Listed]);
+    }
+
+    #[test]
+    fn a_transcript_is_cut_only_to_fit_the_models_context() {
+        assert_eq!(part_bytes(None, Some(4096)), None, "no stated limit: whole");
+        // 32k tokens, a quarter for the answer, 2000 for the prompt: 22,576 tokens of transcript.
+        assert_eq!(part_bytes(Some(32_768), None), Some(22_576 * 3));
+        assert_eq!(part_bytes(Some(32_768), Some(4096)), Some((32_768 - 4096 - 2000) * 3));
+        assert_eq!(part_bytes(Some(8192), Some(100_000)), Some((8192 - 4096 - 2000) * 3), "the answer gets half at most");
+        assert_eq!(part_bytes(Some(2048), None), Some(2048), "never parts too small to note");
+        let text = "[00:00:01] one\n[00:00:02] two\n";
+        assert_eq!(split_transcript(text, None), vec![text]);
+        assert!(split_transcript(" \n", None).is_empty());
     }
 }

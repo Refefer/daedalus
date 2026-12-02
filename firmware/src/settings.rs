@@ -346,7 +346,7 @@ impl Store {
 /// With no providers yet, makes them from `firmware/local.env` (at every boot, so adding values
 /// there and reflashing takes effect on a device that has none): provider `default` from
 /// `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_HEADERS` and `LLM_TIMEOUT_S`; language model `chat` from
-/// `LLM_MODEL` and the sampling variables (`LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`,
+/// `LLM_MODEL`, `LLM_CONTEXT_WINDOW` and the sampling variables (`LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_MAX_TOKENS`,
 /// `LLM_STOP` `|`-separated, `LLM_CHAT_TEMPLATE_KWARGS` and `LLM_EXTRA_PARAMS` JSON objects);
 /// `checks` (chat with `LLM_CHECK_PARAMS` merged in) when that is set; speech models on
 /// `default`; `LLM_MAX_TOOL_ROUNDS`. Providers set on the device always win. Returns whether
@@ -383,6 +383,7 @@ fn fill_from_build_env(settings: &mut Settings) -> bool {
         ("temperature", number(option_env!("LLM_TEMPERATURE"))),
         ("top_p", number(option_env!("LLM_TOP_P"))),
         ("max_tokens", integer(option_env!("LLM_MAX_TOKENS"))),
+        ("context_window", integer(option_env!("LLM_CONTEXT_WINDOW"))),
         ("stop", env(option_env!("LLM_STOP")).map(|v| Value::from(v.split('|').map(str::to_owned).collect::<Vec<_>>()))),
         ("chat_template_kwargs", json_env("LLM_CHAT_TEMPLATE_KWARGS", option_env!("LLM_CHAT_TEMPLATE_KWARGS"))),
         ("extra_params", json_env("LLM_EXTRA_PARAMS", option_env!("LLM_EXTRA_PARAMS"))),

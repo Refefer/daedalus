@@ -1483,7 +1483,7 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
         "description": "Fields by type: clock {date?}; text {text, size?, align?, color?}; \
             stat {label, value, unit?, trend?, align?, color?, points? (a small trend line)}; \
             list {items, checkable?, action? (a tap on an item)}; table {rows, columns?, striped?} (a cell: text or {text, color}); progress {label?, value, max?, color?}; \
-            chart {label?, style?, points | series, labels?, y_min?, y_max?, unit?, grid?, values?, height?}; \
+            chart {label?, style?, points | series, labels?, y_min?, y_max?, y_step?, unit?, grid?, values?, height?}; \
             countdown {label?, seconds}; icon {name, label?, align?, color?}; qr {payload, label?}; \
             button {label, action, color?}; buttons {buttons} (2–6 side by side, each {label, action, color?}); toggle {label, on, action?}; \
             slider {label, value, min?, max?, action?}; stepper {label, value, min?, max?, step?, unit?, action?} (a number with − and +); \
@@ -1518,6 +1518,7 @@ fn widget_schema(custom_colors: bool) -> serde_json::Value {
             },
             "y_min": { "type": "number", "description": "chart: bottom of the axis (default: rounded from the data; bars start at 0)." },
             "y_max": { "type": "number", "description": "chart: top of the axis." },
+            "y_step": { "type": "number", "description": "chart: the step between the axis's ticks (default: finer the taller the plot); widened when the labels wouldn't fit." },
             "grid": { "type": "boolean", "description": "chart: horizontal grid lines (default true)." },
             "values": { "type": "boolean", "description": "chart: true writes each number at its point or bar (a switch; the numbers go in points)." },
             "items": items,

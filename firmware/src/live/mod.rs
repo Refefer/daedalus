@@ -73,6 +73,8 @@ struct Entry {
     notifies: VecDeque<Instant>,
     /// What it last put on screen, while it's shown (for the agent's map of the screen).
     scene: Option<Scene>,
+    /// When it last ran without an error.
+    refreshed: Option<w7c_ui::LocalTime>,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +105,7 @@ impl Entry {
             llm_uses: VecDeque::new(),
             notifies: VecDeque::new(),
             scene: None,
+            refreshed: None,
         }
     }
 }
@@ -140,11 +143,52 @@ static PROGRAMS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
 /// A test round was approved or dismissed since the agent last asked (authoring is over).
+/// While a program is being written or changed (from its first test round until the owner
+/// answers it): since when nothing has happened in it. The other programs are then off the
+/// screen and don't run, so the work has the device's memory and network to itself.
+static AUTHORING: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long an unanswered test round keeps the other programs set aside.
+const AUTHORING_IDLE: Duration = Duration::from_secs(5 * 60);
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a test round was approved or dismissed since the last call.
 pub fn take_finished() -> bool {
     FINISHED.swap(false, Ordering::AcqRel)
+}
+
+fn authoring() -> bool {
+    AUTHORING.lock().expect("authoring lock").is_some()
+}
+
+/// A test round is starting: sets the other programs aside (see [`AUTHORING`]). What they last
+/// drew is kept, to put back by [`end_authoring`].
+fn begin_authoring() {
+    if AUTHORING.lock().expect("authoring lock").replace(Instant::now()).is_some() {
+        return;
+    }
+    let programs = PROGRAMS.lock().expect("live lock");
+    for entry in programs.iter().filter(|e| e.scene.is_some()) {
+        UiHandle.send(UiEvent::ClearLive { id: entry.program.id.as_str().to_owned() });
+    }
+    log::info!("live: writing a program; the {} saved ones are set aside", programs.len());
+}
+
+/// The test round was answered (or left alone too long): the programs are back on the screen as
+/// they were, and those that came due meanwhile run next.
+fn end_authoring() {
+    if AUTHORING.lock().expect("authoring lock").take().is_none() {
+        return;
+    }
+    let programs = PROGRAMS.lock().expect("live lock");
+    for entry in programs.iter().filter(|e| e.program.enabled) {
+        if let Some(scene) = entry.scene.clone() {
+            UiHandle.send(UiEvent::LiveScene { id: entry.program.id.as_str().to_owned(), placement: entry.program.placement, scene: Box::new(scene) });
+        }
+        if let Some(at) = entry.refreshed {
+            UiHandle.send(UiEvent::LiveRefreshed { id: entry.program.id.as_str().to_owned(), at });
+        }
+    }
+    log::info!("live: the programs are back");
 }
 
 fn file(id: &ProgramId, suffix: &str) -> std::io::Result<std::path::PathBuf> {
@@ -262,7 +306,9 @@ fn thread(jobs: Receiver<Job>) {
             let enabled = || programs.iter().filter(|e| e.program.enabled);
             let timer = enabled().filter_map(|e| e.next).map(|n| n.at.saturating_duration_since(Instant::now())).min();
             let clock = enabled().any(|e| e.program.schedule.times().is_some()).then_some(CLOCK_CHECK);
-            timer.into_iter().chain(clock).min().unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(60))
+            let wait = timer.into_iter().chain(clock).min().unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(60));
+            // Nothing comes due while a program is being written: only look again now and then.
+            if authoring() { wait.max(CLOCK_CHECK) } else { wait }
         };
         match jobs.recv_timeout(wait) {
             Ok(Job::Preview { draft, event, reply }) => {
@@ -274,6 +320,7 @@ fn thread(jobs: Receiver<Job>) {
             Ok(Job::Approve { id, verdict }) => approve_now(id, verdict),
             Ok(Job::RunNow(id)) => run_program(&id, Trigger::Manual, true, None),
             Ok(Job::Tap { tap, value, turn }) => tap_now(tap, value, turn),
+            Ok(Job::Woke) if authoring() => {}
             Ok(Job::Woke) => {
                 let woken: Vec<ProgramId> = PROGRAMS
                     .lock()
@@ -290,6 +337,12 @@ fn thread(jobs: Receiver<Job>) {
             Ok(Job::Changed) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if AUTHORING.lock().expect("authoring lock").is_some_and(|since| since.elapsed() >= AUTHORING_IDLE) {
+            end_authoring();
+        }
+        if authoring() {
+            continue;
         }
         for (id, trigger, any_hour) in due() {
             run_program(&id, trigger, any_hour, None);
@@ -348,13 +401,17 @@ fn run_program(id: &ProgramId, trigger: Trigger, any_hour: bool, event: Option<E
     }) else {
         return;
     };
+    // A run the user asked for goes ahead while the assistant is busy: asked by voice, the
+    // assistant is in the turn that asked, and waiting would leave the old data up while it
+    // says the program is running.
+    let asked = trigger == Trigger::Manual;
     if trigger != Trigger::Tap {
         let postpone = |by: Duration| {
             if let Some(e) = PROGRAMS.lock().expect("live lock").iter_mut().find(|e| e.program.id == *id) {
                 e.next = Next::after(by, trigger, any_hour);
             }
         };
-        if crate::agent::busy() || crate::clock::local_time().is_none() {
+        if (crate::agent::busy() && !asked) || crate::clock::local_time().is_none() {
             return postpone(RETRY);
         }
         if !any_hour && night_now() {
@@ -368,7 +425,10 @@ fn run_program(id: &ProgramId, trigger: Trigger, any_hour: bool, event: Option<E
     }
     let state = saved_state(&program.id);
     let shelf = Shelf::new(CardStore(program.id.clone()), Changes::new());
-    let report = run::run(&program, trigger, event.as_ref(), &state, shelf, budget, None, never);
+    let report = {
+        let _counted = crate::usage::during(program.id.as_str());
+        run::run(&program, trigger, event.as_ref(), &state, shelf, budget, None, never)
+    };
     finish(&program, report, trigger);
 }
 
@@ -392,7 +452,10 @@ fn finish(program: &Program, report: Report, trigger: Trigger) {
         if let Some(e) = PROGRAMS.lock().expect("live lock").iter_mut().find(|e| e.program.id == *id) {
             e.scene = Some(scene.clone());
         }
-        UiHandle.send(UiEvent::LiveScene { id: id.as_str().to_owned(), placement: program.placement, scene: Box::new(scene) });
+        // (A run the owner asked for while a program is being written shows when that ends.)
+        if !authoring() {
+            UiHandle.send(UiEvent::LiveScene { id: id.as_str().to_owned(), placement: program.placement, scene: Box::new(scene) });
+        }
     }
     if let Some(state) = &report.state
         && let Err(e) = file(id, ".state.json").and_then(|p| sdcard::write_replacing(&p, state.as_bytes()))
@@ -420,7 +483,10 @@ fn finish(program: &Program, report: Report, trigger: Trigger) {
     if report.error.is_none()
         && let Some(at) = crate::clock::local_time()
     {
-        UiHandle.send(UiEvent::LiveRefreshed { id: id.as_str().to_owned(), at });
+        entry.refreshed = Some(at);
+        if !authoring() {
+            UiHandle.send(UiEvent::LiveRefreshed { id: id.as_str().to_owned(), at });
+        }
     }
     if trigger == Trigger::Tap {
         // A tap leaves the schedule alone, unless the run asked for another; a failed one keeps
@@ -466,7 +532,11 @@ fn tap_now(tap: Tap, value: Option<Value>, turn: u32) {
             if let (Some(name), Some(value)) = (&value_arg, &value) {
                 args.insert(name.clone(), value.clone());
             }
-            let ok = match run::tap_tool(&program, &tool, Value::Object(args), never) {
+            let tapped = {
+                let _counted = crate::usage::during(program.id.as_str());
+                run::tap_tool(&program, &tool, Value::Object(args), never)
+            };
+            let ok = match tapped {
                 Ok((text, failed)) => {
                     log::info!("live {}: tapped {tool} -> {}", id.as_str(), text.chars().take(200).collect::<String>());
                     !failed
@@ -583,6 +653,7 @@ fn test_now(test: &Test) -> Result<String, String> {
         .as_ref()
         .map(|p| (p.draft.clone(), p.grants.clone()))
         .ok_or("there is no draft to test: call live_preview with the program first")?;
+    begin_authoring();
     let now = run::local_now().ok_or("the clock isn't set yet")?;
     let program = Program::new(ProgramId::from_name("test"), draft.clone(), grants, Placement::Card);
     let budget = Budget { llm: draft.llm_per_hour.get().max(1), notify: NOTIFY_PER_HOUR as u8 };
@@ -616,6 +687,7 @@ fn test_now(test: &Test) -> Result<String, String> {
 }
 
 fn preview_now(draft: Draft, event: Option<Event>) -> String {
+    begin_authoring();
     // A draft revised in the same session keeps the tools already allowed for it, and so does a
     // saved program being changed (same name).
     let earlier = PENDING.lock().expect("pending lock").as_ref().filter(|p| p.draft.name == draft.name).map(|p| (p.grants.clone(), p.state.clone(), p.draft.clone(), p.store.clone()));
@@ -628,13 +700,14 @@ fn preview_now(draft: Draft, event: Option<Event>) -> String {
     // A saved program being changed (same name) keeps its grants, and its store is read.
     let saved = {
         let programs = PROGRAMS.lock().expect("live lock");
-        programs.iter().find(|e| e.program.name == draft.name).map(|e| (e.program.grants.clone(), e.program.id.clone()))
+        programs.iter().find(|e| e.program.name == draft.name).map(|e| (e.program.grants.clone(), e.program.id.clone(), e.program.draft().script == draft.script))
     };
+    let unchanged = saved.as_ref().is_some_and(|(_, _, same)| *same);
     let shelf = match &saved {
-        Some((_, id)) => Shelf::new(CardStore(id.clone()), store),
+        Some((_, id, _)) => Shelf::new(CardStore(id.clone()), store),
         None => Shelf::new(Nothing, store),
     };
-    let grants = grants.or_else(|| saved.map(|(grants, _)| grants));
+    let grants = grants.or_else(|| saved.map(|(grants, _, _)| grants));
     let program = Program::new(ProgramId::from_name("preview"), draft.clone(), grants.unwrap_or_default(), Placement::Card);
     let budget = Budget { llm: draft.llm_per_hour.get().max(1), notify: NOTIFY_PER_HOUR as u8 };
     let mut report = run::run(&program, Trigger::Preview, event.as_ref(), &state, shelf, budget, None, never);
@@ -646,12 +719,23 @@ fn preview_now(draft: Draft, event: Option<Event>) -> String {
     let rendered = shown.as_ref().is_some_and(|s| s.cards().len() > 1) || report.scene.is_none();
     let state = report.state.clone().or(event.is_some().then_some(state));
     let tap = event.as_ref().filter(|_| report.error.is_none()).map(|e| (e.name.as_str(), before.is_some() && before == report.scene));
-    let round = voice_core::live::round_notes(state.as_ref().map_or(0, String::len), tap);
+    let unfetched = report.error.is_none() && voice_core::live::drew_without_fetching(draft.script.as_str(), &report.calls);
+    let round = voice_core::live::round_notes(state.as_ref().map_or(0, String::len), tap, unfetched);
     *PENDING.lock().expect("pending lock") = Some(Pending { id, draft, grants: report.grants.clone(), state, store, scene: report.scene.clone(), shown });
     let mut out = match &report.error {
         None => format!("The test round ran in {} ms.", report.elapsed.as_millis()),
-        Some(e) => format!("The test round failed: {e}"),
+        Some(e) => format!(
+            "The test round failed: {e}\nNothing can be kept from a failed round, and the screen shows no button to keep it: \
+             don't ask the user to tap one. Fix it and call live_preview again; if it failed for a reason outside the \
+             program (the network, a server), try once more, then tell the user it couldn't be tested."
+        ),
     };
+    if unchanged {
+        out.push_str(
+            "\nIts script is the same as the saved program's: nothing the user asked for has changed yet. Change the \
+             script, or if the device can't do what was asked, say so plainly instead of offering this to keep.",
+        );
+    }
     for note in notes {
         out.push_str(&format!("\n{note}"));
     }
@@ -827,6 +911,7 @@ fn approve_now(id: u32, verdict: Verdict) {
         slot.take().expect("checked")
     };
     UiHandle.send(UiEvent::EndTestRound);
+    end_authoring();
     FINISHED.store(true, Ordering::Release);
     let keep = match verdict {
         Verdict::Dismiss => {
@@ -939,6 +1024,8 @@ pub struct Summary {
     pub needs_permission: Option<String>,
     pub tools: Vec<String>,
     pub hosts: Vec<String>,
+    /// The tokens its runs used, if any were counted.
+    pub usage: Option<voice_core::usage::Totals>,
 }
 
 pub fn list() -> Vec<Summary> {
@@ -963,6 +1050,7 @@ pub fn list() -> Vec<Summary> {
             needs_permission: e.needs_permission.clone(),
             tools: e.program.grants.iter().map(|g| g.tool.clone()).collect(),
             hosts: e.program.fetch_hosts.iter().map(str::to_owned).collect(),
+            usage: crate::usage::of_program(e.program.id.as_str()),
         })
         .collect()
 }
@@ -1033,13 +1121,33 @@ pub fn place(query: &str, place: Place) -> Result<(String, Place)> {
     let path = file(&entry.program.id, ".json")?;
     sdcard::write_replacing(&path, serde_json::to_string_pretty(&entry.program)?.as_bytes())?;
     save_order(&programs);
-    if let Some(scene) = entry.scene.clone().filter(|_| entry.program.enabled) {
+    if let Some(scene) = entry.scene.clone().filter(|_| entry.program.enabled && !authoring()) {
         UiHandle.send(UiEvent::LiveScene { id: entry.program.id.as_str().to_owned(), placement: entry.program.placement, scene: Box::new(scene) });
     }
     let done = (entry.program.name.as_str().to_owned(), place_of(&programs, i));
     drop(programs);
     refresh();
     Ok(done)
+}
+
+/// Moves a program one place along in the order (the order of the home screen's pages, and of
+/// the programs' cards on it); its name. At the end already, it stays.
+pub fn move_one(query: &str, toward: w7c_ui::Toward) -> Result<String> {
+    let mut programs = PROGRAMS.lock().expect("live lock");
+    let i = find(&programs, query)?;
+    let other = match toward {
+        w7c_ui::Toward::Earlier => i.checked_sub(1),
+        w7c_ui::Toward::Later => Some(i + 1).filter(|&j| j < programs.len()),
+    };
+    let name = programs[i].program.name.as_str().to_owned();
+    if let Some(other) = other {
+        programs.swap(i, other);
+        save_order(&programs);
+        drop(programs);
+        // The screen puts the programs' scenes in the order they're listed in.
+        refresh();
+    }
+    Ok(name)
 }
 
 /// Turns the home screen to a program (its page, or the page its cards are on); its name.
@@ -1060,7 +1168,7 @@ pub fn scenes() -> Vec<(Placement, Scene)> {
         .lock()
         .expect("live lock")
         .iter()
-        .filter(|e| e.program.enabled)
+        .filter(|e| e.program.enabled && !authoring())
         .filter_map(|e| e.scene.clone().map(|s| (e.program.placement, s)))
         .collect()
 }
@@ -1078,6 +1186,7 @@ pub fn delete(query: &str) -> Result<String> {
     if let Ok(path) = file(&entry.program.id, ".store") {
         std::fs::remove_dir_all(path).ok();
     }
+    crate::usage::forget_program(entry.program.id.as_str());
     UiHandle.send(UiEvent::ClearLive { id: entry.program.id.as_str().to_owned() });
     save_order(&programs);
     drop(programs);
@@ -1106,6 +1215,9 @@ pub fn refresh() {
                 detail.push_str(&format!(" · needs permission for {tool}"));
             } else if let Some(last) = &p.last {
                 detail.push_str(&format!(" · last run {last}"));
+            }
+            if let Some(usage) = &p.usage {
+                detail.push_str(&format!(" · tokens today {}, month {}", usage.today.brief(), usage.kept.brief()));
             }
             let failing = p.needs_permission.is_some() || p.last.as_deref().is_some_and(|l| l.starts_with("failed"));
             w7c_ui::LiveRow { id: p.id, name: p.name, detail, enabled: p.enabled, failing, place: p.place }

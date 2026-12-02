@@ -15,7 +15,7 @@ use voice_core::scene::{Keep, Scene, Widget};
 use voice_core::settings::{AfterAnswer, NightScreen, Percent, SleepAfter, Settings, Ssid, TIME_ZONES, Theme as ThemeChoice, TurnPages, TzString, WakeWord};
 
 use crate::events::{
-    CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesAction, NotesShown, NotesState, Question, ReminderRow, SetupStatus, Talk,
+    CaptureKind, Dictation, ListAction, LiveAction, LiveRow, NotesAction, NotesShown, NotesState, Question, ReminderRow, SetupStatus, Talk, Toward,
     UiEvent, ViewAction, WebStatus, WifiStatus,
 };
 use crate::lists_view::{Grouping, Picked, Section};
@@ -1340,6 +1340,13 @@ impl App {
                     _ => Place::FirstPage,
                 };
                 app.backend.live_action(LiveAction::Place(id.to_string(), place));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        lists_model.on_live_move(move |id, earlier| {
+            if let Some(app) = weak.upgrade() {
+                let toward = if earlier { Toward::Earlier } else { Toward::Later };
+                app.backend.live_action(LiveAction::Move(id.to_string(), toward));
             }
         });
         let weak = Rc::downgrade(self);

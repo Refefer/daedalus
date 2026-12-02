@@ -159,9 +159,9 @@ fn download(req: &mut Request) -> Result<()> {
     let mut left = end - start + 1;
     // DMA-capable internal RAM: the SD driver reads whole runs of sectors into it, where a PSRAM
     // buffer would make it read one 512-byte sector per transfer (about 4x slower).
-    let mut buf = sdcard::DmaBuffer::new(CHUNK)?;
+    let mut buf = sdcard::DmaBuffer::up_to(CHUNK)?;
     while left > 0 {
-        let want = (left as usize).min(CHUNK);
+        let want = (left as usize).min(buf.len());
         let n = f.read(&mut buf.as_mut()[..want])?;
         if n == 0 {
             anyhow::bail!("the file ended early");

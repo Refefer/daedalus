@@ -1,5 +1,6 @@
 //! The tokens the language models were asked for and answered with, by day and by model, and
-//! what they cost at the prices set on the models.
+//! what they cost at the prices set on the models. Live programs' runs are counted a second
+//! time under the program ([`ByProgram`]).
 
 use std::collections::BTreeMap;
 
@@ -67,27 +68,68 @@ impl Tokens {
         (self.input as f64 * price.0 + self.output as f64 * price.1) / 1e6
     }
 
+    /// With their cost at `price`, if one is set.
+    pub fn at(&self, price: Option<(f64, f64)>) -> Spent {
+        Spent { tokens: *self, cost: price.map(|p| self.cost(p)) }
+    }
+
     /// "12.4k in · 1.1k out · 9 requests · cost 0.04", with "about" when some were estimated.
     pub fn describe(&self, price: Option<(f64, f64)>) -> String {
-        let about = if self.estimated > 0 { "about " } else { "" };
-        let requests = if self.requests == 1 { "request" } else { "requests" };
-        let mut text = format!("{about}{} in · {} out · {} {requests}", short(self.input), short(self.output), self.requests);
+        self.at(price).describe()
+    }
+
+    /// For a narrow row: "13.5k (0.04)", the tokens both ways and their cost; "~" when some
+    /// were estimated.
+    pub fn brief(&self, price: Option<(f64, f64)>) -> String {
+        self.at(price).brief()
+    }
+}
+
+/// Tokens and what they cost: `None` when none of the models they went to has a price (models
+/// without one add nothing to the cost).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spent {
+    pub tokens: Tokens,
+    pub cost: Option<f64>,
+}
+
+impl Spent {
+    fn add(&mut self, tokens: &Tokens, price: Option<(f64, f64)>) {
+        self.tokens.add(tokens);
         if let Some(price) = price {
-            text.push_str(&format!(" · cost {}", money(self.cost(price))));
+            *self.cost.get_or_insert(0.0) += tokens.cost(price);
+        }
+    }
+
+    /// "12.4k in · 1.1k out · 9 requests · cost 0.04", with "about" when some were estimated.
+    pub fn describe(&self) -> String {
+        let t = &self.tokens;
+        let about = if t.estimated > 0 { "about " } else { "" };
+        let requests = if t.requests == 1 { "request" } else { "requests" };
+        let mut text = format!("{about}{} in · {} out · {} {requests}", short(t.input), short(t.output), t.requests);
+        if let Some(cost) = self.cost {
+            text.push_str(&format!(" · cost {}", money(cost)));
         }
         text
     }
 
     /// For a narrow row: "13.5k (0.04)", the tokens both ways and their cost; "~" when some
     /// were estimated.
-    pub fn brief(&self, price: Option<(f64, f64)>) -> String {
-        let about = if self.estimated > 0 { "~" } else { "" };
-        let total = short(self.input + self.output);
-        match price {
-            Some(price) => format!("{about}{total} ({})", money(self.cost(price))),
+    pub fn brief(&self) -> String {
+        let about = if self.tokens.estimated > 0 { "~" } else { "" };
+        let total = short(self.tokens.input + self.tokens.output);
+        match self.cost {
+            Some(cost) => format!("{about}{total} ({})", money(cost)),
             None => format!("{about}{total}"),
         }
     }
+}
+
+/// Tokens over every model, today and over all the days kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Totals {
+    pub today: Spent,
+    pub kept: Spent,
 }
 
 /// 950, 12.4k, 3.2M.
@@ -145,6 +187,42 @@ impl Ledger {
         }
         models.into_values().collect()
     }
+
+    /// The tokens of every model together; `price` gives a model's `(input, output)` prices.
+    pub fn totals(&self, today: &str, price: impl Fn(&str) -> Option<(f64, f64)>) -> Totals {
+        let mut totals = Totals::default();
+        for (day, by_model) in &self.0 {
+            for (model, tokens) in by_model {
+                let price = price(model);
+                totals.kept.add(tokens, price);
+                if day == today {
+                    totals.today.add(tokens, price);
+                }
+            }
+        }
+        totals
+    }
+}
+
+/// Tokens by live program (its id): what each program's own runs used, by day and model.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ByProgram(BTreeMap<String, Ledger>);
+
+impl ByProgram {
+    pub fn add(&mut self, program: &str, day: &str, model: &str, used: Used) {
+        self.0.entry(program.to_owned()).or_default().add(day, model, used);
+    }
+
+    /// The program's tokens, if any were counted.
+    pub fn of(&self, program: &str) -> Option<&Ledger> {
+        self.0.get(program)
+    }
+
+    /// Drops a deleted program's counts; whether there were any.
+    pub fn forget(&mut self, program: &str) -> bool {
+        self.0.remove(program).is_some()
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +263,30 @@ mod tests {
         }
         assert_eq!(ledger.0.len(), KEEP_DAYS);
         assert_eq!(ledger.since(), Some("2027-01-10"));
+    }
+
+    #[test]
+    fn a_programs_tokens_are_its_own_and_total_over_its_models() {
+        let mut programs = ByProgram::default();
+        let used = |input| Used { input, output: 10, estimated: false };
+        programs.add("news", "2026-11-22", "chat", used(1000));
+        programs.add("news", "2026-11-23", "chat", used(2000));
+        programs.add("news", "2026-11-23", "quick", used(500));
+        programs.add("weather", "2026-11-23", "quick", used(7));
+        let price = |model: &str| (model == "chat").then_some((2.0, 0.0));
+        let news = programs.of("news").unwrap().totals("2026-11-23", price);
+        assert_eq!(news.today.tokens, Tokens { input: 2500, output: 20, requests: 2, estimated: 0 });
+        assert_eq!(news.kept.tokens, Tokens { input: 3500, output: 30, requests: 3, estimated: 0 });
+        // Only the priced model costs anything.
+        assert_eq!((news.today.cost, news.kept.cost), (Some(0.004), Some(0.006)));
+        assert_eq!(news.kept.brief(), "3.5k (0.0060)");
+        let weather = programs.of("weather").unwrap().totals("2026-11-23", price);
+        assert_eq!((weather.kept.tokens.input, weather.kept.cost), (7, None));
+        assert_eq!(weather.kept.describe(), "7 in · 10 out · 1 request");
+        let again: ByProgram = serde_json::from_str(&serde_json::to_string(&programs).unwrap()).unwrap();
+        assert_eq!(again, programs);
+        assert!(programs.forget("news") && !programs.forget("news"));
+        assert!(programs.of("news").is_none() && programs.of("weather").is_some());
     }
 
     #[test]

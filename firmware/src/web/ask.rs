@@ -4,7 +4,8 @@
 //! One question at a time runs on the `ask` thread; the page polls for the answer as it streams
 //! in (so the server's task isn't held for the whole answer). Each browser conversation keeps a
 //! short history. The context is the live notes, a past recording's notes and transcript, or
-//! nothing.
+//! nothing; either way the model can read the saved notes, lists, reminders and views with the
+//! read-only tools (`agent::tools::READ_TOOLS`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,12 +16,12 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
 use serde_json::{Value, json};
-use voice_core::chat::{ChatStream, History, Message, Role, build_request};
+use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request};
 use voice_core::prompt::time_line;
 use voice_core::scene::Scene;
 use voice_core::sse::SseParser;
 use voice_core::text::ThinkFilter;
-use voice_core::tool_markup::MarkupFilter;
+use voice_core::tool_markup::{MarkupFilter, recover};
 use voice_core::web::RecordingId;
 use w7c_ui::{UiEvent, UiHandle};
 
@@ -37,11 +38,17 @@ const MAX_CONVERSATIONS: usize = 4;
 /// Most of a past recording's notes and transcript given as context.
 const MAX_NOTES_CONTEXT: usize = 8 * 1024;
 const MAX_TRANSCRIPT_CONTEXT: usize = 12 * 1024;
+/// Rounds of reading saved notes and lists before the model must answer.
+const MAX_TOOL_ROUNDS: usize = 6;
+const MAX_TOOL_RESULT: usize = 8 * 1024;
 
 const SYSTEM: &str = "You are the assistant on a small device with a screen. This question was \
-typed on the device's web page, and your answer is read there, not spoken: answer in plain text, \
-with short paragraphs or simple lists (\"- item\") when they help. Be direct and brief. If notes or \
-a transcript are given, answer from them and say so when they don't contain the answer.";
+typed on the device's web page, and your answer is read there, not spoken: answer \
+in Markdown the page renders (headings, lists, tables, code) where it helps. Be direct and brief. If notes \
+or a transcript are given, answer from them and say so when they don't contain the answer. For anything \
+about past meetings or conversations, the user's lists, reminders or saved views, read them with your \
+tools first (notes_list and notes_search find saved notes by date and keyword) instead of asking the \
+user to paste them.";
 
 /// What the page asked about.
 enum Context {
@@ -144,7 +151,7 @@ fn jobs() -> Result<&'static Mutex<Sender<Job>>> {
         return Ok(jobs);
     }
     let (tx, rx) = mpsc::channel::<Job>();
-    spawn(c"ask", Core::Core1, 3, Stack::Psram(16 * 1024), move || {
+    spawn(c"ask", Core::Core1, 3, Stack::Psram(32 * 1024), move || {
         crate::alloc::prefer_psram();
         let mut conversations: HashMap<String, (History, Instant)> = HashMap::new();
         for job in rx {
@@ -222,16 +229,63 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
     let mut messages = vec![Message::new(Role::System, system)];
     messages.extend(history.snapshot(now));
     messages.push(Message::new(Role::User, job.question.clone()));
-    let body = build_request(api.model_id(), &messages, &[], api.options());
+    let tools = crate::agent::tools::read_definitions();
+    // Rounds of the model reading what the device keeps, then its answer.
+    for round in 0.. {
+        let offered: &[Value] = if round < MAX_TOOL_ROUNDS { &tools } else { &[] };
+        let body = build_request(api.model_id(), &messages, offered, api.options());
+        let (text, calls) = stream_round(&api, &body, job.id, offered)?;
+        if calls.is_empty() {
+            break;
+        }
+        messages.push(Message::assistant_calls(text, calls.clone()));
+        for call in calls {
+            let args = serde_json::from_str::<Value>(&call.arguments).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            let result = match crate::agent::tools::read_tool(&call.name, &args) {
+                Some(Ok(text)) => clipped(text),
+                Some(Err(e)) => format!("error: {e}"),
+                None => format!("error: there is no tool named {}", call.name),
+            };
+            log::info!("ask: {}({:.200}) -> {} bytes", call.name, call.arguments, result.len());
+            messages.push(Message::tool_result(call.id, result));
+        }
+        // What was written before the calls stays, apart from what follows.
+        if ANSWER.lock().expect("answer lock").as_ref().is_some_and(|a| a.id == job.id && !a.text.trim().is_empty()) {
+            append(job.id, "\n\n");
+        }
+    }
+    let full = ANSWER.lock().expect("answer lock").as_ref().filter(|a| a.id == job.id).map(|a| a.text.clone()).unwrap_or_default();
+    history.record(vec![Message::new(Role::User, job.question.clone()), Message::new(Role::Assistant, full.clone())], now);
+    if job.show_on_device && !full.trim().is_empty() {
+        show_on_device(&job.question, &full);
+    }
+    Ok(())
+}
 
+/// A tool's result, no longer than a request should carry.
+fn clipped(mut text: String) -> String {
+    if text.len() > MAX_TOOL_RESULT {
+        let mut cut = MAX_TOOL_RESULT;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push('…');
+    }
+    text
+}
+
+/// One request: its text goes to the answer as it streams in. The text, and the calls it made
+/// to the `offered` tools (as the endpoint returned them, or as the model wrote them in its text).
+fn stream_round(api: &Api, body: &str, id: u32, offered: &[Value]) -> Result<(String, Vec<ToolCall>)> {
     let started = Instant::now();
-    let mut response = api.chat(&body)?;
+    let mut response = api.chat(body)?;
     // For saved chats: the reply as sent, and any reasoning sent apart from it.
     let (mut sent, mut reasoning) = (String::new(), String::new());
+    let mut shown = String::new();
     let mut sse = SseParser::default();
     let mut chat = ChatStream::default();
     let mut think = ThinkFilter::default();
-    // No tools here: a call the model writes as text is just left out of the answer.
     let mut markup = MarkupFilter::default();
     let mut buf = vec![0u8; 1024];
     let mut stream_error = None;
@@ -251,17 +305,20 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
             }
             Err(e) => stream_error = Some(e),
         });
-        append(job.id, &text);
+        append(id, &text);
+        shown.push_str(&text);
         if stream_error.is_some() || chat.done() {
             break;
         }
     }
     let usage = api.count_usage(chat.usage_or_estimate(body.len()));
+    let calls = chat.take_tool_calls();
     api.log("reply", || {
         serde_json::json!({
             "ms": started.elapsed().as_millis() as u64,
             "content": sent,
             "reasoning": (!reasoning.is_empty()).then_some(&reasoning),
+            "tool_calls": calls.iter().map(|c| json!({ "name": c.name, "arguments": c.arguments })).collect::<Vec<_>>(),
             "finish_reason": chat.finish_reason(),
             "usage": usage,
             "complete": chat.done(),
@@ -271,14 +328,17 @@ fn answer(job: &Job, conversations: &mut HashMap<String, (History, Instant)>) ->
     if let Some(e) = stream_error {
         anyhow::bail!(e);
     }
-    append(job.id, &markup.push(&think.finish()));
-    append(job.id, &markup.finish().0);
-    let full = ANSWER.lock().expect("answer lock").as_ref().filter(|a| a.id == job.id).map(|a| a.text.clone()).unwrap_or_default();
-    history.record(vec![Message::new(Role::User, job.question.clone()), Message::new(Role::Assistant, full.clone())], now);
-    if job.show_on_device && !full.trim().is_empty() {
-        show_on_device(&job.question, &full);
+    let ending = markup.push(&think.finish());
+    let (rest, written) = markup.finish();
+    for text in [ending, rest] {
+        append(id, &text);
+        shown.push_str(&text);
     }
-    Ok(())
+    let recovery = recover(calls, &written, offered);
+    for line in &recovery.log {
+        log::warn!("ask: tool-call markup: {line}");
+    }
+    Ok((shown, recovery.calls))
 }
 
 fn append(id: u32, text: &str) {

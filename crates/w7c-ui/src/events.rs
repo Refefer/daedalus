@@ -60,7 +60,7 @@ pub enum NotesState {
     Taking,
     /// Stopped: the last part is being transcribed and the final notes written.
     Finishing,
-    /// Final (its to-dos are on the To-do list, unless taken off).
+    /// Final (a to-do is on the To-do list once ticked there).
     Done,
 }
 
@@ -221,6 +221,16 @@ pub enum LiveAction {
     Resume(String),
     Delete(String),
     Place(String, voice_core::live::Place),
+    /// One place along in the programs' order, which is the order of the home screen's pages
+    /// and of the cards on it.
+    Move(String, Toward),
+}
+
+/// Which way a live program moves in the order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toward {
+    Earlier,
+    Later,
 }
 
 /// What the owner did with a view: the top bar's bookmark, or the browse screen's saved views.
