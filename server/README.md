@@ -34,6 +34,7 @@ History is kept per device in memory: the last 20 exchanges, forgotten after 10 
 
 ```sh
 cp .env.example .env      # set LLM_BASE_URL and LLM_MODEL
+mkdir -p models           # models kept here are built in; missing ones are downloaded
 docker compose build      # first build downloads ~1 GB of models (checksum-verified)
 docker compose run --rm tincan check   # loads models, TTS→STT loopback, probes the LLM
 docker compose up -d
