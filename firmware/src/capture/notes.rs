@@ -31,8 +31,8 @@ use voice_core::capture::{RecordingMeta, Segment};
 use voice_core::chat::{build_request, build_request_once};
 use voice_core::lists::{FromNotes, NewItem};
 use voice_core::notes::{
-    ActionItem, FinalNotes, Noted, Notes, Query, Reconciled, Tracking, Update, excerpt, final_messages, parse_at, part_bytes,
-    reconcile_messages, split_transcript, timestamp, transcript_line,
+    ActionItem, FinalNotes, Noted, Notes, Query, Reconciled, Tracking, Update, excerpt, final_messages, list_page, newest_first,
+    parse_at, part_bytes, reconcile_messages, split_transcript, timestamp, transcript_line,
 };
 use voice_core::reminders::LocalDate;
 use voice_core::settings::{Correction, Corrections};
@@ -150,11 +150,9 @@ pub fn describe(lines: usize) -> Option<String> {
 
 /// The sessions on the card with notes or a transcript, newest first.
 fn saved() -> Vec<(RecordingId, Option<RecordingMeta>)> {
-    let mut found: Vec<(RecordingId, Option<RecordingMeta>)> = std::fs::read_dir(super::ROOT)
+    let mut found: Vec<(RecordingId, Option<RecordingMeta>)> = super::scan()
+        .0
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str().and_then(RecordingId::parse))
         .filter(|id| {
             [RecordingFile::NotesData, RecordingFile::Notes, RecordingFile::Transcript].iter().any(|f| path(id, *f).exists())
         })
@@ -163,10 +161,8 @@ fn saved() -> Vec<(RecordingId, Option<RecordingMeta>)> {
             (id, meta)
         })
         .collect();
-    found.sort_by(|a, b| {
-        let key = |m: &Option<RecordingMeta>| m.as_ref().and_then(|m| m.started_unix).unwrap_or(0);
-        key(&b.1).cmp(&key(&a.1)).then_with(|| b.0.as_str().cmp(a.0.as_str()))
-    });
+    let start = |m: &Option<RecordingMeta>| m.as_ref().and_then(|m| m.started_unix);
+    found.sort_by(|a, b| newest_first((start(&a.1), a.0.as_str()), (start(&b.1), b.0.as_str())));
     found
 }
 
@@ -211,37 +207,29 @@ pub fn sessions() -> Vec<NoteSessionRow> {
         .collect()
 }
 
-/// Sessions listed for the agent.
-const LIST_MAX: usize = 30;
 /// Sessions a search looks through, newest first.
 const SEARCH_SESSIONS: usize = 100;
 const SEARCH_NOTE_HITS: usize = 8;
 const SEARCH_LINE_HITS: usize = 6;
 const SEARCH_MAX: usize = 6 * 1024;
 
-/// The saved notes on the card, for the agent: id, title, date, length, participants and topics.
-pub fn list_saved() -> String {
+/// A page of the saved notes on the card, for the agent, from the `offset`th newest on: id,
+/// title, date, length, participants and topics, and the offset of the next page.
+pub fn list_saved(offset: usize) -> String {
     let all = saved();
-    if all.is_empty() {
-        return "There are no saved notes on the memory card.".into();
-    }
-    let mut out = format!("{} saved sessions, newest first:\n", all.len());
-    for (id, meta) in all.iter().take(LIST_MAX) {
-        out.push_str(&format!("- id {}: \"{}\", {}", id.as_str(), title_of(meta), when_of(id, meta)));
+    let rows = all.iter().skip(offset).map(|(id, meta)| {
+        let mut row = format!("- id {}: \"{}\", {}", id.as_str(), title_of(meta), when_of(id, meta));
         let notes = read_notes(id).unwrap_or_default();
         if !notes.participants.is_empty() {
-            out.push_str(&format!("; with: {}", notes.participants.join(", ")));
+            row.push_str(&format!("; with: {}", notes.participants.join(", ")));
         }
         let topics: Vec<String> = notes.topics.into_iter().map(|t| t.title).collect();
         if !topics.is_empty() {
-            out.push_str(&format!("; topics: {}", topics.join(", ")));
+            row.push_str(&format!("; topics: {}", topics.join(", ")));
         }
-        out.push('\n');
-    }
-    if all.len() > LIST_MAX {
-        out.push_str(&format!("(and {} older ones; search finds those too)\n", all.len() - LIST_MAX));
-    }
-    out
+        row
+    });
+    list_page(all.len(), offset, rows)
 }
 
 /// A saved session's notes in full (capped), for the agent; with no id, the most recent.
@@ -442,7 +430,7 @@ fn unknown_id(id: &str, all: &[(RecordingId, Option<RecordingMeta>)]) -> String 
     if known.is_empty() {
         return "there are no saved notes on the memory card".into();
     }
-    format!("no saved notes with id {id}; the newest are: {} (notes_list has them all)", known.join(", "))
+    format!("no saved notes with id {id}; the newest are: {} (notes_list pages through them all)", known.join(", "))
 }
 
 fn clip(text: &mut String, max: usize) {

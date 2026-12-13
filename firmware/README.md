@@ -338,8 +338,9 @@ transcript is longer than that).
   around the moment it was said, that line marked: a to-do carries the time the model gave it,
   a decision is found within its topic's stretch by the words it shares. Ask "what did we
   decide?" during the meeting and the assistant reads the notes (`notes_get`); afterwards it
-  searches every saved session's notes and transcript (`notes_search`, `notes_list`,
-  `notes_get` with an id) and reads a stretch of a transcript as it was said (`notes_transcript`,
+  searches every saved session's notes and transcript (`notes_search`; `notes_list`, newest
+  first a page at a time, under the 4 KB the assistant reads of a tool's answer, each page giving
+  the `offset` of the next; `notes_get` with an id) and reads a stretch of a transcript as it was said (`notes_transcript`,
   from a time, about 6 KB a call). "Desi is actually Jessie" fixes a misheard name in a session's
   transcript and notes (`notes_correct`) and remembers it (Settings → Recording → Transcription
   fixes on the web page) for later transcripts, the notes model and the assistant's own

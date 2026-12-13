@@ -186,13 +186,34 @@ unsafe impl GlobalAlloc for RoutingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if in_psram_task() && layout.align() <= HEAP_ALIGN {
-            // SAFETY: `ptr` came from this allocator with this layout.
-            let p = unsafe { sys::heap_caps_realloc(ptr.cast(), new_size, PSRAM) };
-            if !p.is_null() {
-                counted(layout.size(), -(layout.size() as isize));
-                counted(new_size, new_size as isize);
-                return p.cast();
+        if in_psram_task() {
+            if layout.align() <= HEAP_ALIGN {
+                // SAFETY: `ptr` came from this allocator with this layout.
+                let p = unsafe { sys::heap_caps_realloc(ptr.cast(), new_size, PSRAM) };
+                if !p.is_null() {
+                    counted(layout.size(), -(layout.size() as isize));
+                    counted(new_size, new_size as isize);
+                    return p.cast();
+                }
+            } else {
+                // No aligned realloc in the heap API, and `System.realloc` would move the block
+                // with plain `malloc`, which puts small blocks in internal RAM: so every growing
+                // Vec or map of 8-aligned values (serde_json's `Value`, anything holding a u64)
+                // ended up there. Move it within PSRAM instead.
+                // SAFETY: a valid size and power-of-two alignment.
+                let p = unsafe { sys::heap_caps_aligned_alloc(layout.align(), new_size, PSRAM) }.cast::<u8>();
+                if !p.is_null() {
+                    // SAFETY: both blocks hold at least the bytes copied, and are distinct;
+                    // `ptr` came from this allocator with this layout, and `free` (used by
+                    // System) releases blocks from either region, aligned or not.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ptr, p, layout.size().min(new_size));
+                        System.dealloc(ptr, layout);
+                    }
+                    counted(layout.size(), -(layout.size() as isize));
+                    counted(new_size, new_size as isize);
+                    return p;
+                }
             }
         }
         // SAFETY: forwarded unchanged.

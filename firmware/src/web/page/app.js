@@ -602,6 +602,7 @@ async function loadRecordings() {
           },
         })));
   });
+  if (list.error) items.unshift(el('p', { class: 'error', text: `Some recordings may be missing: ${list.error}` }));
   $('recording-list').replaceChildren(...(items.length ? items : [el('p', { class: 'help', text: 'No recordings yet.' })]));
   if (running && !$('recordings').hidden) refreshTimer = setTimeout(() => loadRecordings().catch(() => {}), 5000);
 }
