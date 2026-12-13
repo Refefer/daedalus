@@ -343,8 +343,8 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         function_tool(
             "notes_list",
             "List the notes saved on the memory card from past note taking, newest first, with each one's id, \
-             title, date, length, participants and topics. A page at a time: it says how many there are and the \
-             offset that lists the older ones next. Page on to find older notes, or use notes_search.",
+             title, date, length, participants and topics. A page at a time: it says whether there are older ones \
+             and the offset that lists them next. Page on to find older notes, or use notes_search.",
             json!({
                 "type": "object",
                 "properties": {

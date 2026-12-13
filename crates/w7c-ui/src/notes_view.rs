@@ -5,7 +5,7 @@ use voice_core::display_text::sanitize;
 use voice_core::notes::{ActionItem, Notes, Topic, Tracking, timestamp};
 use voice_core::reminders::LocalDate;
 
-use crate::events::{NoteContext, NoteSessionRow, NotesState};
+use crate::events::{NoteContext, NoteSessionRow, NotesState, SessionPage};
 use crate::{ContextLine, NoteLine, NoteSection, NoteSession};
 
 const HEADING: i32 = 0;
@@ -16,6 +16,85 @@ const ACTION: i32 = 4;
 const QUESTION: i32 = 5;
 const ANSWERED: i32 = 6;
 const HINT: i32 = 7;
+
+/// Where "All notes" is, paging back from the newest: the start of each page on the way (the
+/// newest page starts at `None`; each older one after the last session of the page before), and
+/// where the page after the one shown starts, if there is one. Each request returns the start to
+/// ask the card for (`older_than`), or `None` when there is nothing to ask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPages {
+    starts: Vec<Option<String>>,
+    older: Option<String>,
+}
+
+impl Default for SessionPages {
+    fn default() -> Self {
+        SessionPages { starts: vec![None], older: None }
+    }
+}
+
+impl SessionPages {
+    /// Back to the newest page.
+    pub fn first(&mut self) -> Option<String> {
+        *self = SessionPages::default();
+        None
+    }
+
+    /// The page shown, again (a session deleted, or a title changed).
+    pub fn current(&self) -> Option<String> {
+        self.starts.last().cloned().flatten()
+    }
+
+    /// The next older page, if the page shown said there is one. Taken once: a second tap before
+    /// it arrives asks nothing.
+    pub fn older(&mut self) -> Option<Option<String>> {
+        let start = self.older.take()?;
+        self.starts.push(Some(start.clone()));
+        Some(Some(start))
+    }
+
+    /// The page before (newer), if this isn't the newest.
+    pub fn newer(&mut self) -> Option<Option<String>> {
+        if self.starts.len() <= 1 {
+            return None;
+        }
+        self.starts.pop();
+        self.older = None;
+        Some(self.current())
+    }
+
+    pub fn has_older(&self) -> bool {
+        self.older.is_some()
+    }
+
+    pub fn has_newer(&self) -> bool {
+        self.starts.len() > 1
+    }
+
+    /// A page arrived. One that isn't the page shown (an answer overtaken by another tap) is
+    /// dropped; an empty one that isn't the newest (its sessions were deleted meanwhile) isn't
+    /// shown either: the page before is asked for instead.
+    pub fn arrived(&mut self, page: &SessionPage) -> Arrival {
+        if page.from != self.current() {
+            return Arrival::Stale;
+        }
+        if page.rows.is_empty() && self.has_newer() {
+            return self.newer().map_or(Arrival::Stale, Arrival::Ask);
+        }
+        self.older = page.older.clone();
+        Arrival::Show
+    }
+}
+
+/// What to do with a page of "All notes" that arrived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    Show,
+    /// Not the page shown any more: dropped.
+    Stale,
+    /// Ask for this page (its `older_than`) instead.
+    Ask(Option<String>),
+}
 
 /// A page of the notes screen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -345,5 +424,50 @@ mod tests {
         let mut page = NotesPage::Todos;
         render(&Notes::default(), &mut page, NotesState::Taking, None);
         assert_eq!(page, NotesPage::Summary);
+    }
+
+    fn page(from: Option<&str>, rows: usize, older: Option<&str>) -> SessionPage {
+        let row = |i: usize| NoteSessionRow { id: format!("s{i}"), title: String::new(), detail: String::new(), active: false };
+        SessionPage { from: from.map(str::to_owned), rows: (0..rows).map(row).collect(), older: older.map(str::to_owned) }
+    }
+
+    #[test]
+    fn all_notes_pages_back_and_forth() {
+        let mut pages = SessionPages::default();
+        assert_eq!(pages.first(), None);
+        assert_eq!(pages.older(), None, "nothing older until a page says so");
+        assert_eq!(pages.arrived(&page(None, 20, Some("a"))), Arrival::Show);
+        assert!(pages.has_older() && !pages.has_newer());
+        assert_eq!(pages.older(), Some(Some("a".into())));
+        assert_eq!(pages.older(), None, "a second tap before the page arrives asks nothing");
+        assert_eq!(pages.arrived(&page(Some("a"), 20, Some("b"))), Arrival::Show);
+        assert_eq!(pages.older(), Some(Some("b".into())));
+        // An answer that comes late, for a page no longer shown, is dropped.
+        assert_eq!(pages.arrived(&page(Some("a"), 20, Some("b"))), Arrival::Stale);
+        assert_eq!(pages.arrived(&page(Some("b"), 5, None)), Arrival::Show);
+        assert!(!pages.has_older() && pages.has_newer());
+        // Deleting re-asks the page shown; back to the newer one, and to the newest.
+        assert_eq!(pages.current(), Some("b".into()));
+        assert_eq!(pages.newer(), Some(Some("a".into())));
+        assert_eq!(pages.newer(), Some(None));
+        assert_eq!(pages.newer(), None, "the newest has none newer");
+        assert_eq!(pages.current(), None);
+    }
+
+    #[test]
+    fn an_emptied_page_goes_back_one() {
+        let mut pages = SessionPages::default();
+        pages.arrived(&page(None, 20, Some("a")));
+        pages.older();
+        // Its only sessions were deleted: the newer page is asked for instead.
+        assert_eq!(pages.arrived(&page(Some("a"), 0, None)), Arrival::Ask(None));
+        assert!(!pages.has_newer());
+        // The newest page empty is shown as it is (no notes at all).
+        assert_eq!(pages.arrived(&page(None, 0, None)), Arrival::Show);
+        // Entering All notes starts again from the newest.
+        pages.arrived(&page(None, 20, Some("a")));
+        pages.older();
+        assert_eq!(pages.first(), None);
+        assert!(!pages.has_newer() && !pages.has_older());
     }
 }

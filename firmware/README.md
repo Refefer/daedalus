@@ -321,7 +321,8 @@ transcript is longer than that).
   answered (marked answered); an answer naming more than half of them is ignored. The answer is streamed, so it
   never waits out the timeout, and one cut off is read as far as it goes. If that fails, the live
   notes are finished as before. The model's title names the session in "All notes" (the notes button's **View notes**:
-  every session, the one being taken among them; a session's bin, then **Delete** within five
+  every session, the one being taken among them, 20 at a time with **Older notes** and **Newer
+  notes** to page; a session's bin, then **Delete** within five
   seconds, deletes its audio, transcript and notes, except the one running). On the notes
   screen's left, under the title and ✕ (✕ goes back to All notes when the notes were opened from
   there), three tabs (Summary with the participants and the open questions, To-dos and Decisions, every one with its
@@ -362,9 +363,13 @@ transcript is longer than that).
   the certificate once (it's made by the device; compare the fingerprint shown). The page edits
   every setting, including the assistant's endpoint, models and chat options, Wi-Fi networks
   and MCP servers; secrets show as "saved" and are kept unless replaced. It also starts, stops,
-  downloads and deletes recordings. "New code" signs every browser out. API (each with
+  downloads and deletes recordings, the newest 25 first ("Older recordings" loads the next 25;
+  the Ask picker likewise ends in "Older sessions…"). "New code" signs every browser out. API (each with
   `Authorization: Bearer <code>`): `GET /api/status`, `GET /api/schema`, `GET`/`POST
-  /api/settings`, `POST /api/token`, `GET /api/recordings`, `POST /api/recordings/<id>/ticket`,
+  /api/settings`, `POST /api/token`, `GET /api/recordings` (a page, newest first:
+  `?older_than=<id>` for the next, `limit=1–50` (25), `notes=1` for only the finished ones with
+  notes or a transcript; the answer's `older` is the next page's `older_than`, null at the
+  oldest; no total is counted, so a request reads only its page), `POST /api/recordings/<id>/ticket`,
   `DELETE /api/recordings/<id>`, `POST /api/capture` (`{"action":"start"|"stop", ...}`),
   `POST /api/ask` (`{"question", "context": "live"|"none"|<recording id>, "conversation"?}`) then
   `GET /api/ask/<job>?from=<chars>` until `done`; downloads are `GET /dl/<ticket>/<file>`

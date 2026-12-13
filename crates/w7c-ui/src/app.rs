@@ -97,8 +97,9 @@ pub trait Backend {
     fn new_mcp_token(&self);
     /// Starts a recording or note taking (the top bar's notes button).
     fn start_capture(&self, kind: CaptureKind);
-    /// Lists the sessions with notes on the card (answered with `UiEvent::NoteSessions`).
-    fn list_notes(&self);
+    /// Lists a page of the sessions with notes on the card: the newest, or the ones after the
+    /// session `older_than` (answered with `UiEvent::NoteSessions`).
+    fn list_notes(&self, older_than: Option<String>);
     /// Opens a session's notes from the card (answered with `UiEvent::Notes`).
     fn open_notes(&self, id: &str);
     /// Stops the recording or note taking (the top bar's chip, the notes screen's Stop).
@@ -257,6 +258,8 @@ pub struct App {
     /// The page of the notes shown, and the page each row on the left opens.
     notes_page: RefCell<NotesPage>,
     notes_pages: RefCell<Vec<NotesPage>>,
+    /// Where "All notes" is, paging back from the newest.
+    session_pages: RefCell<notes_view::SessionPages>,
     /// How the lists screen groups a list holding to-dos from notes.
     lists_grouping: Cell<Grouping>,
     /// The to-do or decision the context sheet is open on: its session and which.
@@ -348,6 +351,7 @@ impl App {
             lists_loaded: Cell::new(false),
             notes_page: RefCell::new(NotesPage::Summary),
             notes_pages: RefCell::new(Vec::new()),
+            session_pages: RefCell::default(),
             lists_grouping: Cell::new(Grouping::default()),
             context: RefCell::new(None),
             shown: RefCell::new(Vec::new()),
@@ -648,9 +652,22 @@ impl App {
                     model.set_lines(ModelRc::new(VecModel::from(shown.lines)));
                 }
             }
-            UiEvent::NoteSessions(rows) => {
+            UiEvent::NoteSessions(page) => {
+                let arrival = self.session_pages.borrow_mut().arrived(&page);
+                match arrival {
+                    notes_view::Arrival::Show => {}
+                    notes_view::Arrival::Stale => return,
+                    notes_view::Arrival::Ask(start) => {
+                        self.backend.list_notes(start);
+                        return;
+                    }
+                }
                 let model = self.window.global::<NotesModel>();
-                model.set_sessions(ModelRc::new(VecModel::from(notes_view::session_rows(rows))));
+                let pages = self.session_pages.borrow();
+                model.set_has_older(pages.has_older());
+                model.set_has_newer(pages.has_newer());
+                drop(pages);
+                model.set_sessions(ModelRc::new(VecModel::from(notes_view::session_rows(page.rows))));
                 self.go(Go::Notes(NotesShowing::All));
                 self.render_notes();
             }
@@ -1240,7 +1257,7 @@ impl App {
                 let picked = lists_view::picked(&app.lists.borrow(), i as usize);
                 match picked {
                     Picked::Section(shown) => *app.lists_section.borrow_mut() = shown,
-                    Picked::Notes => app.backend.list_notes(),
+                    Picked::Notes => app.backend.list_notes(app.session_pages.borrow_mut().first()),
                 }
                 app.render_lists();
             }
@@ -1381,7 +1398,19 @@ impl App {
             }
         });
         let notes_model = self.window.global::<NotesModel>();
-        notes_model.on_browse(on(|app| app.backend.list_notes()));
+        notes_model.on_browse(on(|app| app.backend.list_notes(app.session_pages.borrow_mut().first())));
+        notes_model.on_older_sessions(on(|app| {
+            let start = app.session_pages.borrow_mut().older();
+            if let Some(start) = start {
+                app.backend.list_notes(start);
+            }
+        }));
+        notes_model.on_newer_sessions(on(|app| {
+            let start = app.session_pages.borrow_mut().newer();
+            if let Some(start) = start {
+                app.backend.list_notes(start);
+            }
+        }));
         notes_model.on_stop(on(|app| app.backend.stop_capture()));
         let weak = Rc::downgrade(self);
         notes_model.on_track_todo(move |i, on| {
@@ -1422,15 +1451,17 @@ impl App {
                 if shown {
                     *app.notes.borrow_mut() = None;
                 }
-                app.backend.notes_action(NotesAction::Delete { id: id.to_string() });
+                let page = app.session_pages.borrow().current();
+                app.backend.notes_action(NotesAction::Delete { id: id.to_string(), page });
             }
         });
         notes_model.on_close(on(|app| {
             let from_all = app.view.get().base() == Base::Notes(NotesShowing::Session { from_all: true });
             app.go(Go::CloseNotes);
             if from_all {
-                // Back to All notes (asked again: a title may have changed since).
-                app.backend.list_notes();
+                // Back to the same page of All notes (asked again: a title may have changed).
+                let start = app.session_pages.borrow().current();
+                app.backend.list_notes(start);
             }
             app.render_notes();
         }));

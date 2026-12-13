@@ -1308,17 +1308,6 @@ pub fn transcript_line(ms: u64, text: &str) -> String {
     format!("[{}] {}", timestamp(ms), text.trim())
 }
 
-/// The order saved sessions are listed in, given each one's start (Unix time) and id: newest
-/// first, then by id (newest first too, for ids made from the time); sessions with no known start
-/// come after all the others, and of those, ones named for the time before ones named for the
-/// boot (`boot-…`, made when the clock wasn't set), which can't be dated.
-pub fn newest_first(a: (Option<i64>, &str), b: (Option<i64>, &str)) -> std::cmp::Ordering {
-    fn rank((start, id): (Option<i64>, &str)) -> (Option<i64>, bool, &str) {
-        (start, !id.starts_with("boot-"), id)
-    }
-    rank(b).cmp(&rank(a))
-}
-
 /// What one `notes_list` page holds at most, its first and last lines included: under the 4 KB
 /// the assistant reads of a tool's answer, so the line saying how to go on is never cut off.
 pub const LIST_PAGE_MAX: usize = 3584;
@@ -1327,37 +1316,38 @@ const LIST_FRAME: usize = 256;
 /// One session's line at most (characters), so a page always lists several.
 const LIST_ROW_MAX: usize = 320;
 
-/// One page of the saved sessions, for `notes_list`: `total` sessions in all, newest first, and
-/// `rows` their lines from position `offset` on, read only as far as the page needs (each may
-/// read a file). As many as fit in [`LIST_PAGE_MAX`], at least one; while older ones remain, it
-/// ends with the offset to ask for next.
-pub fn list_page(total: usize, offset: usize, rows: impl IntoIterator<Item = String>) -> String {
-    if total == 0 {
-        return "There are no saved notes on the memory card.".into();
-    }
-    if offset >= total {
-        return format!(
-            "There are {total} saved sessions, so offset {offset} is past the oldest of them; offset 0 lists the newest."
-        );
-    }
+/// One page of the saved sessions, for `notes_list`: `rows` are the lines of the sessions from
+/// position `offset` on, newest first, read only as far as the page needs (each may read a file);
+/// `older` says whether sessions after the last of `rows` remain. As many rows as fit in
+/// [`LIST_PAGE_MAX`], at least one; while older ones remain, it ends with the offset to ask for
+/// next. No total: counting the sessions would mean looking at every one on the card.
+pub fn list_page(offset: usize, rows: impl IntoIterator<Item = String>, older: bool) -> String {
     let mut shown = Vec::new();
     let mut bytes = 0;
-    for row in rows.into_iter().take(total - offset) {
+    let mut cut = false;
+    for row in rows {
         let row = clip(&row, LIST_ROW_MAX);
         if !shown.is_empty() && bytes + row.len() + 1 > LIST_PAGE_MAX - LIST_FRAME {
+            cut = true;
             break;
         }
         bytes += row.len() + 1;
         shown.push(row);
     }
+    if shown.is_empty() {
+        return match offset {
+            0 => "There are no saved notes on the memory card.".into(),
+            _ => format!("There are no saved notes from offset {offset} on: that is past the oldest. Offset 0 lists the newest."),
+        };
+    }
     let end = offset + shown.len();
-    let mut out = format!("{total} saved sessions, newest first; these are {} to {end}:\n", offset + 1);
+    let mut out = format!("Saved notes, newest first; these are {} to {end}:\n", offset + 1);
     for row in shown {
         out.push_str(&row);
         out.push('\n');
     }
-    if end < total {
-        out.push_str(&format!("({} older ones: call notes_list with offset {end} for the next page)", total - end));
+    if cut || older {
+        out.push_str(&format!("(there are older ones: call notes_list with offset {end} for the next page)"));
     } else {
         out.push_str("(that is the oldest)");
     }
@@ -1812,41 +1802,16 @@ mod tests {
         assert_eq!(tracking, vec![Tracking::Untracked, Tracking::Dismissed, Tracking::Listed]);
     }
 
-    #[test]
-    fn sessions_are_listed_newest_first() {
-        let mut sessions = [
-            (Some(1_000), "20261101-090000"),
-            (None, "boot-12-340"),
-            (Some(3_000), "20261210-140000"),
-            (None, "20261205-100000"),
-            (Some(2_000), "20261120-160000"),
-            (Some(3_000), "20261210-140000-2"),
-        ];
-        sessions.sort_by(|a, b| newest_first(*a, *b));
-        let ids: Vec<&str> = sessions.iter().map(|s| s.1).collect();
-        assert_eq!(
-            ids,
-            [
-                "20261210-140000-2",
-                "20261210-140000",
-                "20261120-160000",
-                "20261101-090000",
-                "20261205-100000",
-                "boot-12-340"
-            ],
-            "by start, newest first; then by id; sessions with no known start last"
-        );
-    }
-
     fn rows(n: usize, width: usize) -> Vec<String> {
         (0..n).map(|i| format!("- id s{i}: \"{}\"", "x".repeat(width))).collect()
     }
 
-    /// Every page of `all`, asked for as the footers say, and the rows they list.
+    /// Every page of `all`, asked for as the footers say, and the rows they list. Each call is
+    /// given what the pager would: the rows from the offset on, and whether more follow those.
     fn every_page(all: &[String]) -> (Vec<String>, Vec<String>) {
         let (mut pages, mut listed, mut offset) = (Vec::new(), Vec::new(), 0);
         loop {
-            let page = list_page(all.len(), offset, all[offset..].iter().cloned());
+            let page = list_page(offset, all[offset..].iter().cloned(), false);
             listed.extend(page.lines().filter(|l| l.starts_with("- ")).map(str::to_owned));
             let next = page.rsplit_once("with offset ").and_then(|(_, rest)| rest.split(' ').next()?.parse().ok());
             pages.push(page);
@@ -1869,8 +1834,8 @@ mod tests {
         for page in &pages {
             assert!(page.len() <= LIST_PAGE_MAX, "{} bytes", page.len());
         }
-        assert!(pages[0].starts_with("57 saved sessions, newest first; these are 1 to "));
-        assert!(pages[0].contains("older ones: call notes_list with offset "));
+        assert!(pages[0].starts_with("Saved notes, newest first; these are 1 to "));
+        assert!(pages[0].contains("there are older ones: call notes_list with offset "));
         assert!(pages.last().unwrap().ends_with("(that is the oldest)"));
     }
 
@@ -1893,13 +1858,16 @@ mod tests {
     #[test]
     fn a_short_list_is_one_page() {
         let all = rows(3, 20);
-        let page = list_page(3, 0, all.iter().cloned());
+        let page = list_page(0, all.iter().cloned(), false);
         assert_eq!(page.lines().count(), 5);
-        assert!(page.starts_with("3 saved sessions, newest first; these are 1 to 3:\n"));
+        assert!(page.starts_with("Saved notes, newest first; these are 1 to 3:\n"));
         assert!(page.ends_with("(that is the oldest)"));
-        assert_eq!(list_page(0, 0, []), "There are no saved notes on the memory card.");
-        assert!(list_page(3, 3, []).contains("past the oldest"));
-        assert!(list_page(3, 1, all[1..].iter().cloned()).contains("these are 2 to 3:"));
+        assert_eq!(list_page(0, [], false), "There are no saved notes on the memory card.");
+        assert!(list_page(3, [], false).contains("past the oldest"));
+        assert!(list_page(1, all[1..].iter().cloned(), false).contains("these are 2 to 3:"));
+        // Older ones the pager knows of beyond these rows.
+        let page = list_page(0, all.iter().cloned(), true);
+        assert!(page.ends_with("(there are older ones: call notes_list with offset 3 for the next page)"));
     }
 
     #[test]

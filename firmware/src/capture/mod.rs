@@ -21,7 +21,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys;
 use serde_json::{Value, json};
-use voice_core::capture::{RecordingMeta, Segment, Segmenter, SegmenterConfig, SessionKind, clean_title, wav_header};
+use voice_core::capture::{
+    PageFrom, RecordingMeta, Segment, Segmenter, SegmenterConfig, SessionKind, clean_title, newest_first, page, wav_header,
+};
 use voice_core::settings::WakeWhileRecording;
 use voice_core::web::RecordingId;
 use w7c_ui::{CaptureKind, CaptureStatus, Speaker, UiEvent, UiHandle};
@@ -479,7 +481,7 @@ pub fn duration_words(seconds: u64) -> String {
 /// its end, if it couldn't. The names are all read before any recording's files are opened: the
 /// folder isn't read again between those, and a folder read that fails ends the listing, so it
 /// says so rather than leaving the rest out unnoticed.
-pub(crate) fn scan() -> (Vec<RecordingId>, Option<String>) {
+fn scan() -> (Vec<RecordingId>, Option<String>) {
     let mut ids = Vec::new();
     let entries = match fs::read_dir(ROOT) {
         Ok(entries) => entries,
@@ -508,16 +510,38 @@ pub(crate) fn scan() -> (Vec<RecordingId>, Option<String>) {
     (ids, None)
 }
 
-/// Every recording on the card, newest first, with file sizes; and the card's space.
-pub fn list() -> Result<Value> {
+/// The recordings' ids, newest first ([`newest_first`]), and why the folder couldn't be read to
+/// its end, if it couldn't: names only, nothing opened.
+pub(crate) fn sorted_ids() -> (Vec<RecordingId>, Option<String>) {
+    let (mut ids, error) = scan();
+    ids.sort_by(newest_first);
+    (ids, error)
+}
+
+/// Whether a recording has notes or a transcript (a note taking session, or a recording the
+/// note taker worked on).
+pub(crate) fn has_notes(id: &RecordingId) -> bool {
+    [RecordingFile::NotesData, RecordingFile::Notes, RecordingFile::Transcript].iter().any(|f| path(id, *f).exists())
+}
+
+/// The most the web page gets in one page.
+pub const LIST_MAX: usize = 50;
+
+/// A page of the recordings on the card, newest first, with file sizes; the card's space; and
+/// `older`, where the next page starts. With `notes_only`, the ones with notes or a transcript
+/// that aren't running (what can be asked about). Only the page's recordings are opened.
+pub fn list(from: &PageFrom, limit: usize, notes_only: bool) -> Result<Value> {
     let space = sdcard::space();
     let active = active_id();
-    let mut recordings = Vec::new();
-    let (ids, mut error) = scan();
-    // The first file that couldn't be read, beside any folder error: the listing goes on without it.
+    let (ids, mut error) = sorted_ids();
+    let paged = page(&ids, from, limit.min(LIST_MAX), |id| {
+        !notes_only || (active.as_deref() != Some(id.as_str()) && has_notes(id))
+    });
+    // The first file that couldn't be read, beside any folder error: the page goes on without it.
     let mut unread = None;
-    for id in ids {
-        let meta = match fs::read(dir(&id).join("meta.json")) {
+    let mut recordings = Vec::with_capacity(paged.indices.len());
+    for id in paged.indices.iter().map(|&i| &ids[i]) {
+        let meta = match fs::read(dir(id).join("meta.json")) {
             Ok(bytes) => serde_json::from_slice::<RecordingMeta>(&bytes).ok(),
             Err(e) => {
                 unread.get_or_insert_with(|| format!("{}/meta.json: {e}", id.as_str()));
@@ -526,7 +550,7 @@ pub fn list() -> Result<Value> {
         };
         let mut files = serde_json::Map::new();
         for file in RecordingFile::ALL {
-            match fs::metadata(path(&id, file)) {
+            match fs::metadata(path(id, file)) {
                 Ok(m) => {
                     files.insert(file.name().into(), m.len().into());
                 }
@@ -551,16 +575,12 @@ pub fn list() -> Result<Value> {
             None => unread,
         });
     }
-    let key = |v: &Value| (v["meta"]["started_unix"].as_i64(), v["id"].as_str().unwrap_or("").to_owned());
-    recordings.sort_by(|a, b| {
-        let (a, b) = (key(a), key(b));
-        voice_core::notes::newest_first((a.0, &a.1), (b.0, &b.1))
-    });
     Ok(json!({
         "card": sdcard::mounted(),
         "total_bytes": space.map(|s| s.0),
         "free_bytes": space.map(|s| s.1),
         "recordings": recordings,
+        "older": paged.older.as_ref().map(RecordingId::as_str),
         "error": error,
     }))
 }
