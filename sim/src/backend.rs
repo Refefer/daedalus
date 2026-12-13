@@ -78,8 +78,9 @@ impl Backend for FakeBackend {
         self.later(Duration::ZERO, move || UiEvent::Capture(Some(CaptureStatus { kind, elapsed_s: 0 })));
     }
 
-    fn list_notes(&self) {
-        println!("list notes");
+    fn list_notes(&self, older_than: Option<String>) {
+        println!("list notes older than {older_than:?}");
+        self.later(Duration::ZERO, move || UiEvent::NoteSessions(crate::states::sample_sessions(older_than.as_deref())));
     }
 
     fn open_notes(&self, id: &str) {

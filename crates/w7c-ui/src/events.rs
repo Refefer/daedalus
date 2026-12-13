@@ -85,8 +85,9 @@ pub enum NotesAction {
     /// Asks what was noted and said around a to-do or a decision (answered with
     /// [`UiEvent::NoteContext`]).
     Context { id: String, noted: Noted },
-    /// Deletes a saved session from the card: its audio, transcript and notes.
-    Delete { id: String },
+    /// Deletes a saved session from the card: its audio, transcript and notes; then sends the
+    /// page of "All notes" that starts after `page` again (the page it was deleted from).
+    Delete { id: String, page: Option<String> },
 }
 
 /// What a session has on one of its to-dos or decisions, for the context sheet.
@@ -100,6 +101,16 @@ pub struct NoteContext {
     pub date: Option<LocalDate>,
     /// `None`: the session's notes are gone, or no longer have it.
     pub context: Option<Context>,
+}
+
+/// A page of "All notes": where it was asked to start (`older_than`, so an answer that comes
+/// late is known for what it is), its sessions, newest first, and where the next (older) page
+/// starts, when there is one: that page is asked for with this id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPage {
+    pub from: Option<String>,
+    pub rows: Vec<NoteSessionRow>,
+    pub older: Option<String>,
 }
 
 /// A saved session in "All notes".
@@ -321,8 +332,8 @@ pub enum UiEvent {
     NotesUpdated(Box<NotesShown>),
     /// What was asked for with [`NotesAction::Context`].
     NoteContext(Box<NoteContext>),
-    /// The sessions with notes on the memory card ("All notes").
-    NoteSessions(Vec<NoteSessionRow>),
+    /// A page of the sessions with notes on the memory card ("All notes").
+    NoteSessions(SessionPage),
     /// Rows for Settings → About.
     About(Vec<(String, String)>),
     /// Rows for Settings → Assistant: the tokens each language model used.

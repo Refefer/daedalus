@@ -16,7 +16,7 @@ mod view;
 
 pub use app::{App, Backend, CanvasView, Change, LocalTime, ScreenPower, WidgetInput};
 pub use events::{
-    BatteryLevel, CaptureKind, CaptureStatus, Dictation, ListAction, LiveAction, LiveRow, NoteContext, NoteSessionRow, NotesAction, NotesShown, NotesState, Question, ReminderRow, SetupStatus, Talk, Toward, UiEvent, UiHandle, ViewAction, WebStatus,
+    BatteryLevel, CaptureKind, CaptureStatus, Dictation, ListAction, LiveAction, LiveRow, NoteContext, NoteSessionRow, NotesAction, NotesShown, NotesState, Question, ReminderRow, SessionPage, SetupStatus, Talk, Toward, UiEvent, UiHandle, ViewAction, WebStatus,
     WifiStatus,
 };
 pub use scene_view::probe_data;

@@ -11,7 +11,7 @@ use voice_core::settings::{Settings, Theme, WifiNetwork};
 use w7c_ui::slint::{ComponentHandle, Model, ModelRc, VecModel};
 use w7c_ui::{
     App, AssistantState, BatteryLevel, Question, SettingsModel, SetupStatus, Speaker, Status, TimerChip, UiEvent,
-    CaptureKind, CaptureStatus, KeyboardModel, ListsModel, NoteSessionRow, NotesModel, NotesShown, NotesState, ReminderRow, WebStatus,
+    CaptureKind, CaptureStatus, KeyboardModel, ListsModel, NoteSessionRow, NotesModel, NotesShown, NotesState, ReminderRow, SessionPage, WebStatus,
     WifiStatus,
 };
 
@@ -83,7 +83,9 @@ pub const ALL: &[(&str, &str)] = &[
     ("notes-decisions", "final notes: every decision"),
     ("notes-final-topic", "final notes: one topic of the outline, with its to-dos"),
     ("notes-context", "final notes: a decision tapped: what was said around it, and the topic's notes"),
-    ("notes-all", "the notes screen: every saved session"),
+    ("notes-all", "the notes screen: the newest page of saved sessions, with Older"),
+    ("notes-all-older", "all notes: a page further back, with Newer and Older"),
+    ("notes-all-last", "all notes: the oldest page, with Newer only"),
     ("notes-menu", "the notes button's choice"),
     ("notes-delete", "all notes, the first one's bin tapped (Delete to confirm)"),
     ("lists", "the lists screen: a list with items done and to do"),
@@ -521,9 +523,21 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
                 _ => {}
             }
         }
-        "notes-all" => app.handle(UiEvent::NoteSessions(sample_sessions())),
+        "notes-all" => app.handle(UiEvent::NoteSessions(sample_sessions(None))),
+        "notes-all-older" | "notes-all-last" => {
+            // As if Older were tapped (once, or until the oldest), each page as the card sends it.
+            let mut page = sample_sessions(None);
+            app.handle(UiEvent::NoteSessions(page.clone()));
+            let times = if name == "notes-all-older" { 1 } else { usize::MAX };
+            for _ in 0..times {
+                let Some(older) = page.older.clone() else { break };
+                app.window().global::<NotesModel>().invoke_older_sessions();
+                page = sample_sessions(Some(&older));
+                app.handle(UiEvent::NoteSessions(page.clone()));
+            }
+        }
         "notes-delete" => {
-            app.handle(UiEvent::NoteSessions(sample_sessions()));
+            app.handle(UiEvent::NoteSessions(sample_sessions(None)));
             // The first session's bin.
             let at = w7c_ui::slint::LogicalPosition::new(760.0, 128.0);
             let window = app.window().window();
@@ -686,15 +700,38 @@ pub fn sample_context(id: &str, noted: Noted) -> w7c_ui::NoteContext {
     w7c_ui::NoteContext { id: id.into(), noted, session: shown.title, date: LocalDate::parse("2026-10-29"), context }
 }
 
-fn sample_sessions() -> Vec<NoteSessionRow> {
-    [
+/// A page of 45 sample sessions as the card would send it: the newest, or the ones after
+/// `older_than` (paged by the same code as the device).
+pub fn sample_sessions(older_than: Option<&str>) -> SessionPage {
+    use voice_core::capture::{PageFrom, newest_first, page};
+    use voice_core::web::RecordingId;
+    const TITLES: [&str; 6] = ["Weekly sync", "Design review", "Pilot planning", "One-on-one", "Hiring loop", "Roadmap"];
+    let named = [
         ("20261030-124225", "Launch planning", "Today 12:42 · 12 min"),
         ("20261029-160010", "Kitchen remodel", "Yesterday 16:00 · 48 min"),
         ("20261027-091500", "Weekly sync", "Mon 27 Oct 09:15 · 31 min"),
-    ]
-    .into_iter()
-    .map(|(id, title, detail)| NoteSessionRow { id: id.into(), title: title.into(), detail: detail.into(), active: false })
-    .collect()
+    ];
+    let mut all: Vec<(RecordingId, String, String)> =
+        named.iter().map(|(id, title, detail)| (RecordingId::parse(id).unwrap(), (*title).to_owned(), (*detail).to_owned())).collect();
+    for i in 0..42u8 {
+        let (month, day) = (10 - i / 28, 26 - i % 26);
+        let id = RecordingId::from_time(2026, month, day, 9 + i % 8, 0, 0);
+        all.push((id, TITLES[usize::from(i) % TITLES.len()].to_owned(), format!("2026-{month:02}-{day:02} {:02}:00 · {} min", 9 + i % 8, 20 + i)));
+    }
+    all.sort_by(|a, b| newest_first(&a.0, &b.0));
+    all.dedup_by(|a, b| a.0 == b.0);
+    let ids: Vec<RecordingId> = all.iter().map(|s| s.0.clone()).collect();
+    let from = older_than.and_then(RecordingId::parse).map_or(PageFrom::Newest, PageFrom::OlderThan);
+    let paged = page(&ids, &from, 20, |_| true);
+    SessionPage {
+        from: older_than.map(str::to_owned),
+        rows: paged
+            .indices
+            .iter()
+            .map(|&i| NoteSessionRow { id: all[i].0.as_str().into(), title: all[i].1.clone(), detail: all[i].2.clone(), active: false })
+            .collect(),
+        older: paged.older.map(|id| id.as_str().to_owned()),
+    }
 }
 
 pub fn sample_lists() -> voice_core::lists::Lists {
@@ -793,3 +830,4 @@ pub fn sample_reminders() -> Vec<ReminderRow> {
         ReminderRow { id: 3, label: "Take out the bins".into(), when: "Thursday, November 5 at 19:00, every week".into() },
     ]
 }
+

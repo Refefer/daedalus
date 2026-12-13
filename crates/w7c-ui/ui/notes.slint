@@ -61,8 +61,13 @@ export global NotesModel {
     // Showing the list of saved sessions instead of one session's notes.
     in-out property <bool> browsing;
     in property <[NoteSession]> sessions;
+    // All notes is shown a page at a time: whether there's an older (newer) page to go to.
+    in property <bool> has-older;
+    in property <bool> has-newer;
     callback select(int);
     callback browse();
+    callback older-sessions();
+    callback newer-sessions();
     callback open-session(string);
     // Deletes a saved session (its audio, transcript and notes) from the card.
     callback delete-session(string);
@@ -139,6 +144,39 @@ component SessionRow inherits Rectangle {
         running: root.armed;
         triggered => {
             root.armed = false;
+        }
+    }
+}
+
+// "Newer notes" above a page of All notes, "Older notes" below it.
+component PageRow inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    callback clicked();
+    height: 48px;
+    background: touch.pressed ? Theme.surface-high : transparent;
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        Image {
+            source: root.icon;
+            colorize: Theme.accent;
+            width: 20px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.text;
+            font-size: 16px;
+            color: Theme.accent;
+            vertical-alignment: center;
         }
     }
 }
@@ -409,17 +447,34 @@ export component NotesView inherits Rectangle {
             x: 8px;
             width: parent.width - 16px;
             vertical-stretch: 1;
-            if NotesModel.sessions.length == 0: Text {
+            if NotesModel.sessions.length == 0 && !NotesModel.has-newer: Text {
                 text: "No notes saved yet.";
                 font-size: 18px;
                 color: Theme.text-dim;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
-            ListView {
-                mouse-drag-pan-enabled: true;
-                for session in NotesModel.sessions: SessionRow {
-                    session: session;
+            VerticalLayout {
+                if NotesModel.has-newer: PageRow {
+                    text: "Newer notes";
+                    icon: Icons.up;
+                    clicked => {
+                        NotesModel.newer-sessions();
+                    }
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    mouse-drag-pan-enabled: true;
+                    for session in NotesModel.sessions: SessionRow {
+                        session: session;
+                    }
+                }
+                if NotesModel.has-older: PageRow {
+                    text: "Older notes";
+                    icon: Icons.down;
+                    clicked => {
+                        NotesModel.older-sessions();
+                    }
                 }
             }
         }

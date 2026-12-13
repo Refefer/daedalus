@@ -126,8 +126,17 @@ impl Backend for FirmwareBackend {
         }
     }
 
-    fn list_notes(&self) {
-        UiHandle.send(UiEvent::NoteSessions(crate::capture::notes::sessions()));
+    fn list_notes(&self, older_than: Option<String>) {
+        // A page of sessions read from the card: off the UI thread, so the screen never waits.
+        let spawned = crate::task::spawn(c"notes-list", Core::Core1, 3, crate::task::Stack::Psram(12 * 1024), move || {
+            crate::alloc::prefer_psram();
+            UiHandle.send(UiEvent::NoteSessions(crate::capture::notes::sessions(older_than.as_deref())));
+            // SAFETY: plain query of the running task, which is about to end.
+            crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
+        });
+        if let Err(e) = spawned {
+            log::warn!("listing notes: {e:#}");
+        }
     }
 
     fn open_notes(&self, id: &str) {
@@ -159,10 +168,10 @@ impl Backend for FirmwareBackend {
                     UiHandle.send(UiEvent::NoteContext(Box::new(crate::capture::notes::context(&id, noted))));
                     None
                 }
-                NotesAction::Delete { id } => {
+                NotesAction::Delete { id, page } => {
                     let deleted = RecordingId::parse(&id).ok_or_else(|| anyhow::anyhow!("no such notes")).and_then(|id| crate::capture::delete(&id));
-                    // The list again, without it (or with it, if it couldn't go).
-                    UiHandle.send(UiEvent::NoteSessions(crate::capture::notes::sessions()));
+                    // The page again, without it (or with it, if it couldn't go).
+                    UiHandle.send(UiEvent::NoteSessions(crate::capture::notes::sessions(page.as_deref())));
                     match deleted {
                         Ok(()) => Some("Deleted those notes, with their audio and transcript.".to_owned()),
                         Err(e) => Some(format!("Couldn't delete those notes: {e:#}.")),

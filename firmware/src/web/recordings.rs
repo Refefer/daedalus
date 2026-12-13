@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use esp_idf_svc::sys;
 use serde_json::{Value, json};
-use voice_core::capture::SessionKind;
+use voice_core::capture::{PageFrom, SessionKind};
 use voice_core::web::{RangeRequest, RecordingId, parse_range};
 
 use super::httpd::{Method, Request, Server};
@@ -35,10 +35,7 @@ struct Ticket {
 static TICKETS: Mutex<Vec<Ticket>> = Mutex::new(Vec::new());
 
 pub fn routes(server: &mut Server) -> Result<()> {
-    server.route(Method::Get, "/api/recordings", authed(|req| match capture::list() {
-        Ok(list) => req.json(200, &list),
-        Err(e) => req.json(500, &json!({ "error": format!("{e:#}") })),
-    }))?;
+    server.route(Method::Get, "/api/recordings", authed(get_recordings))?;
     server.route(Method::Post, "/api/recordings/*", authed(post_recording))?;
     server.route(Method::Delete, "/api/recordings/*", authed(|req| {
         let Some(id) = recording_id(req.path()) else { return req.json(404, &json!({ "error": "no such recording" })) };
@@ -50,6 +47,34 @@ pub fn routes(server: &mut Server) -> Result<()> {
     server.route(Method::Post, "/api/capture", authed(post_capture))?;
     server.route(Method::Get, "/dl/*", download)?;
     Ok(())
+}
+
+/// Recordings on a page, unless the query says otherwise.
+const PAGE: usize = 25;
+
+/// `GET /api/recordings[?older_than=<id>][&limit=<1–50>][&notes=1]`: a page of the recordings,
+/// newest first, with `older` (the `older_than` of the next page, or null at the oldest). With
+/// `notes=1`, only the ones with notes or a transcript that aren't running.
+fn get_recordings(req: &mut Request) -> Result<()> {
+    let from = match req.query("older_than") {
+        None => PageFrom::Newest,
+        Some(id) => match RecordingId::parse(&id) {
+            Some(id) => PageFrom::OlderThan(id),
+            None => return req.json(400, &json!({ "error": "older_than must be a recording's id" })),
+        },
+    };
+    let limit = match req.query("limit") {
+        None => PAGE,
+        Some(n) => match n.parse::<usize>() {
+            Ok(n) => n.clamp(1, capture::LIST_MAX),
+            Err(_) => return req.json(400, &json!({ "error": format!("limit must be a number from 1 to {}", capture::LIST_MAX) })),
+        },
+    };
+    let notes_only = req.query("notes").is_some_and(|v| v == "1");
+    match capture::list(&from, limit, notes_only) {
+        Ok(list) => req.json(200, &list),
+        Err(e) => req.json(500, &json!({ "error": format!("{e:#}") })),
+    }
 }
 
 /// The id in `/api/recordings/<id>[/...]`.

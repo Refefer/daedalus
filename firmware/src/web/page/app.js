@@ -388,22 +388,51 @@ window.addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); 
 let conversation = null;
 let asking = null; // { job, from, node, text }
 
+/** The Ask picker's last option, which loads the next page of sessions in its place. */
+const OLDER = '__older';
+/** Where the picker's next page of sessions starts (null: it has them all). */
+let askOlder = null;
+
+/** Options for a page of sessions with notes (the device sends only those, newest first). */
+const sessionOptions = (list) => list.recordings.map((r) => {
+  const m = r.meta || {};
+  return el('option', { value: r.id, text: `${m.title || 'Notes'} (${m.started || r.id})` });
+});
+
+/** The picker's "Older sessions…" option, while there are more. */
+function setAskOlder(select, older) {
+  askOlder = older || null;
+  const last = select.options[select.options.length - 1];
+  if (last && last.value === OLDER) last.remove();
+  if (askOlder) select.append(el('option', { value: OLDER, text: 'Older sessions…' }));
+}
+
 async function loadAsk() {
-  const [{ data: list }, { data: status }] = await Promise.all([api('/api/recordings'), api('/api/status')]);
+  const [{ data: list }, { data: status }] = await Promise.all([api('/api/recordings?notes=1&limit=30'), api('/api/status')]);
   const select = $('ask-context');
   const previous = select.value;
   const live = status.capture && status.capture.meta.kind === 'notes';
   const options = [];
   if (live) options.push(el('option', { value: 'live', text: `The notes being taken now (${status.capture.meta.title || 'untitled'})` }));
   options.push(el('option', { value: 'none', text: 'Nothing in particular' }));
-  for (const r of list.recordings) {
-    if (!r.active && (r.files['notes.md'] != null || r.files['transcript.txt'] != null)) {
-      const m = r.meta || {};
-      options.push(el('option', { value: r.id, text: `${m.title || 'Notes'} (${m.started || r.id})` }));
-    }
-  }
+  options.push(...sessionOptions(list));
   select.replaceChildren(...options);
-  if ([...select.options].some((o) => o.value === previous)) select.value = previous;
+  setAskOlder(select, list.older);
+  if ([...select.options].some((o) => o.value === previous && o.value !== OLDER)) select.value = previous;
+  select.dataset.chosen = select.value;
+}
+
+/** "Older sessions…" picked: the next page goes in before it, and the choice stays as it was. */
+async function loadOlderAsk() {
+  const select = $('ask-context');
+  const keep = select.dataset.chosen || 'none';
+  select.value = keep;
+  if (!askOlder) return;
+  const { data: list } = await api(`/api/recordings?notes=1&limit=30&older_than=${encodeURIComponent(askOlder)}`);
+  const last = select.options[select.options.length - 1];
+  for (const option of sessionOptions(list)) select.insertBefore(option, last);
+  setAskOlder(select, list.older);
+  select.value = keep;
 }
 
 /** `code`, **bold**, *italic* and [links](https://…) as elements. */
@@ -498,7 +527,15 @@ function bubble(kind, text) {
 }
 
 $('ask-new').addEventListener('click', () => { conversation = null; $('ask-log').replaceChildren(); });
-$('ask-context').addEventListener('change', () => { conversation = null; });
+$('ask-context').addEventListener('change', () => {
+  const select = $('ask-context');
+  if (select.value === OLDER) {
+    loadOlderAsk().catch((e) => { if (!(e instanceof SignedOut)) console.error(e); });
+    return;
+  }
+  select.dataset.chosen = select.value;
+  conversation = null;
+});
 $('ask-question').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('ask-form').requestSubmit(); }
 });
@@ -566,8 +603,46 @@ const duration = (ms) => {
 const KIND = { recording: 'Recording', notes: 'Note taking' };
 const FILES = [['audio.wav', 'Audio'], ['transcript.txt', 'Transcript'], ['notes.md', 'Notes'], ['notes.json', 'Notes (JSON)']];
 
+/** One recording on the Recordings tab. */
+function recordingItem(r) {
+  const m = r.meta || {};
+  const facts = [m.started || 'Time unknown', m.duration_ms != null && !r.active ? duration(m.duration_ms) : null,
+    r.files['audio.wav'] ? size(r.files['audio.wav']) : null,
+    m.dropped_ms ? `${Math.round(m.dropped_ms / 1000)} s lost` : null,
+    r.active ? 'running' : m.finished === false ? 'interrupted' : null].filter(Boolean);
+  return el('div', { class: 'recording' },
+    el('h3', { text: m.title || KIND[m.kind] || r.id }),
+    el('div', { class: 'meta', text: facts.join(' · ') }),
+    el('div', { class: 'actions' },
+      FILES.filter(([f]) => r.files[f] != null && !(r.active && f === 'audio.wav')).map(([f, label]) =>
+        el('button', { type: 'button', class: 'quiet', text: label, onclick: () => download(r.id, f) })),
+      r.active ? null : el('button', {
+        type: 'button', class: 'quiet danger', text: 'Delete',
+        onclick: async () => {
+          if (!confirm(`Delete "${m.title || r.id}" from the card?`)) return;
+          const res = await api(`/api/recordings/${r.id}`, { method: 'DELETE' });
+          if (!res.ok) alert(res.data.error || 'Not deleted');
+          loadRecordings();
+        },
+      })));
+}
+
+/** The button under the list that loads the next page of recordings, while there are more. */
+function olderButton(older) {
+  if (!older) return [];
+  const button = el('button', { type: 'button', class: 'quiet', text: 'Older recordings' });
+  button.onclick = async () => {
+    button.disabled = true;
+    const { data: list } = await api(`/api/recordings?older_than=${encodeURIComponent(older)}`);
+    button.replaceWith(...(list.error ? [el('p', { class: 'error', text: `Some recordings may be missing: ${list.error}` })] : []),
+      ...list.recordings.map(recordingItem), ...olderButton(list.older));
+  };
+  return [button];
+}
+
 async function loadRecordings() {
   clearTimeout(refreshTimer);
+  // The newest page; older ones load from the button under it (and go when this reloads).
   const [{ data: list }, { data: status }] = await Promise.all([api('/api/recordings'), api('/api/status')]);
   const running = status.capture;
   $('capture-running').hidden = !running;
@@ -580,29 +655,9 @@ async function loadRecordings() {
   $('card').textContent = list.card
     ? `Memory card: ${size(list.free_bytes)} free of ${size(list.total_bytes)} (about ${Math.floor(list.free_bytes / 115e6)} hours of audio).`
     : 'No memory card. Insert a FAT32-formatted microSD card and restart the device.';
-  const items = list.recordings.map((r) => {
-    const m = r.meta || {};
-    const facts = [m.started || 'Time unknown', m.duration_ms != null && !r.active ? duration(m.duration_ms) : null,
-      r.files['audio.wav'] ? size(r.files['audio.wav']) : null,
-      m.dropped_ms ? `${Math.round(m.dropped_ms / 1000)} s lost` : null,
-      r.active ? 'running' : m.finished === false ? 'interrupted' : null].filter(Boolean);
-    return el('div', { class: 'recording' },
-      el('h3', { text: m.title || KIND[m.kind] || r.id }),
-      el('div', { class: 'meta', text: facts.join(' · ') }),
-      el('div', { class: 'actions' },
-        FILES.filter(([f]) => r.files[f] != null && !(r.active && f === 'audio.wav')).map(([f, label]) =>
-          el('button', { type: 'button', class: 'quiet', text: label, onclick: () => download(r.id, f) })),
-        r.active ? null : el('button', {
-          type: 'button', class: 'quiet danger', text: 'Delete',
-          onclick: async () => {
-            if (!confirm(`Delete "${m.title || r.id}" from the card?`)) return;
-            const res = await api(`/api/recordings/${r.id}`, { method: 'DELETE' });
-            if (!res.ok) alert(res.data.error || 'Not deleted');
-            loadRecordings();
-          },
-        })));
-  });
+  const items = list.recordings.map(recordingItem);
   if (list.error) items.unshift(el('p', { class: 'error', text: `Some recordings may be missing: ${list.error}` }));
+  items.push(...olderButton(list.older));
   $('recording-list').replaceChildren(...(items.length ? items : [el('p', { class: 'help', text: 'No recordings yet.' })]));
   if (running && !$('recordings').hidden) refreshTimer = setTimeout(() => loadRecordings().catch(() => {}), 5000);
 }
