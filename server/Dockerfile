@@ -1,11 +1,16 @@
 # syntax=docker/dockerfile:1.7
 
-# Speech models: their own stage and layer, so code changes don't re-download ~1 GB.
+# Speech models: their own stage and layer, so code changes don't re-download ~1 GB. The
+# files already in ./models (the `model-files` context in compose.yaml) are used as they are;
+# only missing ones are downloaded, and everything is checked against scripts/models.sha256.
+# Upstream release archives can be replaced (sherpa-onnx's parakeet archive was, on
+# 2026-11-07), so a kept ./models keeps the build from depending on them.
 FROM debian:bookworm-slim AS models
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl bzip2 \
  && rm -rf /var/lib/apt/lists/*
 COPY scripts/fetch-models.sh scripts/models.sha256 /opt/fetch/
+COPY --from=model-files . /models
 RUN /opt/fetch/fetch-models.sh /models
 
 FROM rust:1.97.1-bookworm AS builder

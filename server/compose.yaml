@@ -1,6 +1,10 @@
 services:
   tincan:
-    build: .
+    build:
+      context: .
+      # The speech models kept in ./models (see the Dockerfile): an empty folder downloads them.
+      additional_contexts:
+        model-files: ./models
     image: tincan:latest
     # Host networking: devices on the LAN reach the server directly, and the container
     # resolves LAN hostnames through the host's /etc/hosts.
