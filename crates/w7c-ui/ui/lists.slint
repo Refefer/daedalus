@@ -48,6 +48,9 @@ export struct LiveEntry {
     failing: bool,
     // 0: a card on the home screen; 1: a page of it; 2: its first page.
     place: int,
+    // The first or the last in the programs' order (it can't move further that way).
+    first: bool,
+    last: bool,
 }
 
 export struct ViewEntry {
@@ -90,6 +93,8 @@ export global ListsModel {
     callback live-delete(string);
     callback live-show(string);
     callback live-place(string, int);
+    // One place earlier (true) or later in the order of the home screen's pages and cards.
+    callback live-move(string, bool);
     // "Off", "Every 30 s": how often the home screen turns its pages when idle.
     in property <string> turn-pages;
     callback turn-pages-next();
@@ -221,11 +226,37 @@ component LiveRowView inherits Rectangle {
         padding-top: 10px;
         padding-bottom: 10px;
         spacing: 2px;
-        Text {
-            text: root.program.name;
-            font-size: 18px;
-            color: root.program.enabled ? Theme.text : Theme.text-faint;
-            overflow: elide;
+        HorizontalLayout {
+            spacing: 4px;
+            Text {
+                text: root.program.name;
+                font-size: 18px;
+                color: root.program.enabled ? Theme.text : Theme.text-faint;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            // Its place in the order of the home screen's pages and cards.
+            IconButton {
+                icon: Icons.up;
+                tint: root.program.first ? Theme.line : Theme.text-dim;
+                clicked => {
+                    if !root.program.first {
+                        ListsModel.live-move(root.program.id, true);
+                    }
+                }
+            }
+
+            IconButton {
+                icon: Icons.down;
+                tint: root.program.last ? Theme.line : Theme.text-dim;
+                clicked => {
+                    if !root.program.last {
+                        ListsModel.live-move(root.program.id, false);
+                    }
+                }
+            }
         }
 
         Text {

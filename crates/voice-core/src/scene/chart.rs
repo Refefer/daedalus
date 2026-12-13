@@ -71,6 +71,8 @@ pub struct Chart {
     pub labels: Vec<String>,
     pub y_min: Option<f32>,
     pub y_max: Option<f32>,
+    /// The step between the axis's ticks, when the plot is tall enough for them.
+    pub y_step: Option<f32>,
     /// Appended to the axis's numbers ("°", "%").
     pub unit: Option<String>,
     pub grid: bool,
@@ -109,6 +111,8 @@ struct RawChart {
     y_min: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     y_max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    y_step: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unit: Option<String>,
     #[serde(default = "yes", skip_serializing_if = "is_true")]
@@ -161,6 +165,9 @@ impl TryFrom<RawChart> for Chart {
                 return Err(format!("{name}: must be a number (within ±{MAX_VALUE:e})"));
             }
         }
+        if raw.y_step.is_some_and(|v| !plottable(v) || v <= 0.0) {
+            return Err("y_step: must be a number above 0".into());
+        }
         if let (Some(lo), Some(hi)) = (raw.y_min, raw.y_max)
             && lo >= hi
         {
@@ -174,6 +181,7 @@ impl TryFrom<RawChart> for Chart {
             labels: raw.labels,
             y_min: raw.y_min,
             y_max: raw.y_max,
+            y_step: raw.y_step,
             unit: raw.unit,
             grid: raw.grid,
             values: raw.values,
@@ -201,6 +209,7 @@ impl From<Chart> for RawChart {
             labels: c.labels,
             y_min: c.y_min,
             y_max: c.y_max,
+            y_step: c.y_step,
             unit: c.unit,
             grid: c.grid,
             values: c.values,
@@ -280,6 +289,11 @@ pub fn small_text_width(text: &str) -> f32 {
 
 /// Space kept free above and below the plotted range (half a tick label).
 const INSET_Y: f32 = 8.0;
+/// Most steps on the value axis, however tall the plot.
+const MAX_STEPS: f32 = 10.0;
+/// The least height a tick needs when the chart states its step (its label is 18 px tall).
+const TICK_ROOM: f32 = 20.0;
+const MAX_TICKS: usize = 32;
 /// Space kept free left and right of the first and last point of a line.
 const INSET_X: f32 = 6.0;
 /// Between x labels.
@@ -393,15 +407,26 @@ impl Chart {
         let all = self.series.iter().flat_map(|s| s.points.iter().copied());
         let (lo, hi) = all.fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
         let bars = self.style == ChartStyle::Bars;
-        // A tick label is 18 px tall: keep them about 24 px apart, four steps at most.
-        let steps = ((height as f32 - 2.0 * INSET_Y) / 24.0).floor().clamp(1.0, 4.0);
-        let (min, max, step) = nice_range_in(lo, hi, bars, self.y_min, self.y_max, steps);
+        // A tick label is 18 px tall: keep them at least 24 px apart, so a tall plot (one filling
+        // its card) is read to a finer step than a short one.
+        let steps = ((height as f32 - 2.0 * INSET_Y) / 24.0).floor().clamp(1.0, MAX_STEPS);
+        let (mut min, mut max, mut step) = nice_range_in(lo, hi, bars, self.y_min, self.y_max, steps);
+        if let Some(asked) = self.y_step {
+            // The step that was asked for, doubled until its labels have room.
+            let room = ((height as f32 - 2.0 * INSET_Y) / TICK_ROOM).floor().max(1.0);
+            step = asked;
+            while (max - min) / step > room {
+                step *= 2.0;
+            }
+            min = self.y_min.unwrap_or((min / step).floor() * step);
+            max = self.y_max.unwrap_or((max / step).ceil() * step);
+        }
         let unit = self.unit.as_deref().unwrap_or("");
         let places = decimals(step);
 
         let mut tick_values = Vec::new();
         let mut v = (min / step).ceil() * step;
-        while v <= max + step * 0.001 && tick_values.len() < 8 {
+        while v <= max + step * 0.001 && tick_values.len() < MAX_TICKS {
             tick_values.push(v);
             v += step;
         }
@@ -480,6 +505,23 @@ mod tests {
 
     fn chart(json: &str) -> Chart {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_tall_plot_is_read_to_a_finer_step() {
+        let chart: Chart = serde_json::from_str(r#"{"points":[31,88],"style":"line","y_min":0,"y_max":100}"#).unwrap();
+        let ticks = |height| chart.geometry_sized(600, height).ticks.iter().map(|t| t.1.clone()).collect::<Vec<_>>();
+        assert_eq!(ticks(72), ["0", "50", "100"]);
+        assert_eq!(ticks(300), ["0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"]);
+    }
+
+    #[test]
+    fn a_stated_step_is_used_where_its_labels_have_room() {
+        let chart: Chart = serde_json::from_str(r#"{"points":[31,88],"y_min":0,"y_max":100,"y_step":10}"#).unwrap();
+        let ticks = |height| chart.geometry_sized(600, height).ticks.iter().map(|t| t.1.clone()).collect::<Vec<_>>();
+        assert_eq!(ticks(220).len(), 11);
+        assert_eq!(ticks(120), ["0", "20", "40", "60", "80", "100"]);
+        assert!(serde_json::from_str::<Chart>(r#"{"points":[1,2],"y_step":0}"#).is_err());
     }
 
     #[test]

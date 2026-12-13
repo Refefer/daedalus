@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::settings::{
     McpAuth,
-    AlarmMinutes, Corrections, EndPause, FollowUps, ListenSecs, NotesInterval, RecordingHours, SleepAfter, Settings, TurnPages, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
+    AlarmMinutes, ContextWindow, Corrections, EndPause, FollowUps, ListenSecs, NotesInterval, RecordingHours, SleepAfter, Settings, TurnPages, TIME_ZONES, TimeoutSecs, ToolRounds, WifiNetworks,
 };
 
 /// What a set secret looks like on the page; posting it back keeps the stored value.
@@ -305,6 +305,12 @@ pub const SCHEMA: &[Field] = &[
                 optional("temperature", "Temperature", Kind::Number { min: 0.0, max: 2.0, step: 0.01 }, ""),
                 optional("top_p", "Top-p", Kind::Number { min: 0.0, max: 1.0, step: 0.01 }, ""),
                 optional("max_tokens", "Max tokens", int(1, u32::MAX as i64, ""), ""),
+                optional(
+                    "context_window",
+                    "Context window",
+                    int(ContextWindow::MIN as i64, u32::MAX as i64, "tokens"),
+                    "How many tokens the model takes in one request, its answer included. Long meeting transcripts are noted in parts to fit it. Empty: no limit, so a transcript always goes whole",
+                ),
                 helped("stop", "Stop sequences", Kind::Strings { max_items: 4 }, ""),
                 optional(
                     "chat_template_kwargs",

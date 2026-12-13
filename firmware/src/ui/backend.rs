@@ -226,6 +226,7 @@ impl Backend for FirmwareBackend {
             LiveAction::Resume(id) => crate::live::set_enabled(id, true),
             LiveAction::Delete(id) => crate::live::delete(id),
             LiveAction::Place(id, place) => crate::live::place(id, *place).map(|(name, _)| name),
+            LiveAction::Move(id, toward) => crate::live::move_one(id, *toward),
         };
         match result {
             Ok(name) => log::info!("live {name}: {action:?} on the screen"),

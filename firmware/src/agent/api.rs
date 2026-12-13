@@ -170,6 +170,11 @@ impl Api {
         &self.chat.model.options
     }
 
+    /// The language model's context window in tokens, when the settings say.
+    pub fn context_window(&self) -> Option<u32> {
+        self.chat.model.context_window.map(|window| window.tokens())
+    }
+
     pub fn speech_to_text_label(&self) -> &str {
         self.speech_to_text.as_ref().map_or("no speech-to-text model", |r| r.to.label.as_str())
     }
@@ -446,12 +451,12 @@ impl BodySource for FileBody {
     fn send(&mut self, send: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let started = Instant::now();
         send(&self.head)?;
-        let mut buf = sdcard::DmaBuffer::new(CARD_CHUNK)?;
+        let mut buf = sdcard::DmaBuffer::up_to(CARD_CHUNK)?;
         let end = self.from + self.bytes as u64;
         let mut at = self.from / SECTOR * SECTOR;
         self.audio.seek(SeekFrom::Start(at))?;
         while at < end {
-            let len = (end - at).min(CARD_CHUNK as u64) as usize;
+            let len = (end - at).min(buf.len() as u64) as usize;
             let read = Instant::now();
             self.audio.read_exact(&mut buf.as_mut()[..len]).context("reading the audio from the card")?;
             self.reading += read.elapsed();

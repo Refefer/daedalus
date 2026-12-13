@@ -95,6 +95,7 @@ fn main() {
                 "notes": live::round_notes(
                     request["state_bytes"].as_u64().unwrap_or(0) as usize,
                     request["event"].as_str().map(|event| (event, request["unchanged"].as_bool().unwrap_or(false))),
+                    request["unfetched"].as_bool().unwrap_or(false),
                 ),
             }),
             Some("scene") => match Scene::parse(&request["scene"].to_string()) {

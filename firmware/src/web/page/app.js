@@ -406,28 +406,85 @@ async function loadAsk() {
   if ([...select.options].some((o) => o.value === previous)) select.value = previous;
 }
 
-/** **bold** spans as elements. */
+/** `code`, **bold**, *italic* and [links](https://…) as elements. */
 function inline(text) {
-  return text.split(/(\*\*[^*]+\*\*)/).filter(Boolean)
-    .map((part) => (/^\*\*[^*]+\*\*$/.test(part) ? el('b', { text: part.slice(2, -2) }) : part));
+  const span = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s](?:[^*]*[^*\s])?\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/;
+  return text.split(span).filter(Boolean).map((part) => {
+    if (!span.test(part) || part.match(span)[0] !== part) return part;
+    if (part[0] === '`') return el('code', { text: part.slice(1, -1) });
+    if (part.startsWith('**')) return el('b', { text: part.slice(2, -2) });
+    if (part[0] === '*') return el('i', { text: part.slice(1, -1) });
+    const [, label, href] = part.match(/^\[([^\]]+)\]\((.+)\)$/);
+    return el('a', { href, target: '_blank', rel: 'noopener noreferrer', text: label });
+  });
 }
 
-/** Plain text with "- " lists, **bold** and blank-line paragraphs, as elements (never HTML). */
+/** A table row's cells: "| a | b |" as ["a", "b"]. */
+const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+
+/** The assistant's Markdown as elements (never HTML): headings, nested and numbered lists,
+ *  fenced code, tables, rules, and paragraphs, with `inline` spans. */
 function formatted(text) {
   const blocks = [];
-  const bullet = /^\s*[-*•]\s+/;
-  for (const para of text.split(/\n\s*\n/)) {
-    const lines = para.split('\n').filter((l) => l.trim());
-    let list = null;
-    let p = null;
-    for (const line of lines) {
-      if (bullet.test(line)) {
-        if (!list) { list = el('ul'); blocks.push(list); p = null; }
-        list.append(el('li', {}, inline(line.replace(bullet, ''))));
-      } else {
-        if (!p) { p = el('p'); blocks.push(p); list = null; } else p.append(el('br'));
-        p.append(...inline(line));
+  const item = /^(\s*)(?:[-*+•]|(\d+)[.)])\s+(.*)$/;
+  const width = (space) => space.replace(/\t/g, '    ').length;
+  let lists = []; // The open lists, outermost first: { indent, ordered, node, last }.
+  let p = null;
+  let code = null;
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (code) {
+      if (/^\s*```/.test(line)) code = null;
+      else code.append((code.textContent ? '\n' : '') + line);
+      continue;
+    }
+    if (!line.trim()) { p = null; continue; }
+    const bullet = line.match(item);
+    if (bullet) {
+      const indent = width(bullet[1]);
+      const ordered = bullet[2] !== undefined;
+      while (lists.length && lists.at(-1).indent > indent) lists.pop();
+      if (lists.length && lists.at(-1).indent === indent && lists.at(-1).ordered !== ordered) lists.pop();
+      if (!lists.length || lists.at(-1).indent < indent) {
+        const node = el(ordered ? 'ol' : 'ul', ordered && bullet[2] !== '1' ? { start: bullet[2] } : {});
+        if (lists.length) lists.at(-1).last.append(node); else blocks.push(node);
+        lists.push({ indent, ordered, node, last: null });
       }
+      const list = lists.at(-1);
+      list.last = el('li', {}, inline(bullet[3]));
+      list.node.append(list.last);
+      p = null;
+      continue;
+    }
+    // More of the item above: text indented under it.
+    if (lists.length && /^\s/.test(line) && width(line.match(/^\s*/)[0]) > lists[0].indent) {
+      lists.at(-1).last.append(el('br'), ...inline(line.trim()));
+      continue;
+    }
+    lists = [];
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (heading) {
+      blocks.push(el(`h${Math.min(heading[1].length + 2, 5)}`, {}, inline(heading[2])));
+      p = null;
+    } else if (/^\s*```/.test(line)) {
+      code = el('code');
+      blocks.push(el('pre', {}, code));
+      p = null;
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      blocks.push(el('hr'));
+      p = null;
+    } else if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(lines[i + 1] || '')) {
+      const body = el('tbody');
+      blocks.push(el('table', {}, el('thead', {}, el('tr', {}, cells(line).map((c) => el('th', {}, inline(c))))), body));
+      for (i += 2; i < lines.length && /^\s*\|/.test(lines[i]); i++) {
+        body.append(el('tr', {}, cells(lines[i]).map((c) => el('td', {}, inline(c)))));
+      }
+      i--;
+      p = null;
+    } else {
+      if (!p) { p = el('p'); blocks.push(p); } else p.append(el('br'));
+      p.append(...inline(line.trim()));
     }
   }
   return blocks;
@@ -545,6 +602,7 @@ async function loadRecordings() {
           },
         })));
   });
+  if (list.error) items.unshift(el('p', { class: 'error', text: `Some recordings may be missing: ${list.error}` }));
   $('recording-list').replaceChildren(...(items.length ? items : [el('p', { class: 'help', text: 'No recordings yet.' })]));
   if (running && !$('recordings').hidden) refreshTimer = setTimeout(() => loadRecordings().catch(() => {}), 5000);
 }
@@ -611,8 +669,10 @@ async function loadLive() {
       el('p', { text: p.purpose }),
       el('p', { class: 'help', text: `Tools: ${p.tools.join(', ') || 'none'} · Hosts: ${p.hosts.join(', ') || 'none'}` }),
       el('p', { class: p.last && p.last.startsWith('failed') ? 'error' : 'help', text: `Last run: ${p.last || 'not yet'}` }),
+      el('p', { class: 'help', text: p.usage ? `Tokens today: ${p.usage.today.text} · last 31 days: ${p.usage.kept.text}` : 'Tokens: none counted' }),
       p.needs_permission ? el('p', { class: 'error', text: `Needs permission to use ${p.needs_permission}: ask the assistant to change the program.` }) : null,
       p.log ? el('details', {}, el('summary', { text: 'Run log' }), el('pre', { class: 'log', text: p.log })) : null,
+      p.script ? el('details', {}, el('summary', { text: 'Program' }), el('pre', { class: 'log', text: p.script })) : null,
       el('div', { class: 'row tool-actions' },
         el('button', { type: 'button', class: 'quiet', text: 'Run now', onclick: () => act(p, 'run') }),
         el('button', { type: 'button', class: 'quiet', text: p.enabled ? 'Pause' : 'Resume', onclick: () => act(p, p.enabled ? 'pause' : 'resume') }),

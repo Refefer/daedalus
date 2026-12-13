@@ -644,7 +644,7 @@ pub fn final_notes() -> NotesShown {
           {"topic": "Beta feedback from the store reviewers", "at": "00:12:40", "points": ["Reviewers liked the new onboarding"]},
           {"topic": "Release notes and the support handover", "at": "00:31:05", "points": ["Support gets the notes a day early"]}
         ]}"#;
-    let mut notes = Notes::from_final(vec![FinalNotes::parse(answer, &sample_transcript().join("\n")).expect("sample final notes")], None);
+    let mut notes = Notes::from_final(vec![FinalNotes::parse(answer, &sample_transcript().join("\n")).expect("sample final notes")]);
     // All on the To-do list (see `sample_lists`) but one taken off.
     for todo in 0..notes.todo_items().len() {
         notes.set_tracking(todo, if todo == 1 { Tracking::Dismissed } else { Tracking::Listed });

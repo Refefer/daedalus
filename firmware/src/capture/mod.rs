@@ -475,37 +475,93 @@ pub fn duration_words(seconds: u64) -> String {
     }
 }
 
+/// The recordings' ids on the card, in the folder's order, and why the folder couldn't be read to
+/// its end, if it couldn't. The names are all read before any recording's files are opened: the
+/// folder isn't read again between those, and a folder read that fails ends the listing, so it
+/// says so rather than leaving the rest out unnoticed.
+pub(crate) fn scan() -> (Vec<RecordingId>, Option<String>) {
+    let mut ids = Vec::new();
+    let entries = match fs::read_dir(ROOT) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (ids, None),
+        Err(e) => {
+            log::warn!("reading {ROOT}: {e}");
+            return (ids, Some(format!("the recordings folder can't be read: {e}")));
+        }
+    };
+    let mut seen = 0;
+    for entry in entries {
+        seen += 1;
+        match entry {
+            Ok(entry) => {
+                if let Some(id) = entry.file_name().to_str().and_then(RecordingId::parse) {
+                    ids.push(id);
+                }
+            }
+            Err(e) => {
+                log::warn!("reading {ROOT}: stopped after {seen} entries: {e}");
+                let error = format!("the recordings folder could be read only in part ({} recordings): {e}", ids.len());
+                return (ids, Some(error));
+            }
+        }
+    }
+    (ids, None)
+}
+
 /// Every recording on the card, newest first, with file sizes; and the card's space.
 pub fn list() -> Result<Value> {
     let space = sdcard::space();
     let active = active_id();
     let mut recordings = Vec::new();
-    if let Ok(entries) = fs::read_dir(ROOT) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(RecordingId::parse) else { continue };
-            let meta = read_meta(&id);
-            let mut files = serde_json::Map::new();
-            for file in RecordingFile::ALL {
-                if let Ok(m) = fs::metadata(path(&id, file)) {
+    let (ids, mut error) = scan();
+    // The first file that couldn't be read, beside any folder error: the listing goes on without it.
+    let mut unread = None;
+    for id in ids {
+        let meta = match fs::read(dir(&id).join("meta.json")) {
+            Ok(bytes) => serde_json::from_slice::<RecordingMeta>(&bytes).ok(),
+            Err(e) => {
+                unread.get_or_insert_with(|| format!("{}/meta.json: {e}", id.as_str()));
+                None
+            }
+        };
+        let mut files = serde_json::Map::new();
+        for file in RecordingFile::ALL {
+            match fs::metadata(path(&id, file)) {
+                Ok(m) => {
                     files.insert(file.name().into(), m.len().into());
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    unread.get_or_insert_with(|| format!("{}/{}: {e}", id.as_str(), file.name()));
+                }
             }
-            recordings.push(json!({
-                "id": id.as_str(),
-                "meta": meta,
-                "files": files,
-                "active": active.as_deref() == Some(id.as_str()),
-            }));
         }
+        recordings.push(json!({
+            "id": id.as_str(),
+            "meta": meta,
+            "files": files,
+            "active": active.as_deref() == Some(id.as_str()),
+        }));
     }
-    let key = |v: &Value| (v["meta"]["started_unix"].as_i64().unwrap_or(0), v["id"].as_str().unwrap_or("").to_owned());
-    recordings.sort_by_key(|v| std::cmp::Reverse(key(v)));
+    if let Some(unread) = unread {
+        log::warn!("listing recordings: {unread}");
+        let unread = format!("some files couldn't be read (first {unread})");
+        error = Some(match error {
+            Some(e) => format!("{e}; {unread}"),
+            None => unread,
+        });
+    }
+    let key = |v: &Value| (v["meta"]["started_unix"].as_i64(), v["id"].as_str().unwrap_or("").to_owned());
+    recordings.sort_by(|a, b| {
+        let (a, b) = (key(a), key(b));
+        voice_core::notes::newest_first((a.0, &a.1), (b.0, &b.1))
+    });
     Ok(json!({
         "card": sdcard::mounted(),
         "total_bytes": space.map(|s| s.0),
         "free_bytes": space.map(|s| s.1),
         "recordings": recordings,
+        "error": error,
     }))
 }
 

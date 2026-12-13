@@ -368,6 +368,8 @@ pub struct Session {
     notes: Vec<String>,
     steps: usize,
     failed: usize,
+    /// An earlier step read the outside: a later one that isn't a tap and reads nothing drew old data.
+    fetched: bool,
 }
 
 impl Session {
@@ -415,7 +417,10 @@ impl Session {
         self.lines.extend(outcome.logs.iter().map(|log| format!("  log: {log}")));
         // What the run got wrong without an error, said once.
         let unchanged = outcome.error.is_none() && before.is_some() && before == outcome.scene;
-        let mut notes = round_notes(outcome.state_bytes, step.why.event().map(|e| (e.name.as_str(), unchanged)));
+        let fetched = super::fetched(&outcome.calls);
+        let unfetched = self.fetched && !fetched && outcome.error.is_none();
+        self.fetched |= fetched;
+        let mut notes = round_notes(outcome.state_bytes, step.why.event().map(|e| (e.name.as_str(), unchanged)), unfetched);
         notes.extend(outcome.scene.as_ref().map(|s| s.notes(true)).unwrap_or_default());
         for note in notes {
             if !self.notes.contains(&note) {

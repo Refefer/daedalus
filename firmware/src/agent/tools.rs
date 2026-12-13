@@ -85,7 +85,14 @@ pub fn read_tool(name: &str, args: &Map<String, Value>) -> Option<Result<String,
                 }),
             }
         }
-        "notes_list" => Ok(notes::list_saved()),
+        "notes_list" => match args.get("offset") {
+            None | Some(Value::Null) => Ok(notes::list_saved(0)),
+            // Models sometimes send a number as text.
+            Some(offset) => match offset.as_u64().or_else(|| offset.as_str().and_then(|text| text.trim().parse().ok())) {
+                Some(offset) => Ok(notes::list_saved(usize::try_from(offset).unwrap_or(usize::MAX))),
+                None => Err("offset must be a whole number of sessions to skip, e.g. 0 for the newest".to_owned()),
+            },
+        },
         "notes_search" => notes::search_saved(text("query").unwrap_or(""), text("id")),
         "notes_transcript" => notes::read_transcript(text("id"), text("from")),
         "lists_get" => crate::lists::read(|l| l.summary()),
@@ -336,8 +343,14 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         function_tool(
             "notes_list",
             "List the notes saved on the memory card from past note taking, newest first, with each one's id, \
-             title, date, length, participants and topics.",
-            no_parameters(),
+             title, date, length, participants and topics. A page at a time: it says how many there are and the \
+             offset that lists the older ones next. Page on to find older notes, or use notes_search.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "offset": { "type": "integer", "minimum": 0, "description": "How many of the newest to skip: 0 (or left out) for the newest, then the offset the last page gave." }
+                },
+            }),
         ),
         function_tool(
             "notes_search",

@@ -4,7 +4,9 @@
 //! page's access code (for scripted tests); `/say <text>` makes the device speak, for its own
 //! microphone to hear (testing recordings and notes). Silently instead: `/notes-text <title>`
 //! starts note taking that ignores the microphone, `/line <text>` adds a line to its transcript,
-//! and `/stopcap` ends it.
+//! and `/stopcap` ends it. `/renote <session id>` writes a finished session's notes again from
+//! its transcript, and `/renote over <KB>` those of every session with a transcript longer than
+//! that.
 
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
@@ -57,6 +59,7 @@ fn run() {
                                 println!("notes-text: {e:#}");
                             }
                         }
+                        _ if text.starts_with("/renote ") => crate::capture::notes::rewrite_from_console(&text[8..]),
                         _ if text.starts_with("/line ") => crate::capture::notes::typed::line(&text[6..]),
                         _ if text.starts_with("/say ") => agent::send(Request::Say(text[5..].to_owned())),
                         _ if text.starts_with("/js ") => js_spike(text[4..].to_owned()),

@@ -138,7 +138,7 @@ pub fn render(notes: &Notes, page: &mut NotesPage, state: NotesState, today: Opt
         NotesPage::Todos => {
             let mut lines = Vec::new();
             if state == NotesState::Done {
-                lines.push(line(HINT, "These are on your To-do list, due dates and all. Untick the ones you don't want there. Tap one to see what was said.", ""));
+                lines.push(line(HINT, "Tick the ones you want on your To-do list, due dates and all. Tap one to see what was said.", ""));
             }
             lines.extend(todos.iter().map(|&(i, topic, a)| todo_line(i, topic, a, state, today)));
             lines
@@ -252,7 +252,7 @@ mod tests {
             {"topic": "Dates", "at": "00:01:00", "decisions": ["Ship on the 19th"],
              "todos": [{"text": "Send the deck", "owner": "Sam", "due": "2026-11-06", "due_said": "by Friday"}]},
             {"topic": "Room", "at": "00:05:00", "todos": ["Book the room"]}]}"#;
-        let mut notes = Notes::from_final(vec![FinalNotes::parse(answer, "[00:01:00] Sam sends it by Friday").unwrap()], None);
+        let mut notes = Notes::from_final(vec![FinalNotes::parse(answer, "[00:01:00] Sam sends it by Friday").unwrap()]);
         notes.set_tracking(0, Tracking::Listed);
         notes.set_tracking(1, Tracking::Dismissed);
         notes

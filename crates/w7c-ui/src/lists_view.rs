@@ -275,7 +275,17 @@ pub fn render(
         reminders.iter().map(|r| ReminderEntry { id: r.id as i32, label: text(&r.label), when: text(&r.when) }).collect();
     let programs: Vec<LiveEntry> = live
         .iter()
-        .map(|p| LiveEntry { id: p.id.as_str().into(), name: text(&p.name), detail: text(&p.detail), enabled: p.enabled, failing: p.failing, place: p.place as i32 })
+        .enumerate()
+        .map(|(i, p)| LiveEntry {
+            id: p.id.as_str().into(),
+            name: text(&p.name),
+            detail: text(&p.detail),
+            enabled: p.enabled,
+            failing: p.failing,
+            place: p.place as i32,
+            first: i == 0,
+            last: i + 1 == live.len(),
+        })
         .collect();
     let saved: Vec<ViewEntry> =
         views.iter().map(|v| ViewEntry { id: v.id as i32, name: text(v.name.as_str()), detail: view_detail(v, today).into() }).collect();

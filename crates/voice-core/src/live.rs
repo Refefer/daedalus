@@ -1067,6 +1067,7 @@ The program defines function render(ctx, state) and returns a scene, the same JS
 - agent(goal, {tools: [names], max_steps}) -> {answer, steps}: a model that calls the given tools to reach the goal; only when level is "unrestricted". Use it only when code can't know in advance what to call.
 - log(...) for the report; save(state) keeps an object (16 KB) for the next run.
 - store.set(key, value), store.get(key) -> the value or null, store.remove(key), store.keys() -> [keys]: values kept on the memory card between runs, for what is too big for the state: a fetched list to page through, an opened item's text, a model's answer worth reusing (under the item's id, so a second tap doesn't ask again), a history. A key is 1–40 of a-z, 0-9, _ and -; a value is any JSON up to 32 KB; 64 keys and 512 KB in all, so remove what is no longer needed. Keep in the state only where the user is (what's open, a page number, a few ids) and read the rest from the store when drawing.
+- What is stored is a copy for taps, never a reason to skip the fetch: every run whose ctx.trigger isn't "tap" (start, schedule, again, wake, and "manual", which is the user asking for it to be refreshed) fetches its data again and replaces the stored copy, with no "still fresh" check on its age. Only a tap that changes what is shown (open an item, next page, back) draws from the store without fetching; a Refresh button's tap fetches too. If the fetch fails, throw: the screen keeps the last good result rather than showing the stored copy as new.
 - again(minutes): run once more in that many minutes (whole minutes, 1–1440; not seconds), whatever the schedule says: a countdown that tightens near its end, a retry. On an interval it replaces the next wait; with times of day it adds a run. The program runs only on its schedule, on a tap and when a run called again(): a timer a button starts must call again(minutes left) on the tap run, or it stands still until the next scheduled run and its notify() comes late. A "countdown" widget ticks on the screen by itself, but only a run can change the card or notify.
 - notify(text, how) -> "shown", "chimed", "spoken" or "dropped": gets the user's attention with a line on the screen ("notice", the default), also a short sound ("chime"), or also the text said aloud ("speak"). how can't go above the program's attention field, which the user sees before approving. At most 4 an hour and 200 characters. The device stays silent at night, during a recording and while the assistant is in use: it then shows the line only and returns "shown", so check the result and use again() if it matters. Notify when something changed (compare with state), not on every run, and not to confirm a tap: the user is looking at the card, so the new scene is the answer. Ask for chime or speak only when the user asked to be told.
 
@@ -1086,7 +1087,7 @@ Throw an Error with a short message when something is wrong; the screen then kee
 
 Pick widgets that fit the data, and let the device do the layout:
 - A week or a few places side by side: one "tiles" widget ({label, icon, value, detail, color} per tile, up to 7) in a span-4 card, not one card per day.
-- Numbers over time: "chart" with "labels" (one per point, drawn under it), a sensible "y_min"/"y_max" and "unit" ("°", "%"); "style" line, area or bars; up to 5 named "series" for highs and lows; "values": true writes each value.
+- Numbers over time: "chart" with "labels" (one per point, drawn under it), a sensible "y_min"/"y_max" and "unit" ("°", "%"), "y_step" for the step between the axis's ticks when the user wants it finer or coarser; "style" line, area or bars; up to 5 named "series" for highs and lows; "values": true writes each value.
 - A day's events: "agenda" ({time, end, title, detail, state: past|now|next}); compute state from ctx.
 - Rows with several values: "table" with "columns" ([{label, align}]) and rows of cells; figures align right by themselves, and a cell can be {"text": "+1.2%", "color": "good"}.
 - One reading against a range: "gauge"; tags: "chips"; a separator: "divider"; a stat can carry "points" for a small trend line.
@@ -1136,11 +1137,32 @@ function render(ctx, state) {
   ] };
 }"#;
 
-/// What a test round's result says beyond its scene: a saved state near its limit, and a tap
+/// Whether a run drew without fetching although the script can fetch: `calls` are the run's
+/// calls as its report lists them ("json https://… -> …").
+pub fn drew_without_fetching(script: &str, calls: &[String]) -> bool {
+    FETCHES.iter().any(|f| script.contains(&format!("{f}("))) && !fetched(calls)
+}
+
+/// The calls that read the outside.
+const FETCHES: [&str; 3] = ["json", "page", "tool"];
+
+/// Whether any of a run's calls read the outside.
+pub fn fetched(calls: &[String]) -> bool {
+    calls.iter().any(|c| FETCHES.iter().any(|f| c.strip_prefix(f).is_some_and(|rest| rest.starts_with(' '))))
+}
+
+/// What a test round's result says beyond its scene: a saved state near its limit, a tap
 /// (`tap`: the event's name, and whether the scene came out as it was before) that changed
-/// nothing on the screen.
-pub fn round_notes(state_bytes: usize, tap: Option<(&str, bool)>) -> Vec<String> {
+/// nothing on the screen, and a round that wasn't a tap and fetched nothing (`unfetched`:
+/// [`drew_without_fetching`]).
+pub fn round_notes(state_bytes: usize, tap: Option<(&str, bool)>, unfetched: bool) -> Vec<String> {
     let mut notes = Vec::new();
+    if unfetched && tap.is_none() {
+        notes.push(
+            "This round fetched nothing (no json(), page() or tool() call), though the script has one: it drew from what was stored or saved earlier, so the screen can show old data. A run that isn't a tap (schedule, start, wake, again, manual) must fetch again and replace the stored copy; only taps that change what is shown may draw from the store."
+                .to_owned(),
+        );
+    }
     if state_bytes * 2 > MAX_STATE {
         notes.push(format!(
             "The saved state is {state_bytes} of {MAX_STATE} bytes, and save() fails past that: keep ids and short fields in it, and put whole fetched items, lists and long texts in the store (store.set(key, value), read back with store.get(key))."
@@ -1189,10 +1211,18 @@ mod tests {
 
     #[test]
     fn a_round_notes_a_full_state_and_a_tap_that_changed_nothing() {
-        assert!(round_notes(MAX_STATE / 2, None).is_empty());
-        assert!(round_notes(MAX_STATE / 2 + 1, None)[0].starts_with("The saved state is 8193 of 16384 bytes"));
-        assert!(round_notes(2, Some(("next", false))).is_empty());
-        assert!(round_notes(2, Some(("next", true)))[0].contains("ctx.event.name \"next\""));
+        assert!(round_notes(MAX_STATE / 2, None, false).is_empty());
+        assert!(round_notes(MAX_STATE / 2 + 1, None, false)[0].starts_with("The saved state is 8193 of 16384 bytes"));
+        assert!(round_notes(2, Some(("next", false)), false).is_empty());
+        assert!(round_notes(2, Some(("next", true)), false)[0].contains("ctx.event.name \"next\""));
+        // A round that isn't a tap and fetched nothing drew old data; a tap may.
+        let cached = "function render() { let s = store.get('top') || json('https://api.example/top'); return {cards: []}; }";
+        assert!(drew_without_fetching(cached, &[]) && drew_without_fetching(cached, &["notify notice \"hi\" -> shown".into()]));
+        assert!(!drew_without_fetching(cached, &["json https://api.example/top -> []".into()]));
+        assert!(!drew_without_fetching("function render() { return {cards: []}; }", &[]));
+        assert!(round_notes(2, None, true)[0].contains("fetched nothing"));
+        assert!(round_notes(2, Some(("open", false)), true).is_empty());
+        assert!(AUTHORING_GUIDE.contains("never a reason to skip the fetch"));
     }
 
     #[test]

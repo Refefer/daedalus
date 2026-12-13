@@ -137,13 +137,30 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
-    pub fn new(len: usize) -> Result<Self> {
-        // SAFETY: plain allocation; checked for null.
-        let ptr = unsafe { sys::heap_caps_malloc(len, sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_INTERNAL) }.cast::<u8>();
-        if ptr.is_null() {
-            anyhow::bail!("no internal memory for a {len}-byte card buffer");
+    /// A buffer of `len` bytes, or of half that, and so on down to [`Self::LEAST`], when internal
+    /// RAM has no block that big left (a long turn fragments it): reading in smaller pieces is
+    /// slower, where failing would lose what the user said.
+    pub fn up_to(len: usize) -> Result<Self> {
+        let mut len = len.max(Self::LEAST);
+        loop {
+            // SAFETY: plain allocation; checked for null.
+            let ptr = unsafe { sys::heap_caps_malloc(len, sys::MALLOC_CAP_DMA | sys::MALLOC_CAP_INTERNAL) }.cast::<u8>();
+            if !ptr.is_null() {
+                return Ok(Self { ptr, len });
+            }
+            if len <= Self::LEAST {
+                anyhow::bail!("no internal memory for a {len}-byte card buffer");
+            }
+            log::warn!("no internal memory for a {len}-byte card buffer; trying half");
+            len = (len / 2).max(Self::LEAST);
         }
-        Ok(Self { ptr, len })
+    }
+
+    /// The smallest buffer worth reading into: two sectors.
+    const LEAST: usize = 1024;
+
+    pub fn len(&self) -> usize {
+        self.len
     }
 
     pub fn as_mut(&mut self) -> &mut [u8] {

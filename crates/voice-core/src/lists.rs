@@ -352,6 +352,29 @@ impl Lists {
         self.items().count() != before
     }
 
+    /// Session `session`'s notes were written again: its to-dos on the lists follow them to
+    /// their new positions (`now`: where each old position is, see
+    /// [`crate::notes::Notes::carry_tracking`]), and those the notes no longer have come off.
+    /// Returns how many came off.
+    pub fn renumber_from_notes(&mut self, session: &str, now: &[(usize, Option<usize>)]) -> usize {
+        let before = self.items().count();
+        for list in &mut self.lists {
+            list.items.retain_mut(|item| {
+                let Some(from) = item.from.as_mut().filter(|f| f.session == session) else { return true };
+                match now.iter().find(|(old, _)| *old == from.todo) {
+                    Some((_, Some(new))) => {
+                        from.todo = *new;
+                        true
+                    }
+                    Some((_, None)) => false,
+                    // Not a to-do those notes had: left alone.
+                    None => true,
+                }
+            });
+        }
+        before - self.items().count()
+    }
+
     /// After a change from `before`: the to-dos from notes that were taken off while still to
     /// do (session, to-do). One that was done and then cleared isn't among them.
     pub fn dismissed(&self, before: &Lists) -> Vec<(String, usize)> {
@@ -462,6 +485,13 @@ mod tests {
         // Edited, it's the same to-do.
         lists.edit("todo", "#2", "Tell sales and support").unwrap();
         assert_eq!(lists.add_entries("To-do", &noted[..1]).unwrap().1, 0);
+        // The notes written again: their to-dos follow to where they are now, or come off.
+        let mut renumbered = lists.clone();
+        assert_eq!(renumbered.renumber_from_notes("rec-7", &[(0, Some(1)), (1, Some(0)), (2, None)]), 1);
+        let places: Vec<(String, usize)> =
+            renumbered.items().filter_map(|it| it.from.as_ref().map(|f| (it.text.clone(), f.todo))).collect();
+        assert_eq!(places, vec![("Tell sales and support".to_owned(), 1), ("Book the room".to_owned(), 0)]);
+        assert_eq!(renumbered.renumber_from_notes("rec-8", &[(0, None)]), 0, "another session's are left alone");
         // Taken off while to do: dismissed. Done and cleared: not.
         let before = lists.clone();
         lists.set_done("todo", "#3", true).unwrap();

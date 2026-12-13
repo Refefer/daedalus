@@ -49,8 +49,20 @@ pub fn read<R>(f: impl FnOnce(&Lists) -> R) -> Result<R, String> {
 }
 
 /// Changes the lists; if `f` succeeds they're saved and the screen updates, and if it fails
-/// they're as they were (whatever it changed before failing).
+/// they're as they were (whatever it changed before failing). To-dos from notes that come off
+/// while still to do are remembered in their notes as taken off.
 pub fn change<R>(f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, String> {
+    change_telling(true, f)
+}
+
+/// [`change`] made by the notes themselves (written again, their to-dos moved or gone): what
+/// comes off isn't something the user took off, so the notes aren't told.
+#[cfg(feature = "dev-console")]
+pub fn change_for_notes<R>(f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, String> {
+    change_telling(false, f)
+}
+
+fn change_telling<R>(tell_notes: bool, f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, String> {
     let mut guard = LISTS.lock().expect("lists");
     let lists = guard.as_mut().ok_or("lists need the memory card")?;
     let before = lists.clone();
@@ -67,7 +79,7 @@ pub fn change<R>(f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, S
             *lists = before;
             return Err(e);
         }
-        let gone = lists.dismissed(&before);
+        let gone = if tell_notes { lists.dismissed(&before) } else { Vec::new() };
         drop(guard);
         settle(reminders);
         crate::capture::notes::dismissed(gone);
