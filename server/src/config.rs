@@ -519,6 +519,9 @@ mod tests {
             jail.create_file(
                 "missing.toml",
                 r#"
+                [llm]
+                base_url = "http://localhost:9/v1"
+                model = "m"
                 [tts]
                 backend = "openai-compatible"
                 base_url = "http://localhost:9/v1"
