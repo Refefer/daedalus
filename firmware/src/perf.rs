@@ -36,6 +36,7 @@ fn run() {
     crate::alloc::prefer_psram();
     std::thread::sleep(START_AFTER);
     log::info!("perf: begin, panel on core {}", u8::from(!restarted()));
+    screens();
     memory();
     interrupts(Core::Core0, "core 0");
     interrupts(Core::Core1, "core 1");
@@ -113,6 +114,31 @@ fn scroll() {
         crate::ui::remote::drag((400, 330), (400, 130), 12);
         crate::ui::remote::drag((400, 130), (400, 330), 12);
     }
+}
+
+/// Scrolls the home screen, then opens and closes screens, with nobody speaking: the UI's own log
+/// lines (`UI: … frames in 10 s`, `touch to frame`) say how fast.
+fn screens() {
+    log::info!("perf: ui: scrolling");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(21) {
+        scroll();
+        while !crate::ui::remote::played() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    log::info!("perf: ui: opening screens");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(21) {
+        // The top bar's lists and settings buttons, then each screen's way back.
+        for (open, back) in [((606, 20), (28, 68)), ((726, 20), (28, 24))] {
+            for at in [open, back] {
+                crate::ui::remote::tap(at.0, at.1);
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        }
+    }
+    log::info!("perf: ui: end");
 }
 
 fn memory() {
