@@ -82,6 +82,14 @@ impl Connection {
         }
         headers
     }
+
+    /// Trusts the self-signed certificate the server presented, if none is trusted for it yet.
+    /// Whatever sends the key must do this, or the next request would take any other certificate.
+    fn trust_first(&self, response: &Response) {
+        if let (http::Certificate::SelfSigned { pinned: None }, Some(seen)) = (self.certificate, response.certificate) {
+            crate::certificates::trust_first(&self.provider, &self.server, seen);
+        }
+    }
 }
 
 /// A role's model and the connection to its provider.
@@ -159,6 +167,7 @@ impl Target {
                 return Err(Problem::NoAnswer { server: to.provider.clone() });
             }
         };
+        to.trust_first(&response);
         match response.status {
             200..=299 if !to.model.is_empty() => {
                 let listed = response.text(MODELS_MAX, &never).ok().and_then(|answer| lists_model(&answer, &to.model));
@@ -320,9 +329,7 @@ impl Api {
                 return Err(e);
             }
         };
-        if let (http::Certificate::SelfSigned { pinned: None }, Some(seen)) = (to.certificate, response.certificate) {
-            crate::certificates::trust_first(&to.provider, &to.server, seen);
-        }
+        to.trust_first(&response);
         if !(200..300).contains(&response.status) {
             if let Some(problem) = Problem::from_status(response.status, &to.provider, &to.model) {
                 crate::health::asked(to.part, Err(problem));
