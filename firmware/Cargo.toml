@@ -16,6 +16,11 @@ opt-level = 3
 debug = "line-tables-only"
 
 # Code runs from an 8 MB window (the linker's `iram0_2_seg`), which -O3 everywhere overflows.
+# The code Slint generates from the .slint files, most of which sets elements up once. At -O3 it was
+# 1 MB more for no measurable speed (12.7 against 12.5 frames/s scrolling); what draws is in
+# Slint's own crates.
+[profile.release.package.w7c-ui]
+opt-level = "s"
 # These parse and write JSON, settings and text: built for size, not speed.
 [profile.release.package.voice-core]
 opt-level = "s"
@@ -35,6 +40,8 @@ opt-level = "z"
 scroll-bench = []
 # Lines typed on the USB serial console become questions to the agent (for testing).
 dev-console = []
+# Measures processor time and memory a minute after boot and logs them (`src/perf.rs`).
+perf = []
 
 [dependencies]
 anyhow = "1"

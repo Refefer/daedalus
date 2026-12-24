@@ -240,9 +240,13 @@ pub const SCHEMA: &[Field] = &[
                     ),
                     helped(
                         "after_answer",
-                        "After the assistant asks something",
-                        Kind::Choice(&[("listen", "Listens for your answer"), ("wait", "Waits for the wake word or button")]),
-                        "Listens: for the seconds above, no wake word needed. After a reply that asks nothing it always waits",
+                        "After an answer",
+                        Kind::Choice(&[
+                            ("listen", "Keeps listening"),
+                            ("question", "Listens only if it asked you something"),
+                            ("wait", "Waits for the wake word or button"),
+                        ]),
+                        "Listening lasts for the seconds above, no wake word needed",
                     ),
                     helped("say_idle", "Say when it stops listening", Kind::Bool, "Also say it out loud"),
                     helped(

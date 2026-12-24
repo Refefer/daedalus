@@ -57,7 +57,6 @@ pub fn change<R>(f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, S
 
 /// [`change`] made by the notes themselves (written again, their to-dos moved or gone): what
 /// comes off isn't something the user took off, so the notes aren't told.
-#[cfg(feature = "dev-console")]
 pub fn change_for_notes<R>(f: impl FnOnce(&mut Lists) -> Result<R, String>) -> Result<R, String> {
     change_telling(false, f)
 }

@@ -9,6 +9,9 @@
 //! to be transcribed while the speaker goes on, and the end of the utterance follows as
 //! `Heard::Spooled`. The agent clears the file once it has the transcript.
 //!
+//! When the speaker pauses, the writer also hands the agent everything since the last piece
+//! (`Request::SpeechPause`), to be transcribed on the chance that it was the end.
+//!
 //! Without a card, or once writing to it has failed, [`SpoolSink::begin`] gives `None` and the
 //! speech thread collects the utterance in memory instead.
 
@@ -41,6 +44,8 @@ enum Msg {
     /// A new utterance: start the file again.
     Begin(u32),
     Block(u32, Block),
+    /// The speaker paused: offer the agent what there is so far.
+    Pause(u32, Pause),
     /// The utterance is over: `lost` samples never reached a block.
     End { generation: u32, keep: bool, lost: usize },
     /// Forget this utterance (discarded, or transcribed): empty the file, unless a newer one is
@@ -59,6 +64,28 @@ static CHANNELS: OnceLock<Channels> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 /// The last utterance's number (written only by the speech thread).
 static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Longer than this since the last piece, a pause isn't worth another upload of all of it.
+const EARLY_MAX_MS: u32 = 12_000;
+
+/// The pause that lasts now, or 0: the speaker isn't pausing.
+static PAUSE: AtomicU32 = AtomicU32::new(0);
+
+/// A pause in an utterance, by number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pause(u32);
+
+impl Pause {
+    /// The speaker hasn't gone on since (the end of the utterance is no going on).
+    pub fn lasts(self) -> bool {
+        PAUSE.load(Ordering::Acquire) == self.0
+    }
+}
+
+/// The speaker went on, or the utterance was dropped.
+pub fn pause_over() -> bool {
+    PAUSE.load(Ordering::Acquire) == 0
+}
 
 /// Starts the `spool` thread, if there is a card.
 pub fn init() -> Result<()> {
@@ -111,6 +138,8 @@ pub struct SpoolSink {
     current: Option<Block>,
     /// Samples that found no free block.
     lost: usize,
+    /// The speaker has paused ([`Self::pause`]) and not gone on since.
+    pausing: bool,
     finished: bool,
 }
 
@@ -121,7 +150,26 @@ impl SpoolSink {
         let generation = GENERATION.load(Ordering::Relaxed).wrapping_add(1);
         GENERATION.store(generation, Ordering::Relaxed);
         channels.writer.try_send(Msg::Begin(generation)).ok()?;
-        Some(SpoolSink { generation, current: None, lost: 0, finished: false })
+        Some(SpoolSink { generation, current: None, lost: 0, pausing: false, finished: false })
+    }
+
+    /// The speaker paused: what's been said goes on the card now, and to the agent.
+    pub fn pause(&mut self) {
+        /// The last pause's number; only the speech thread counts.
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let Some(channels) = CHANNELS.get() else { return };
+        if let Some(block) = self.current.take().filter(|b| !b.samples.is_empty())
+            && let Err(e) = channels.writer.try_send(Msg::Block(self.generation, block))
+        {
+            self.lost += lost_samples(&e);
+            return;
+        }
+        let number = LAST.load(Ordering::Relaxed).wrapping_add(1).max(1);
+        LAST.store(number, Ordering::Relaxed);
+        PAUSE.store(number, Ordering::Release);
+        self.pausing = true;
+        // Without room for it, the utterance is transcribed at its end as usual.
+        channels.writer.try_send(Msg::Pause(self.generation, Pause(number))).ok();
     }
 
     /// The utterance is over: `keep` it (it goes to the agent once written) or not.
@@ -147,6 +195,10 @@ impl Sink for SpoolSink {
         if !READY.load(Ordering::Relaxed) {
             // Writing failed: end the utterance with what the card has.
             return false;
+        }
+        if speech && self.pausing {
+            self.pausing = false;
+            PAUSE.store(0, Ordering::Release);
         }
         if samples.is_empty() {
             return true;
@@ -184,6 +236,7 @@ impl Drop for SpoolSink {
     fn drop(&mut self) {
         if !self.finished {
             // Listening stopped mid-utterance: nothing to hear.
+            PAUSE.store(0, Ordering::Release);
             if let Some(channels) = CHANNELS.get() {
                 channels.writer.try_send(Msg::Clear(self.generation)).ok();
             }
@@ -209,6 +262,17 @@ struct Utterance {
     samples: u64,
     /// Samples on the card (fewer than `samples` once writing failed).
     written: u64,
+    /// The loudest sample, and the loudest since the VAD last heard speech.
+    peak: u16,
+    hush_peak: u16,
+}
+
+impl Utterance {
+    /// Where the last speech ended, going by the VAD unless what followed was louder than 18 dB
+    /// below the voice: soft last words it missed must not be left out of the transcript.
+    fn speech_end(&self) -> u64 {
+        if u32::from(self.hush_peak) * 8 > u32::from(self.peak) { self.samples } else { self.cutter.speech_end() }
+    }
 }
 
 fn run(messages: &Receiver<Msg>, free: &SyncSender<Block>) {
@@ -232,7 +296,7 @@ fn run(messages: &Receiver<Msg>, free: &SyncSender<Block>) {
                 if let Err(e) = restart(&mut file) {
                     fail(&e);
                 }
-                current = Some(Utterance { generation, cutter: PieceCutter::new(RATE), samples: 0, written: 0 });
+                current = Some(Utterance { generation, cutter: PieceCutter::new(RATE), samples: 0, written: 0, peak: 0, hush_peak: 0 });
             }
             Msg::Block(generation, mut block) => {
                 if let Some(u) = current.as_mut().filter(|u| u.generation == generation) {
@@ -241,6 +305,18 @@ fn run(messages: &Receiver<Msg>, free: &SyncSender<Block>) {
                 block.samples.clear();
                 block.frames.clear();
                 free.try_send(block).ok();
+            }
+            Msg::Pause(generation, pause) => {
+                let Some(u) = current.as_ref().filter(|u| u.generation == generation) else { continue };
+                let Some(piece) = u.cutter.so_far().and_then(|p| within(p, u.written)) else { continue };
+                if u.written < u.samples || ms(piece.len as u64) > EARLY_MAX_MS || !pause.lasts() {
+                    continue;
+                }
+                // Another handle reads it: the card must have it, and the file's length.
+                match file.sync_data() {
+                    Ok(()) => agent::send(Request::SpeechPause { generation, pause, piece }),
+                    Err(e) => log::warn!("spool: syncing: {e}"),
+                }
             }
             Msg::End { generation, keep, lost } => {
                 let Some(mut u) = current.take().filter(|u| u.generation == generation) else { continue };
@@ -257,12 +333,14 @@ fn run(messages: &Receiver<Msg>, free: &SyncSender<Block>) {
                 if let Err(e) = patched {
                     fail(&anyhow::Error::from(e).context("finishing the file"));
                 }
+                let speech_end = u.speech_end();
                 let last = u.cutter.finish().and_then(|p| within(p, u.written));
                 let heard_ms = ms(u.samples + lost as u64);
                 let lost = lost as u64 + (u.samples - u.written);
                 let heard = Heard::Spooled {
                     generation,
                     last,
+                    speech_end,
                     ms: heard_ms,
                     lost_ms: ms(lost),
                     ok: u.written == u.samples,
@@ -293,7 +371,13 @@ fn write(file: &mut File, u: &mut Utterance, block: &Block) {
     }
     u.samples += block.samples.len() as u64;
     let mut synced = false;
+    let mut rest = block.samples.as_slice();
     for frame in &block.frames {
+        let (samples, after) = rest.split_at(usize::from(frame.len).min(rest.len()));
+        rest = after;
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        u.peak = u.peak.max(peak);
+        u.hush_peak = if frame.speech { 0 } else { u.hush_peak.max(peak) };
         let Some(piece) = u.cutter.push(usize::from(frame.len), frame.speech) else { continue };
         let Some(piece) = within(piece, u.written) else { continue };
         if !synced {

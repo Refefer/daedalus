@@ -6,7 +6,8 @@
 //! starts note taking that ignores the microphone, `/line <text>` adds a line to its transcript,
 //! and `/stopcap` ends it. `/renote <session id>` writes a finished session's notes again from
 //! its transcript, and `/renote over <KB>` those of every session with a transcript longer than
-//! that.
+//! that. `/fail chat|speech|none` makes a model's requests fail as if its server were down, and
+//! `/forget <session id>` deletes a session.
 
 use anyhow::Result;
 use esp_idf_svc::hal::cpu::Core;
@@ -23,7 +24,7 @@ pub fn start() -> Result<()> {
         sys::esp!(sys::usb_serial_jtag_driver_install(&mut config))?;
         sys::usb_serial_jtag_vfs_use_driver();
     }
-    spawn(c"console", Core::Core0, 2, Stack::Psram(4 * 1024), run)?;
+    spawn(c"console", Core::Core0, 2, Stack::Psram(12 * 1024), run)?;
     log::warn!("dev console: type a question and press Enter");
     Ok(())
 }
@@ -60,6 +61,12 @@ fn run() {
                             }
                         }
                         _ if text.starts_with("/renote ") => crate::capture::notes::rewrite_from_console(&text[8..]),
+                        _ if text.starts_with("/fail ") => crate::health::pretend::set(&text[6..]),
+                        // Only what a console test made: `/notes-text` sessions are typed, not heard.
+                        _ if text.starts_with("/forget ") => {
+                            let done = voice_core::web::RecordingId::parse(text[8..].trim()).map(|id| crate::capture::delete(&id));
+                            println!("forget: {done:?}");
+                        }
                         _ if text.starts_with("/line ") => crate::capture::notes::typed::line(&text[6..]),
                         _ if text.starts_with("/say ") => agent::send(Request::Say(text[5..].to_owned())),
                         _ if text.starts_with("/js ") => js_spike(text[4..].to_owned()),

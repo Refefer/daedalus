@@ -22,6 +22,9 @@ use crate::task::stack_left;
 const RATE: u32 = 16_000;
 /// How often the mic level goes to the UI while listening.
 const LEVEL_EVERY: Duration = Duration::from_millis(100);
+/// A pause this long may be the end: what was said so far is transcribed during the rest of it
+/// (`Request::SpeechPause`), which takes about a second.
+const EARLY_PAUSE_MS: u32 = 400;
 /// The longest utterance collected in memory (about 1 MB), when there's no card for it.
 const IN_MEMORY_MS: u32 = 30_000;
 
@@ -29,7 +32,7 @@ const IN_MEMORY_MS: u32 = 30_000;
 /// starts so a change applies to the next question.
 fn new_endpointer() -> Endpointer {
     let end_silence_ms = u32::from(crate::settings::current().assistant.end_pause_ms.get());
-    Endpointer::new(EndpointConfig { end_silence_ms, max_ms: spool::MAX_MS, ..EndpointConfig::default() }, RATE)
+    Endpointer::new(EndpointConfig { end_silence_ms, early_pause_ms: Some(EARLY_PAUSE_MS), max_ms: spool::MAX_MS, ..EndpointConfig::default() }, RATE)
 }
 
 /// Where the utterance being heard goes.
@@ -45,7 +48,7 @@ struct Utterance {
     collector: Option<Collector>,
     samples: usize,
     peak: u16,
-    sum_squares: f64,
+    sum_squares: u64,
     clipped: usize,
 }
 
@@ -54,7 +57,7 @@ impl Sink for Utterance {
         self.samples += samples.len();
         for &s in samples {
             self.peak = self.peak.max(s.unsigned_abs());
-            self.sum_squares += f64::from(s) * f64::from(s);
+            self.sum_squares += u64::from(s.unsigned_abs()) * u64::from(s.unsigned_abs());
             self.clipped += usize::from(s.unsigned_abs() >= 32_000);
         }
         let collector = self.collector.get_or_insert_with(|| match SpoolSink::begin() {
@@ -71,11 +74,18 @@ impl Sink for Utterance {
 }
 
 impl Utterance {
+    /// The speaker paused.
+    fn pause(&mut self) {
+        if let Some(Collector::Spool(spool)) = &mut self.collector {
+            spool.pause();
+        }
+    }
+
     /// The utterance ended: to the agent if it's worth keeping.
     fn end(self, keep: bool, voice: VoiceStats) {
         // Its level after the AFE: a faint or clipped utterance transcribes badly. Speech far
         // below the voice (from across the room) counted as pause.
-        let rms = (self.sum_squares / self.samples.max(1) as f64).sqrt();
+        let rms = (self.sum_squares as f64 / self.samples.max(1) as f64).sqrt();
         log::info!(
             "utterance: {} ms, peak {} rms {rms:.0}, {} samples clipped; voice {} ms at up to {}, \
              quieter speech {} ms at up to {}{}",
@@ -168,6 +178,12 @@ pub fn run(afe: &Afe) {
         let Some(frame) = afe.fetch() else { continue };
         super::fetched();
         fetched += 1;
+        #[cfg(feature = "perf")]
+        {
+            let free = (frame.ring_free * 1000.0) as u32;
+            super::RING_FREE[0].store(free, Ordering::Relaxed);
+            super::RING_FREE[1].store(free.min(super::RING_FREE[1].load(Ordering::Relaxed)), Ordering::Relaxed);
+        }
         ring_free_min = ring_free_min.min(frame.ring_free);
         if fetched == 1 || fetched % 3000 == 0 {
             crate::internal_ram(&format!(
@@ -215,7 +231,11 @@ pub fn run(afe: &Afe) {
             endpointer.push(frame.audio, speech, &mut utterance)
         };
         match event {
-            Some(Endpoint::SpeechStarted) => agent::send(Request::SpeechStarted),
+            Some(Endpoint::SpeechStarted) => {
+                log::info!("speech started");
+                agent::send(Request::SpeechStarted);
+            }
+            Some(Endpoint::Paused) => utterance.pause(),
             Some(Endpoint::Ended { keep, voice }) => {
                 std::mem::take(&mut utterance).end(keep, voice);
                 if keep {

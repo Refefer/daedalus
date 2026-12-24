@@ -33,6 +33,12 @@ pub fn drag(from: (u16, u16), to: (u16, u16), steps: usize) {
     queue.push_back(None);
 }
 
+/// Whether everything queued has been played.
+#[cfg(feature = "perf")]
+pub fn played() -> bool {
+    QUEUE.lock().is_ok_and(|q| q.is_empty())
+}
+
 /// The next played report, if any (called by the UI loop instead of polling the controller).
 pub(super) fn next() -> Option<Option<Point>> {
     QUEUE.lock().ok()?.pop_front()

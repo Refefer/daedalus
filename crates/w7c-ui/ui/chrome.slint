@@ -84,6 +84,9 @@ export global Status {
     in property <string> refreshed;
     callback go-home();
     callback open-settings();
+    // Which part of the assistant doesn't work ("Quick checks"), or how many; empty: all well.
+    in property <string> problem;
+    callback show-problems();
     // The microphone pressed (`active`: the assistant is listening, thinking or speaking, so a tap
     // stops it) and let go; the controller tells taps from holds.
     callback talk-down(bool);
@@ -237,6 +240,42 @@ export component TopBar inherits Rectangle {
                 capture-touch := TouchArea {
                     clicked => {
                         Status.ask-stop-capture();
+                    }
+                }
+            }
+        }
+
+        // Something in the settings doesn't work: stays until it does. A tap says what.
+        if Status.problem != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: problem-touch.pressed ? Theme.line : Theme.surface-high;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 10px;
+                    spacing: 4px;
+                    Image {
+                        source: @image-url("icons/content/warning.svg");
+                        colorize: Theme.warn;
+                        width: 18px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        text: Status.problem;
+                        font-size: 14px;
+                        color: Theme.warn;
+                        vertical-alignment: center;
+                    }
+                }
+
+                problem-touch := TouchArea {
+                    clicked => {
+                        Status.show-problems();
                     }
                 }
             }

@@ -8,6 +8,7 @@ pub mod capture;
 pub mod chat;
 pub mod checks;
 pub mod display_text;
+pub mod health;
 pub mod html_text;
 pub mod http;
 pub mod lists;

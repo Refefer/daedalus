@@ -116,3 +116,7 @@ CONFIG_LWIP_MAX_SOCKETS=16
 # mDNS's task and buffers in PSRAM (it runs no flash operations).
 CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM=y
 CONFIG_MDNS_MEMORY_ALLOC_SPIRAM=y
+
+# Each task's processor time (a timer read per task switch), for `--features perf`.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y

@@ -858,10 +858,12 @@ pub enum WakeWord {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AfterAnswer {
-    /// When the reply asked the user something, listen for the answer without the wake word or
-    /// button (for `listen_for` seconds).
+    /// Listen for what the user says next without the wake word or button (for `listen_for`
+    /// seconds).
     #[default]
     Listen,
+    /// Listen only when the reply asked the user something.
+    Question,
     /// Stop listening until the wake word or the button; the conversation is still remembered.
     Wait,
 }
@@ -2176,6 +2178,8 @@ mod tests {
         assert_eq!((old.wake_word, old.after_answer), (WakeWord::On, AfterAnswer::Listen), "settings saved before the choices existed");
         let quiet: Assistant = serde_json::from_str(r#"{"wake_word":"off","after_answer":"wait"}"#).unwrap();
         assert_eq!((quiet.wake_word, quiet.after_answer), (WakeWord::Off, AfterAnswer::Wait));
+        let asked: Assistant = serde_json::from_str(r#"{"after_answer":"question"}"#).unwrap();
+        assert_eq!(asked.after_answer, AfterAnswer::Question);
         let json = serde_json::to_value(&quiet).unwrap();
         assert_eq!((json["wake_word"].as_str(), json["after_answer"].as_str()), (Some("off"), Some("wait")));
         assert!(serde_json::from_str::<Assistant>(r#"{"wake_word":"maybe"}"#).is_err());

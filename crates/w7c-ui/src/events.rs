@@ -334,6 +334,9 @@ pub enum UiEvent {
     NoteContext(Box<NoteContext>),
     /// A page of the sessions with notes on the memory card ("All notes").
     NoteSessions(SessionPage),
+    /// What's wrong with the servers and models in the settings now (each: what, and what that
+    /// breaks); empty when all is well.
+    Problems(Vec<(String, String)>),
     /// Rows for Settings → About.
     About(Vec<(String, String)>),
     /// Rows for Settings → Assistant: the tokens each language model used.

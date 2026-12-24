@@ -12,6 +12,7 @@ use esp_idf_svc::sys;
 use voice_core::audio::{FormPart, multipart_around_wav};
 use voice_core::capture::WAV_HEADER_BYTES;
 use voice_core::chat::ChatStream;
+use voice_core::health::{Part, Problem, lists_model};
 use voice_core::http::Url;
 use voice_core::settings::{LanguageModel, Provider, RequestOptions, Resolved, Settings, SpeechToTextModel, TextToSpeechModel};
 use voice_core::sse::SseParser;
@@ -24,9 +25,12 @@ use crate::chatlog::ChatLog;
 /// Upload rate of the microphone audio.
 const STT_RATE: u32 = 16_000;
 
-/// A provider the device talks to.
+/// A provider the device talks to, for one of the assistant's parts.
 #[derive(Clone)]
 struct Connection {
+    part: Part,
+    /// The model's id there ("" for the server's default).
+    model: String,
     url: Url,
     base: String,
     authorization: Option<String>,
@@ -41,7 +45,7 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(provider: &Provider, model_name: &str) -> Option<Self> {
+    fn new(part: Part, provider: &Provider, model_name: &str, model: Option<&str>) -> Option<Self> {
         let base = provider.base_url.as_str();
         let url = Url::parse(base).map_err(|e| log::warn!("provider {}: {e}", provider.name.as_str())).ok()?;
         let server = format!("{}:{}", url.host, url.port);
@@ -51,6 +55,8 @@ impl Connection {
             http::Certificate::Checked
         };
         Some(Self {
+            part,
+            model: model.unwrap_or_default().to_owned(),
             url,
             base: base.to_owned(),
             authorization: provider.api_key.as_ref().map(|k| format!("Bearer {}", k.as_str())),
@@ -62,6 +68,28 @@ impl Connection {
             label: format!("{model_name} on {} ({base})", provider.name.as_str()),
         })
     }
+
+    /// `own` headers with the key, then the configured ones, each replacing the device's own of
+    /// the same name.
+    fn headers_with<'a>(&'a self, own: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        let mut headers = own.to_vec();
+        if let Some(auth) = &self.authorization {
+            headers.push(("Authorization", auth.as_str()));
+        }
+        for (name, value) in self.headers.iter() {
+            headers.retain(|(own, _)| !own.eq_ignore_ascii_case(name));
+            headers.push((name, value));
+        }
+        headers
+    }
+
+    /// Trusts the self-signed certificate the server presented, if none is trusted for it yet.
+    /// Whatever sends the key must do this, or the next request would take any other certificate.
+    fn trust_first(&self, response: &Response) {
+        if let (http::Certificate::SelfSigned { pinned: None }, Some(seen)) = (self.certificate, response.certificate) {
+            crate::certificates::trust_first(&self.provider, &self.server, seen);
+        }
+    }
 }
 
 /// A role's model and the connection to its provider.
@@ -72,8 +100,85 @@ struct Role<M> {
 }
 
 impl<M: Clone + voice_core::settings::Named> Role<M> {
-    fn new(resolved: Resolved<'_, M>) -> Option<Self> {
-        Some(Self { to: Connection::new(resolved.provider, resolved.model.name().as_str())?, model: resolved.model.clone() })
+    fn new(part: Part, resolved: Resolved<'_, M>, model: Option<&str>) -> Option<Self> {
+        let to = Connection::new(part, resolved.provider, resolved.model.name().as_str(), model)?;
+        Some(Self { to, model: resolved.model.clone() })
+    }
+}
+
+fn language(part: Part, model: Resolved<'_, LanguageModel>) -> Option<Role<LanguageModel>> {
+    Role::new(part, model, model.model.model.as_ref().map(|m| m.as_str()))
+}
+
+fn speech_to_text(settings: &Settings) -> Option<Role<SpeechToTextModel>> {
+    let model = settings.speech_to_text()?;
+    Role::new(Part::SpeechToText, model, model.model.model.as_ref().map(|m| m.as_str()))
+}
+
+fn text_to_speech(settings: &Settings) -> Option<Role<TextToSpeechModel>> {
+    let model = settings.text_to_speech()?;
+    Role::new(Part::TextToSpeech, model, model.model.model.as_ref().map(|m| m.as_str()))
+}
+
+/// The longest wait for a server's list of models.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest list of models read (a server with hundreds of them sends a few hundred KB).
+const MODELS_MAX: usize = 512 * 1024;
+
+/// The server and model of one of the assistant's parts, to look at (`crate::health`).
+pub struct Target(Connection);
+
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        let key = |t: &Self| (t.0.base.clone(), t.0.model.clone(), t.0.authorization.clone(), t.0.headers.clone());
+        key(self) == key(other)
+    }
+}
+
+impl Target {
+    /// Each part's, in the order of `Part::ALL`; `None` where no model is set.
+    pub fn all(settings: &Settings) -> [Option<Self>; 4] {
+        [
+            settings.chat().and_then(|m| language(Part::Chat, m)).map(|r| r.to),
+            settings.checks().and_then(|m| language(Part::Checks, m)).map(|r| r.to),
+            speech_to_text(settings).map(|r| r.to),
+            text_to_speech(settings).map(|r| r.to),
+        ]
+        .map(|to| to.map(Self))
+    }
+
+    /// Asks the server for its models: whether it answers, takes the key and has this one. A
+    /// server that has no such list is fine as long as it answers.
+    pub fn look(&self) -> Result<(), Problem> {
+        let to = &self.0;
+        #[cfg(feature = "dev-console")]
+        if crate::health::pretend::broken(to.part) {
+            return Err(Problem::NoAnswer { server: to.provider.clone() });
+        }
+        let never = || false;
+        let headers = to.headers_with(&[("Accept", "application/json"), ("Accept-Encoding", "identity")]);
+        let reach = http::Reach::Configured(to.certificate);
+        let mut response = match http::get(&to.url, "/models", &headers, to.timeout.min(LOOK_TIMEOUT), reach, &never) {
+            Ok(response) => response,
+            // Asked about on the web page when a request meets it (`Api::post`).
+            Err(e) if e.is::<http::CertificateChanged>() => return Ok(()),
+            Err(e) => {
+                log::warn!("{}: {e:#}", to.label);
+                return Err(Problem::NoAnswer { server: to.provider.clone() });
+            }
+        };
+        to.trust_first(&response);
+        match response.status {
+            200..=299 if !to.model.is_empty() => {
+                let listed = response.text(MODELS_MAX, &never).ok().and_then(|answer| lists_model(&answer, &to.model));
+                match listed {
+                    Some(false) => Err(Problem::ModelMissing { server: to.provider.clone(), model: to.model.clone() }),
+                    _ => Ok(()),
+                }
+            }
+            404 => Ok(()),
+            status => Problem::from_status(status, &to.provider, &to.model).map_or(Ok(()), Err),
+        }
     }
 }
 
@@ -87,6 +192,14 @@ pub struct Api {
     cancel: fn() -> bool,
     /// Where chat requests and answers are saved (debug mode).
     log: Option<ChatLog>,
+}
+
+/// A request body, and whether its connection is worth keeping.
+enum Payload<'a> {
+    /// Sent over the connection kept for chat requests (`http::post_kept`).
+    Kept(&'a [u8]),
+    /// Sent over a connection of its own.
+    Once(&'a mut dyn BodySource),
 }
 
 /// A response body being read.
@@ -111,19 +224,19 @@ impl std::error::Error for HttpStatus {}
 impl Api {
     /// With the chat model; `None` when none is set (or its provider is unusable).
     pub fn new(settings: &Settings) -> Option<Self> {
-        Self::asking(settings, settings.chat()?)
+        Self::asking(settings, language(Part::Chat, settings.chat()?)?)
     }
 
     /// With the quick checks' model (the chat model unless one is set).
     pub fn for_checks(settings: &Settings) -> Option<Self> {
-        Self::asking(settings, settings.checks()?)
+        Self::asking(settings, language(Part::Checks, settings.checks()?)?)
     }
 
-    fn asking(settings: &Settings, model: Resolved<'_, LanguageModel>) -> Option<Self> {
+    fn asking(settings: &Settings, chat: Role<LanguageModel>) -> Option<Self> {
         Some(Self {
-            chat: Role::new(model)?,
-            speech_to_text: settings.speech_to_text().and_then(Role::new),
-            text_to_speech: settings.text_to_speech().and_then(Role::new),
+            chat,
+            speech_to_text: speech_to_text(settings),
+            text_to_speech: text_to_speech(settings),
             cancel: super::cancelled,
             log: crate::chatlog::current(),
         })
@@ -140,6 +253,11 @@ impl Api {
     pub fn with_log(mut self, log: Option<ChatLog>) -> Self {
         self.log = log;
         self
+    }
+
+    /// Connects to the chat model's server ahead of the question (`http::warm`).
+    pub fn warm(&self) {
+        http::warm(self.chat.to.url.clone(), self.chat.to.certificate);
     }
 
     /// Whether chat requests are being saved.
@@ -183,18 +301,19 @@ impl Api {
         self.text_to_speech.as_ref().map_or("no text-to-speech model", |r| r.to.label.as_str())
     }
 
-    fn post(&self, to: &Connection, path: &str, content_type: &str, body: &mut dyn BodySource) -> Result<Body> {
+    fn post(&self, to: &Connection, path: &str, content_type: &str, payload: Payload<'_>) -> Result<Body> {
+        #[cfg(feature = "dev-console")]
+        if crate::health::pretend::broken(to.part) {
+            crate::health::asked(to.part, Err(Problem::NoAnswer { server: to.provider.clone() }));
+            return Err(anyhow!("{} is made to fail (/fail)", to.label));
+        }
         let timeout = to.timeout;
-        let mut headers = vec![("Content-Type", content_type), ("Accept-Encoding", "identity")];
-        if let Some(auth) = &to.authorization {
-            headers.push(("Authorization", auth.as_str()));
-        }
-        // The configured headers last, each replacing the device's own of the same name.
-        for (name, value) in to.headers.iter() {
-            headers.retain(|(own, _)| !own.eq_ignore_ascii_case(name));
-            headers.push((name, value));
-        }
-        let mut response = match http::post_from(&to.url, path, &headers, body, timeout, to.certificate, &self.cancel) {
+        let headers = to.headers_with(&[("Content-Type", content_type), ("Accept-Encoding", "identity")]);
+        let sent = match payload {
+            Payload::Kept(body) => http::post_kept(&to.url, path, &headers, body, timeout, to.certificate, &self.cancel),
+            Payload::Once(body) => http::post_from(&to.url, path, &headers, body, timeout, to.certificate, &self.cancel),
+        };
+        let mut response = match sent {
             Ok(response) => response,
             Err(e) => {
                 if let Some(changed) = e.downcast_ref::<http::CertificateChanged>() {
@@ -204,17 +323,22 @@ impl Api {
                         to.label
                     ));
                 }
+                if !(self.cancel)() {
+                    crate::health::asked(to.part, Err(Problem::NoAnswer { server: to.provider.clone() }));
+                }
                 return Err(e);
             }
         };
-        if let (http::Certificate::SelfSigned { pinned: None }, Some(seen)) = (to.certificate, response.certificate) {
-            crate::certificates::trust_first(&to.provider, &to.server, seen);
-        }
+        to.trust_first(&response);
         if !(200..300).contains(&response.status) {
+            if let Some(problem) = Problem::from_status(response.status, &to.provider, &to.model) {
+                crate::health::asked(to.part, Err(problem));
+            }
             let detail = response.text(300, &self.cancel).unwrap_or_default();
             let message = format!("{}{path} returned {}: {detail}", to.base, response.status);
             return Err(HttpStatus { status: response.status, message }.into());
         }
+        crate::health::asked(to.part, Ok(()));
         Ok(response)
     }
 
@@ -263,7 +387,7 @@ impl Api {
     fn transcription(&self, boundary: &str, body: &mut dyn BodySource) -> Result<String> {
         let role = self.speech_to_text_model()?;
         let content_type = format!("multipart/form-data; boundary={boundary}");
-        let mut response = self.post(&role.to, "/audio/transcriptions", &content_type, body)?;
+        let mut response = self.post(&role.to, "/audio/transcriptions", &content_type, Payload::Once(body))?;
         let text = response.text(64 * 1024, &self.cancel)?;
         let json: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("transcription response isn't JSON: {text:.200}"))?;
@@ -362,7 +486,7 @@ impl Api {
         if let Some(log) = &self.log {
             log.request(&self.chat.to.label, request);
         }
-        let response = self.post(&self.chat.to, "/chat/completions", "application/json", &mut request.as_bytes());
+        let response = self.post(&self.chat.to, "/chat/completions", "application/json", Payload::Kept(request.as_bytes()));
         if let Err(e) = &response {
             self.log("error", || serde_json::json!({ "error": format!("{e:#}") }));
         }
@@ -382,7 +506,7 @@ impl Api {
         if let Some(extra) = &role.model.extra_params {
             voice_core::chat::merge(&mut request, extra.get());
         }
-        self.post(&role.to, "/audio/speech", "application/json", &mut request.to_string().as_bytes())
+        self.post(&role.to, "/audio/speech", "application/json", Payload::Once(&mut request.to_string().as_bytes()))
     }
 }
 

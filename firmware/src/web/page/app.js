@@ -878,6 +878,7 @@ async function loadStatus() {
     ['Brightness', `${data.brightness}%`],
     ['Free memory', `${Math.round(data.memory.internal_free / 1024)} KB internal, ${mb(data.memory.psram_free)} PSRAM`],
   ];
+  for (const problem of data.problems || []) rows.unshift(['Problem', problem]);
   const a = data.audio;
   if (a) {
     const m = a.last_minute;

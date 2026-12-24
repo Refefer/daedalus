@@ -6,11 +6,15 @@
 
 /// Taps at 48 kHz (32 per phase).
 const TAPS: usize = 64;
+const PHASE: usize = TAPS / 2;
+/// Input samples taken at a time.
+const PART: usize = 128;
 /// Cutoff in cycles per 48 kHz sample: 7.2 kHz, leaving a transition band below 8 kHz.
 const CUTOFF: f64 = 7_200.0 / 48_000.0;
 
 pub struct Resampler3to2 {
-    phases: [[f32; TAPS / 2]; 2],
+    /// Each phase's taps, last first: in the order of the samples they meet.
+    phases: [[f32; PHASE]; 2],
     /// Input history, zero-padded at the start so the first output has full support.
     history: Vec<i16>,
     /// Next output position, in 48 kHz samples from the start of `history`.
@@ -45,6 +49,7 @@ impl Resampler3to2 {
             for (j, tap) in phase.iter_mut().enumerate() {
                 *tap = (taps[2 * j + p] / sum) as f32;
             }
+            phase.reverse();
         }
         let pad = TAPS / 2 - 1;
         Self { phases, history: vec![0; pad], position: 2 * pad }
@@ -52,25 +57,52 @@ impl Resampler3to2 {
 
     /// Appends the resampled form of `input` to `output`.
     pub fn process(&mut self, input: &[i16], output: &mut Vec<i16>) {
+        // A few samples at a time: they are converted on the capture thread's small stack, which
+        // is in internal RAM (this runs all the time; PSRAM would make it wait for the screen).
+        input.chunks(PART).for_each(|part| self.process_part(part, output));
+    }
+
+    #[inline(never)]
+    fn process_part(&mut self, input: &[i16], output: &mut Vec<i16>) {
         self.history.extend_from_slice(input);
+        let mut samples = [0f32; PART + PHASE + 8];
+        assert!(self.history.len() <= samples.len(), "resampler history too long");
+        for (to, &from) in samples.iter_mut().zip(&self.history) {
+            *to = f32::from(from);
+        }
         loop {
             let base = self.position / 2;
             if base >= self.history.len() {
                 break;
             }
-            let phase = &self.phases[self.position % 2];
-            let mut acc = 0f32;
-            for (j, &tap) in phase.iter().enumerate() {
-                acc += tap * f32::from(self.history[base - j]);
-            }
+            let window = &samples[base + 1 - PHASE..=base];
+            let acc = dot(window, &self.phases[self.position % 2]);
             output.push(acc.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
             self.position += 3;
         }
         // Drop input no output will need again.
-        let keep_from = (self.position / 2).saturating_sub(TAPS / 2 - 1);
+        let keep_from = (self.position / 2).saturating_sub(PHASE - 1);
         self.history.drain(..keep_from);
         self.position -= 2 * keep_from;
     }
+}
+
+/// esp-dsp's dot product: with the FPU's multiply-add, a few times faster than what Rust makes.
+#[cfg(target_os = "espidf")]
+fn dot(a: &[f32], b: &[f32; PHASE]) -> f32 {
+    unsafe extern "C" {
+        fn dsps_dotprod_f32_ae32(a: *const f32, b: *const f32, out: *mut f32, len: i32) -> i32;
+    }
+    assert_eq!(a.len(), PHASE);
+    let mut out = 0f32;
+    // SAFETY: both slices hold PHASE floats.
+    unsafe { dsps_dotprod_f32_ae32(a.as_ptr(), b.as_ptr(), &mut out, PHASE as i32) };
+    out
+}
+
+#[cfg(not(target_os = "espidf"))]
+fn dot(a: &[f32], b: &[f32; PHASE]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 #[cfg(test)]

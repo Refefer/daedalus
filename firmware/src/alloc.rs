@@ -148,6 +148,10 @@ pub fn report() -> serde_json::Value {
 }
 
 const PSRAM: u32 = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT;
+/// Blocks from this size on are grown by hand. ESP-IDF's `realloc` copies a block with interrupts
+/// off, and the panel's must not wait half a millisecond (`board::lcd`): a growing text of some
+/// tens of kilobytes put wrong lines on the screen.
+const GROW_BY_HAND: usize = 4096;
 /// Alignment `heap_caps_malloc` guarantees.
 const HEAP_ALIGN: usize = 4;
 
@@ -187,7 +191,8 @@ unsafe impl GlobalAlloc for RoutingAlloc {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if in_psram_task() {
-            if layout.align() <= HEAP_ALIGN {
+            let by_hand = new_size > layout.size() && layout.size() >= GROW_BY_HAND;
+            if layout.align() <= HEAP_ALIGN && !by_hand {
                 // SAFETY: `ptr` came from this allocator with this layout.
                 let p = unsafe { sys::heap_caps_realloc(ptr.cast(), new_size, PSRAM) };
                 if !p.is_null() {
@@ -201,7 +206,7 @@ unsafe impl GlobalAlloc for RoutingAlloc {
                 // Vec or map of 8-aligned values (serde_json's `Value`, anything holding a u64)
                 // ended up there. Move it within PSRAM instead.
                 // SAFETY: a valid size and power-of-two alignment.
-                let p = unsafe { sys::heap_caps_aligned_alloc(layout.align(), new_size, PSRAM) }.cast::<u8>();
+                let p = unsafe { sys::heap_caps_aligned_alloc(layout.align().max(HEAP_ALIGN), new_size, PSRAM) }.cast::<u8>();
                 if !p.is_null() {
                     // SAFETY: both blocks hold at least the bytes copied, and are distinct;
                     // `ptr` came from this allocator with this layout, and `free` (used by
@@ -213,6 +218,16 @@ unsafe impl GlobalAlloc for RoutingAlloc {
                     counted(layout.size(), -(layout.size() as isize));
                     counted(new_size, new_size as isize);
                     return p;
+                }
+                if layout.align() <= HEAP_ALIGN {
+                    // No room for both: perhaps it can grow where it is.
+                    // SAFETY: `ptr` came from this allocator with this layout.
+                    let p = unsafe { sys::heap_caps_realloc(ptr.cast(), new_size, PSRAM) };
+                    if !p.is_null() {
+                        counted(layout.size(), -(layout.size() as isize));
+                        counted(new_size, new_size as isize);
+                        return p.cast();
+                    }
                 }
             }
         }

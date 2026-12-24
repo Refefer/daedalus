@@ -93,6 +93,36 @@ pub fn set_stages(stages: u8) {
     FORCED_STAGES.store(stages, Ordering::Relaxed);
 }
 
+/// The AFE's input ring as the speech thread last saw it, and its fullest since the last read:
+/// thousandths free (`--features perf`).
+#[cfg(feature = "perf")]
+pub static RING_FREE: [AtomicU32; 2] = [AtomicU32::new(1000), AtomicU32::new(1000)];
+
+/// Lets the capture mode decide the stages again.
+#[cfg(feature = "perf")]
+pub fn release_stages() {
+    FORCED_STAGES.store(NOT_FORCED, Ordering::Relaxed);
+}
+
+/// What our own always-on audio code costs, per second of audio (`--features perf`).
+#[cfg(feature = "perf")]
+pub fn microbench() {
+    let input: Vec<i16> = (0..READ_FRAMES).map(|i| (i as i16).wrapping_mul(331)).collect();
+    let time = |name: &str, f: &mut dyn FnMut()| {
+        let started = Instant::now();
+        // 50 reads are a second of audio.
+        (0..50).for_each(|_| f());
+        log::info!("perf: {name}: {:.1} ms per second of audio", started.elapsed().as_secs_f32() * 1000.0);
+    };
+    let (mut resampler, mut out) = (Resampler3to2::new(), Vec::new());
+    time("resampling one channel", &mut || {
+        out.clear();
+        resampler.process(&input, &mut out);
+    });
+    let mut levels = Levels::default();
+    time("levels", &mut || levels.add(&input, &input, 0));
+}
+
 /// Peak mic level since the speech thread last read it (0..=i16::MAX).
 static MIC_PEAK: AtomicU32 = AtomicU32::new(0);
 
@@ -195,7 +225,10 @@ pub fn start(codec: Codec) -> Result<Audio> {
     }
     let a = afe.clone();
     spawn(c"speech", Core::Core0, 7, Stack::Internal(6 * 1024), move || speech::run(&a))?;
-    player.play(clips::sweep(400.0, 1200.0, Duration::from_millis(300)));
+    // The measuring build is flashed when nobody may be expecting a sound.
+    if !cfg!(feature = "perf") {
+        player.play(clips::sweep(400.0, 1200.0, Duration::from_millis(300)));
+    }
     Ok(Audio { codec, player })
 }
 
@@ -270,12 +303,15 @@ struct Levels {
 impl Levels {
     fn add(&mut self, mic: &[i16], reference: &[i16], overflows: u32) {
         let started = *self.started.get_or_insert_with(Instant::now);
+        // In integers: this runs all the time, and the chip has no hardware for f64.
+        let mut sq = 0i64;
         for (&m, &r) in mic.iter().zip(reference) {
             self.mic_peak = self.mic_peak.max(m.saturating_abs());
             self.ref_peak = self.ref_peak.max(r.saturating_abs());
-            self.mic_sq += f64::from(m) * f64::from(m);
-            self.second_sq += f64::from(m) * f64::from(m);
+            sq += i64::from(i32::from(m) * i32::from(m));
         }
+        self.mic_sq += sq as f64;
+        self.second_sq += sq as f64;
         self.count += mic.len();
         self.second_count += mic.len();
         if self.second_count >= SAMPLE_RATE as usize {
