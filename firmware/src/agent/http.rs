@@ -1,4 +1,5 @@
-//! A small blocking HTTP/1.1 client: one request per connection, over TCP or TLS (esp-tls over a
+//! A small blocking HTTP/1.1 client: one request per connection (chat requests during a
+//! conversation share one: see [`post_kept`]), over TCP or TLS (esp-tls over a
 //! socket connected here, checked against the certificate bundle, or for a provider the owner
 //! marked, a self-signed certificate pinned by fingerprint), framing from `voice_core::http`.
 //!
@@ -273,7 +274,14 @@ pub struct Response {
     pub certificate: Option<[u8; 32]>,
     /// Longest wait for the next bytes.
     timeout: Duration,
-    stream: Stream,
+    /// `None` once the body has been read and the connection handed on.
+    stream: Option<Stream>,
+    /// The server takes another request on this connection.
+    reusable: bool,
+    /// How long sending the request took (the last of it may still be on its way).
+    sent_in: Duration,
+    /// Keep the connection for another request to this peer (`post_kept`).
+    keep_for: Option<Peer>,
     decoder: BodyDecoder,
     decoded: Vec<u8>,
     pos: usize,
@@ -343,6 +351,150 @@ pub fn get(
     request("GET", url, path, headers, None, timeout, reach, cancelled)
 }
 
+/// A connection that takes longer is logged: the network's part in a slow answer.
+const SLOW_CONNECT: Duration = Duration::from_millis(1000);
+/// How long an unused connection is trusted to still be open (servers close them after a minute
+/// or so).
+const IDLE_LIMIT: Duration = Duration::from_secs(45);
+/// The longest wait for a connection made ahead of time ([`warm`]).
+const WARM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Where a connection goes and how its server is trusted: only an equal one can stand in for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Peer {
+    host: String,
+    port: u16,
+    tls: bool,
+    certificate: Certificate,
+}
+
+impl Peer {
+    fn new(url: &Url, certificate: Certificate) -> Self {
+        Self { host: url.host.clone(), port: url.port, tls: url.tls, certificate }
+    }
+}
+
+struct Idle {
+    peer: Peer,
+    stream: Stream,
+    since: Instant,
+}
+
+/// The one connection kept open between chat requests. [`warm`] holds the lock while it
+/// connects, so a request that comes meanwhile waits for that connection.
+static IDLE: Mutex<Option<Idle>> = Mutex::new(None);
+/// Whether a conversation is on, so that connections are worth keeping.
+static KEEPING: AtomicBool = AtomicBool::new(false);
+
+/// Starts keeping the chat connection open between requests (a conversation is on), or stops,
+/// closing it.
+pub fn keep_connection(on: bool) {
+    KEEPING.store(on, Ordering::Release);
+    if !on && let Ok(mut idle) = IDLE.try_lock() {
+        // Held by `warm` otherwise, which looks at KEEPING once it has connected.
+        *idle = None;
+    }
+}
+
+/// The open connection to `peer`, if there is a recent one. One to another peer stays.
+fn take_idle(peer: &Peer) -> Option<Stream> {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|idle| idle.peer == *peer)?;
+    (idle.since.elapsed() < IDLE_LIMIT).then_some(idle.stream)
+}
+
+/// Connects to an endpoint the owner configured ahead of the request (while the question is
+/// still being asked), unless a connection to it is open. Errors are left to the request itself.
+pub fn warm(url: Url, certificate: Certificate) {
+    if certificate == (Certificate::SelfSigned { pinned: None }) {
+        return; // the first request's response carries the certificate to trust
+    }
+    keep_connection(true);
+    let spawned = spawn(c"chat-connect", Core::Core1, 3, Stack::Psram(24 * 1024), move || {
+        crate::alloc::prefer_psram();
+        log::info!("connecting ahead of the question");
+        let peer = Peer::new(&url, certificate);
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if !idle.as_ref().is_some_and(|i| i.peer == peer && i.since.elapsed() < IDLE_LIMIT / 2) {
+                *idle = None;
+                let started = Instant::now();
+                match Stream::connect(&url, WARM_TIMEOUT, Reach::Configured(certificate)) {
+                    Ok((stream, _)) => {
+                        log::info!("connected to {} ahead of the question in {} ms", peer.host, started.elapsed().as_millis());
+                        if KEEPING.load(Ordering::Acquire) {
+                            *idle = Some(Idle { peer, stream, since: Instant::now() });
+                        }
+                    }
+                    Err(e) => log::warn!("connecting ahead of the question: {e:#}"),
+                }
+            }
+        }
+        // SAFETY: plain query of the running task, which is about to end.
+        crate::alloc::release_task(unsafe { sys::xTaskGetCurrentTaskHandle() }.cast());
+    });
+    if let Err(e) = spawned {
+        log::warn!("connecting ahead of the question: {e:#}");
+    }
+}
+
+/// As [`post`], over the connection left open by the last such request or by [`warm`] when there
+/// is one; the connection is kept for the next once the body has been read to its end (while
+/// [`keep_connection`] is on). A TLS handshake takes the device a good part of a second.
+pub fn post_kept(
+    url: &Url,
+    path: &str,
+    headers: &[(&str, &str)],
+    mut body: &[u8],
+    timeout: Duration,
+    certificate: Certificate,
+    cancelled: Cancel<'_>,
+) -> Result<Response> {
+    let peer = Peer::new(url, certificate);
+    let head = request_head("POST", url, path, headers, Some(body.len()), true);
+    let started = Instant::now();
+    if let Some(stream) = take_idle(&peer) {
+        let mut answered = false;
+        match exchange(stream, &head, Some(&mut body), timeout, cancelled, &mut answered) {
+            Ok(mut response) => {
+                log::info!(
+                    "chat request: {} KB on the open connection, sent in {} ms, answering after {} ms",
+                    body.len() / 1024,
+                    response.sent_in.as_millis(),
+                    started.elapsed().as_millis()
+                );
+                response.keep_for = Some(peer);
+                return Ok(response);
+            }
+            // The server had closed it, most likely: once more on a new one.
+            Err(e) if !answered && !cancelled() && started.elapsed() < timeout => {
+                log::info!("the open connection was closed ({e:#}); connecting again");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let connecting = Instant::now();
+    let (stream, presented) = connect(url, timeout, Reach::Configured(certificate))?;
+    let connected = connecting.elapsed();
+    let mut response = exchange(stream, &head, Some(&mut body), timeout, cancelled, &mut false)?;
+    log::info!(
+        "chat request: {} KB, connected in {} ms, sent in {} ms, answering after {} ms",
+        body.len() / 1024,
+        connected.as_millis(),
+        response.sent_in.as_millis(),
+        started.elapsed().as_millis()
+    );
+    response.certificate = presented;
+    response.keep_for = Some(peer);
+    Ok(response)
+}
+
+fn connect(url: &Url, timeout: Duration, reach: Reach<'_>) -> Result<(Stream, Option<[u8; 32]>)> {
+    Stream::connect(url, timeout, reach).map_err(|e| {
+        // Kept as is, so the caller can tell (and offer to trust the new one).
+        if e.is::<CertificateChanged>() { e } else { e.context(format!("can't reach {}", url.host_header())) }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn request(
     method: &str,
@@ -354,16 +506,33 @@ fn request(
     reach: Reach<'_>,
     cancelled: Cancel<'_>,
 ) -> Result<Response> {
-    let (mut stream, certificate) = match Stream::connect(url, timeout, reach) {
-        Ok(connected) => connected,
-        // Kept as is, so the caller can tell (and offer to trust the new one).
-        Err(e) if e.is::<CertificateChanged>() => return Err(e),
-        Err(e) => return Err(e.context(format!("can't reach {}", url.host_header()))),
-    };
-    stream.write_all(&request_head(method, url, path, headers, body.as_ref().map(|b| b.bytes())))?;
+    let connecting = Instant::now();
+    let (stream, certificate) = connect(url, timeout, reach)?;
+    if connecting.elapsed() > SLOW_CONNECT {
+        log::warn!("connecting to {} took {} ms", url.host_header(), connecting.elapsed().as_millis());
+    }
+    let head = request_head(method, url, path, headers, body.as_ref().map(|b| b.bytes()), false);
+    let mut response = exchange(stream, &head, body, timeout, cancelled, &mut false)?;
+    response.certificate = certificate;
+    Ok(response)
+}
+
+/// Sends a request over `stream` and reads the response's head. `answered` is set once any of
+/// the response has arrived.
+fn exchange(
+    mut stream: Stream,
+    head: &[u8],
+    body: Option<&mut dyn BodySource>,
+    timeout: Duration,
+    cancelled: Cancel<'_>,
+    answered: &mut bool,
+) -> Result<Response> {
+    let sending = Instant::now();
+    stream.write_all(head)?;
     if let Some(body) = body {
         body.send(&mut |piece| stream.write_all(piece))?;
     }
+    let sent_in = sending.elapsed();
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
     let deadline = Instant::now() + timeout;
@@ -372,6 +541,7 @@ fn request(
         if n == 0 {
             bail!("the server closed the connection without answering");
         }
+        *answered = true;
         buf.extend_from_slice(&chunk[..n]);
         if let Some(parsed) = parse_head(&buf).map_err(|e| anyhow!(e))? {
             break parsed;
@@ -380,9 +550,12 @@ fn request(
     let mut response = Response {
         status: head.status,
         headers: head.headers,
-        certificate,
+        certificate: None,
         timeout,
-        stream,
+        stream: Some(stream),
+        reusable: head.reusable,
+        sent_in,
+        keep_for: None,
         decoder: head.body,
         decoded: Vec::new(),
         pos: 0,
@@ -407,10 +580,12 @@ impl Response {
                 return Ok(n);
             }
             if self.decoder.is_done() {
+                self.hand_on();
                 return Ok(0);
             }
+            let Some(stream) = self.stream.as_mut() else { return Ok(0) };
             let mut chunk = [0u8; 1024];
-            let n = self.stream.read(&mut chunk, deadline, cancelled)?;
+            let n = stream.read(&mut chunk, deadline, cancelled)?;
             if n == 0 {
                 if self.decoder == BodyDecoder::UntilClose {
                     return Ok(0);
@@ -418,6 +593,19 @@ impl Response {
                 bail!("the server closed the connection mid-response");
             }
             self.decoder.decode(&chunk[..n], &mut self.decoded).map_err(|e| anyhow!(e))?;
+        }
+    }
+
+    /// The body is over: keeps the connection for the next request, or closes it.
+    fn hand_on(&mut self) {
+        let (Some(stream), Some(peer)) = (self.stream.take(), self.keep_for.take()) else { return };
+        if self.reusable && KEEPING.load(Ordering::Acquire) {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            // The checks may ask another server than the chat model's, between the wake word and
+            // the question's request: the connection made ahead for that isn't theirs to replace.
+            if !idle.as_ref().is_some_and(|other| other.peer != peer && other.since.elapsed() < IDLE_LIMIT) {
+                *idle = Some(Idle { peer, stream, since: Instant::now() });
+            }
         }
     }
 
@@ -505,6 +693,18 @@ pub struct Pumped {
 }
 
 impl Pumped {
+    /// Lets the pump read to the end of the body, for up to `wait`, so the connection can take the
+    /// next request. For when everything wanted has been read but the framing's last bytes.
+    pub fn finish(self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.rx.recv_timeout(left) {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    }
+
     /// Body bytes as soon as any are available; 0 at the end of the body.
     pub fn read(&mut self, out: &mut [u8], cancelled: Cancel<'_>) -> Result<usize> {
         while self.pos == self.pending.len() {

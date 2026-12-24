@@ -7,6 +7,7 @@ use voice_core::lists::{FromNotes, NewItem};
 use voice_core::notes::{FinalNotes, Noted, Notes, Tracking, Update};
 use voice_core::reminders::LocalDate;
 use voice_core::scene::Scene;
+use voice_core::health::{Health, Part, Problem};
 use voice_core::settings::{Settings, Theme, WifiNetwork};
 use w7c_ui::slint::{ComponentHandle, Model, ModelRc, VecModel};
 use w7c_ui::{
@@ -60,10 +61,12 @@ pub const ALL: &[(&str, &str)] = &[
     ("settings-time", "settings: time"),
     ("settings-wifi", "settings: Wi-Fi"),
     ("settings-assistant", "settings: assistant"),
+    ("settings-problems", "settings: assistant, two models not working"),
     ("settings-web", "settings: web page, access code shown"),
     ("settings-web-scrolled", "settings: web page, dragged up to the buttons"),
     ("recording", "a recording running, a timer, and the stop dialog"),
     ("notes", "the note taker's live notes: the summary"),
+    ("notes-problem", "taking notes while speech to text doesn't work"),
     ("notes-over-scene", "note taking started while the assistant's scene was up: the notes come to the front"),
     ("lists-over-scene", "the browse button tapped while a view was up: the browse screen comes to the front"),
     ("view-unsaved", "a view from the assistant: an outline bookmark, the close button, and Home"),
@@ -102,6 +105,14 @@ pub const ALL: &[(&str, &str)] = &[
     ("setup", "Wi-Fi setup hotspot"),
     ("setup-failed", "Wi-Fi setup after a wrong password"),
 ];
+
+fn problems() -> Vec<(String, String)> {
+    let mut health = Health::default();
+    for (part, status, model) in [(Part::Checks, 404, "a-model-that-is-gone"), (Part::SpeechToText, 503, "parakeet")] {
+        health.asked(part, Err(Problem::from_status(status, "home-server", model).unwrap()));
+    }
+    health.lines()
+}
 
 pub fn settings() -> Settings {
     let mut settings = Settings::default();
@@ -417,6 +428,10 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
             ]));
             settings_section(app, 4);
         }
+        "settings-problems" => {
+            app.handle(UiEvent::Problems(problems()));
+            settings_section(app, 4);
+        }
         "timer-ringing" => {
             app.handle(UiEvent::Timers(vec![("Eggs".into(), 185)]));
             app.handle(UiEvent::Ringing(vec!["Pasta".into()]));
@@ -430,6 +445,15 @@ pub fn apply(app: &Rc<App>, name: &str) -> Result<()> {
         "notes" => {
             app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
             app.handle(UiEvent::Notes(Box::new(sample_notes())));
+        }
+        "notes-problem" => {
+            app.handle(UiEvent::Capture(Some(CaptureStatus { kind: CaptureKind::Notes, elapsed_s: 754 })));
+            let mut notes = sample_notes();
+            notes.status = "Not transcribing · retrying".into();
+            app.handle(UiEvent::Notes(Box::new(notes)));
+            app.handle(UiEvent::Problems(vec![problems().remove(1)]));
+            let (what, effect) = problems().remove(1);
+            app.handle(UiEvent::Said { speaker: Speaker::Notice, text: format!("{what}. {effect}") });
         }
         "notes-over-scene" => {
             app.handle(UiEvent::Scene(scene(WIDGETS_CHARTS)));

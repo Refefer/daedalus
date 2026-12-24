@@ -110,14 +110,24 @@ impl Message {
 /// asked for (`stream_options.include_usage`); `"stream_options": null` in the extra parameters
 /// leaves that out, for a server that refuses it.
 pub fn build_request<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>, tools: &[Value], options: &RequestOptions) -> String {
+    request_text(model, messages, &tools_json(tools), options, true)
+}
+
+/// [`build_request`] with the tools already written by [`tools_json`] ("" for none).
+pub fn build_request_with<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>, tools: &str, options: &RequestOptions) -> String {
     request_text(model, messages, tools, options, true)
+}
+
+/// Tool definitions as a request has them; "" for none.
+pub fn tools_json(tools: &[Value]) -> String {
+    if tools.is_empty() { String::new() } else { serde_json::to_string(tools).expect("our own JSON") }
 }
 
 /// A request's text. The options (with the extra parameters merged in) are a small JSON object;
 /// the messages and tools, nearly all of a long conversation's request, are written straight
 /// after them, one message's JSON at a time, rather than built as a JSON tree of their own (on
 /// the device that tree was several times the size of the text).
-fn request_text<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>, tools: &[Value], options: &RequestOptions, stream: bool) -> String {
+fn request_text<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>, tools: &str, options: &RequestOptions, stream: bool) -> String {
     let mut head = json!({ "stream": stream });
     if stream {
         // A streamed answer has its token counts only when asked.
@@ -167,7 +177,7 @@ fn request_text<'a>(model: &str, messages: impl IntoIterator<Item = &'a Message>
     out.push(b']');
     if !tools.is_empty() {
         out.extend_from_slice(b",\"tools\":");
-        serde_json::to_writer(&mut out, tools).expect("JSON into memory");
+        out.extend_from_slice(tools.as_bytes());
     }
     out.push(b'}');
     String::from_utf8(out).expect("JSON is UTF-8")
@@ -193,12 +203,12 @@ pub fn merge(body: &mut Value, fields: &serde_json::Map<String, Value>) {
 /// A non-streamed request without tools, for background work (the note taker): the whole answer
 /// comes back as one JSON response.
 pub fn build_request_once(model: &str, messages: &[Message], options: &RequestOptions) -> String {
-    request_text(model, messages, &[], options, false)
+    request_text(model, messages, "", options, false)
 }
 
 /// A non-streamed request that offers tools (a live program's `agent()`).
 pub fn build_request_once_with_tools(model: &str, messages: &[Message], tools: &[Value], options: &RequestOptions) -> String {
-    request_text(model, messages, tools, options, false)
+    request_text(model, messages, &tools_json(tools), options, false)
 }
 
 /// The text (without any `<think>` block) and tool calls of a non-streamed chat completion.
@@ -657,6 +667,8 @@ mod tests {
         let messages = [Message::new(Role::User, "hi \"there\"")];
         let tools = [json!({"type": "function", "function": {"name": "f"}})];
         let text = build_request("m", &messages, &tools, &options);
+        assert_eq!(text, build_request_with("m", &messages, &tools_json(&tools), &options), "tools written ahead");
+        assert_eq!(build_request("m", &messages, &[], &options), build_request_with("m", &messages, "", &options));
         assert_eq!(text.matches("\"messages\"").count(), 1, "{text}");
         let body: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(body["messages"][0]["content"], "hi \"there\"");

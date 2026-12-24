@@ -434,6 +434,7 @@ fn status() -> Value {
         "brightness": settings.display.brightness.get(),
         "memory": { "internal_free": internal, "psram_free": psram },
         "audio": crate::audio::health(),
+        "problems": crate::health::lines().into_iter().map(|(what, effect)| format!("{what}. {effect}")).collect::<Vec<_>>(),
         "usage": crate::usage::status(),
         "capture": crate::capture::status().map(|(meta, running_s, dropped_s)| json!({
             "meta": meta, "running_s": running_s, "dropped_s": dropped_s,

@@ -41,19 +41,21 @@ impl Url {
     }
 }
 
-/// A request head; `content_length` is `None` for a request without a body (GET).
+/// A request head; `content_length` is `None` for a request without a body (GET). `keep_alive`
+/// asks the server to leave the connection open for another request.
 pub fn request_head(
     method: &str,
     url: &Url,
     path: &str,
     headers: &[(&str, &str)],
     content_length: Option<usize>,
+    keep_alive: bool,
 ) -> Vec<u8> {
     let mut head = format!("{method} {}{path} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_header());
     if let Some(n) = content_length {
         head.push_str(&format!("Content-Length: {n}\r\n"));
     }
-    head.push_str("Connection: close\r\n");
+    head.push_str(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
     for (name, value) in headers {
         head.push_str(name);
         head.push_str(": ");
@@ -72,6 +74,8 @@ pub struct ResponseHead {
     pub status: u16,
     pub headers: ResponseHeaders,
     pub body: BodyDecoder,
+    /// Whether the connection takes another request once the body has been read.
+    pub reusable: bool,
 }
 
 /// The response headers the device acts on. Longer values than [`MAX_HEADER_VALUE`] are dropped.
@@ -125,6 +129,8 @@ pub fn parse_head(buf: &[u8]) -> Result<Option<(ResponseHead, usize)>, String> {
     let status = code.parse::<u16>().map_err(|_| format!("bad status line: {status_line:.60}"))?;
     let mut chunked = false;
     let mut length = None;
+    // HTTP/1.1 keeps connections open unless told otherwise; 1.0 is taken to close them.
+    let mut open = version != "HTTP/1.0";
     let mut headers = ResponseHeaders::default();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { continue };
@@ -134,6 +140,8 @@ pub fn parse_head(buf: &[u8]) -> Result<Option<(ResponseHead, usize)>, String> {
             chunked = value.to_ascii_lowercase().split(',').any(|v| v.trim() == "chunked");
         } else if name.eq_ignore_ascii_case("content-length") {
             length = Some(value.parse::<u64>().map_err(|_| "bad content-length".to_string())?);
+        } else if name.eq_ignore_ascii_case("connection") {
+            open &= !value.split(',').any(|v| v.trim().eq_ignore_ascii_case("close"));
         } else if name.eq_ignore_ascii_case("content-type") {
             headers.content_type = keep();
         } else if name.eq_ignore_ascii_case("location") {
@@ -155,7 +163,8 @@ pub fn parse_head(buf: &[u8]) -> Result<Option<(ResponseHead, usize)>, String> {
     } else {
         BodyDecoder::UntilClose
     };
-    Ok(Some((ResponseHead { status, headers, body }, end + 4)))
+    let reusable = open && body != BodyDecoder::UntilClose;
+    Ok(Some((ResponseHead { status, headers, body, reusable }, end + 4)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,16 +285,28 @@ mod tests {
     #[test]
     fn builds_request_heads() {
         let u = Url::parse("http://h:1/v1").unwrap();
-        let head = request_head("POST", &u, "/chat", &[("Content-Type", "application/json")], Some(5));
+        let head = request_head("POST", &u, "/chat", &[("Content-Type", "application/json")], Some(5), false);
         assert_eq!(
             String::from_utf8(head).unwrap(),
             "POST /v1/chat HTTP/1.1\r\nHost: h:1\r\nContent-Length: 5\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
         );
-        let head = request_head("GET", &Url::parse("https://example.com").unwrap(), "/a?b=1", &[], None);
+        let head = request_head("GET", &Url::parse("https://example.com").unwrap(), "/a?b=1", &[], None, false);
         assert_eq!(
             String::from_utf8(head).unwrap(),
             "GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn knows_which_connections_take_another_request() {
+        let head = request_head("POST", &Url::parse("http://h/v1").unwrap(), "/chat", &[], Some(5), true);
+        assert!(String::from_utf8(head).unwrap().contains("\r\nConnection: keep-alive\r\n"));
+        let reusable = |raw: &str| parse_head(raw.as_bytes()).unwrap().unwrap().0.reusable;
+        assert!(reusable("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"));
+        assert!(reusable("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\n"));
+        assert!(!reusable("HTTP/1.1 200 OK\r\nconnection: Close\r\nContent-Length: 3\r\n\r\n"));
+        assert!(!reusable("HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n"));
+        assert!(!reusable("HTTP/1.1 200 OK\r\n\r\n"), "a body that ends with the connection");
     }
 
     #[test]

@@ -93,7 +93,7 @@ impl Default for SegmenterConfig {
 
 /// A piece of conversation to transcribe: a stretch of the capture's audio file, which holds
 /// every sample of the stream in order (the samples stay on the card, not in memory).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     /// Where it starts, from the beginning of the capture.
     pub start_ms: u64,

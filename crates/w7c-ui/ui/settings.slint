@@ -25,8 +25,9 @@ export global SettingsModel {
     in property <string> night-hours;
     // Saying "Computer" starts a question (off: only the microphone button does).
     in-out property <bool> wake-word: true;
-    // After an answer it listens for a follow-up without the wake word or button.
-    in-out property <bool> hands-free: true;
+    // After an answer: 0 keeps listening, 1 only when it asked something, 2 waits for the wake word
+    // or button.
+    in-out property <int> after-answer;
     in property <[string]> zones;
     // Index into `zones`, or -1 for a zone set elsewhere (shown as `zone-custom`).
     in-out property <int> zone;
@@ -38,6 +39,8 @@ export global SettingsModel {
     in property <[ItemData]> assistant;
     in property <[ItemData]> about;
     in property <[ItemData]> usage;
+    // What doesn't work in the settings now, and what that breaks.
+    in property <string> problems;
     // The web page: on/off, and while serving, its address and access token.
     in-out property <bool> web-enabled: true;
     in property <bool> web-serving;
@@ -60,7 +63,7 @@ export global SettingsModel {
     callback night-changed(bool);
     callback night-screen-chosen(int);
     callback wake-word-changed(bool);
-    callback hands-free-changed(bool);
+    callback after-answer-chosen(int);
     callback zone-chosen(int);
     callback hour-format-chosen(int);
     callback forget-network(string);
@@ -369,13 +372,18 @@ export component SettingsScreen inherits Rectangle {
                             }
                         }
 
-                        SwitchRow {
-                            title: "Hands-free answers";
-                            subtitle: "When the assistant asks you something, listen for your answer without the wake word or button";
-                            on: SettingsModel.hands-free;
-                            toggled(on) => {
-                                SettingsModel.hands-free = on;
-                                SettingsModel.hands-free-changed(on);
+                        Text {
+                            text: "After an answer, without the wake word";
+                            font-size: 18px;
+                            color: Theme.text;
+                        }
+
+                        Segmented {
+                            options: ["Keep listening", "If it asked me", "Stop listening"];
+                            selected: SettingsModel.after-answer;
+                            chosen(i) => {
+                                SettingsModel.after-answer = i;
+                                SettingsModel.after-answer-chosen(i);
                             }
                         }
                     }
@@ -514,6 +522,13 @@ export component SettingsScreen inherits Rectangle {
                 if SettingsModel.section == 4: VerticalLayout {
                     spacing: 12px;
                     alignment: start;
+                    if SettingsModel.problems != "": Text {
+                        text: SettingsModel.problems;
+                        font-size: 16px;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+
                     Group {
                         InfoRows {
                             rows: SettingsModel.assistant;

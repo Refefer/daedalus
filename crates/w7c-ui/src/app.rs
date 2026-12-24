@@ -700,6 +700,16 @@ impl App {
                     .collect();
                 self.window.global::<SettingsModel>().set_about(ModelRc::new(VecModel::from(rows)));
             }
+            UiEvent::Problems(problems) => {
+                let short = match problems.as_slice() {
+                    [] => String::new(),
+                    [(what, _)] => what.split(':').next().unwrap_or(what).to_owned(),
+                    more => format!("{} problems", more.len()),
+                };
+                status.set_problem(short.into());
+                let lines: Vec<String> = problems.iter().map(|(what, effect)| format!("{what}. {effect}")).collect();
+                self.window.global::<SettingsModel>().set_problems(sanitize(&lines.join("\n"), true).as_ref().into());
+            }
             UiEvent::Usage(rows) => {
                 let rows: Vec<ItemData> = rows
                     .into_iter()
@@ -1491,6 +1501,10 @@ impl App {
         status.on_open_settings(on(|app| {
             app.go(Go::Settings);
         }));
+        status.on_show_problems(on(|app| {
+            app.go(Go::Settings);
+            app.window.global::<SettingsModel>().set_section(4);
+        }));
         let weak = Rc::downgrade(self);
         status.on_talk_down(move |active| {
             if let Some(app) = weak.upgrade() {
@@ -1657,9 +1671,13 @@ impl App {
             }
         });
         let weak = Rc::downgrade(self);
-        model.on_hands_free_changed(move |on| {
+        model.on_after_answer_chosen(move |i| {
             if let Some(app) = weak.upgrade() {
-                let after = if on { AfterAnswer::Listen } else { AfterAnswer::Wait };
+                let after = match i {
+                    1 => AfterAnswer::Question,
+                    2 => AfterAnswer::Wait,
+                    _ => AfterAnswer::Listen,
+                };
                 app.change(Change::AfterAnswer, |s| s.assistant.after_answer = after);
             }
         });
@@ -1776,7 +1794,11 @@ impl App {
         model.set_night_enabled(settings.display.night.enabled);
         model.set_night_screen(i32::from(settings.display.night.screen == NightScreen::Off));
         model.set_wake_word(settings.assistant.wake_word == WakeWord::On);
-        model.set_hands_free(settings.assistant.after_answer == AfterAnswer::Listen);
+        model.set_after_answer(match settings.assistant.after_answer {
+            AfterAnswer::Listen => 0,
+            AfterAnswer::Question => 1,
+            AfterAnswer::Wait => 2,
+        });
         self.window.global::<Status>().set_idle_hint(idle_hint(settings.assistant.wake_word).into());
         model.set_night_hours(format!("{} to {}", settings.display.night.from.as_str(), settings.display.night.to.as_str()).into());
 

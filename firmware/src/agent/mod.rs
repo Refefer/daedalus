@@ -3,9 +3,10 @@
 //! A wake word (or the microphone button) opens a session: the speech thread listens and hands
 //! over each utterance. A turn transcribes it, streams a chat completion (running tool calls),
 //! and speaks the reply sentence by sentence, each sentence's audio requested while the previous
-//! one plays. A reply that asked the user something (`voice_core::checks::asks_question`) is
-//! followed by listening for the answer, until `assistant.listen_for` passes without speech (said
-//! on screen, and out loud with `assistant.say_idle`); after any other reply the microphone
+//! one plays. A reply is followed by listening for more, until `assistant.listen_for` passes
+//! without speech (said on screen, and out loud with `assistant.say_idle`). With
+//! `assistant.after_answer` that can be only after a reply that asked the user something
+//! (`voice_core::checks::asks_question`), or never; the microphone then
 //! closes until the wake word or the button, as it does when the user says goodbye
 //! (`end_conversation`) or taps stop. Speech heard after a reply comes without the wake word, so
 //! a quick check (`crate::checker`) first asks whether it was meant for the assistant (people
@@ -20,20 +21,21 @@
 
 pub(crate) mod api;
 pub(crate) mod http;
+mod prepare;
 pub(crate) mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use esp_idf_svc::hal::cpu::Core;
 use serde_json::json;
 use voice_core::audio::Piece;
-use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, add_narration, build_request, take_narration};
+use voice_core::chat::{ChatStream, History, Message, Role, ToolCall, build_request_with, take_narration};
 use voice_core::checks::{Check, asks_question};
-use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, LISTENING_GUIDE, NARRATION_GUIDE, time_line};
+use voice_core::prompt::{DEFAULT_SYSTEM_PROMPT, NARRATION_GUIDE, listening_guide, time_line};
 use voice_core::scene::{Scene, ToolAction};
 use voice_core::settings::{AfterAnswer, Settings, WakeWord};
 use voice_core::sse::SseParser;
@@ -43,6 +45,7 @@ use w7c_ui::{AssistantState, Dictation, Speaker, Talk, UiEvent, UiHandle};
 
 use crate::audio::{Audio, Capture, Player, clips, set_capture, spool};
 use crate::checker::Checker;
+use self::prepare::ToolSet;
 use crate::task::{Stack, spawn, stack_left};
 use api::Api;
 
@@ -59,6 +62,9 @@ pub enum Request {
     /// A piece of the utterance being spoken is on the card (`crate::audio::spool`): transcribe
     /// it now, while the speaker goes on.
     SpeechPiece { generation: u32, piece: Piece },
+    /// The speaker has paused, perhaps for good, and the utterance so far is on the card:
+    /// transcribe it now, so that if that was all, the text is there when the pause is over.
+    SpeechPause { generation: u32, pause: spool::Pause, piece: Piece },
     /// What sounded like speech was too short to be: listening goes on.
     SpeechDiscarded,
     Utterance(Heard),
@@ -195,10 +201,14 @@ fn interrupt(to: Capture) {
     UiHandle.send(UiEvent::Assistant(if listen { AssistantState::Listening } else { AssistantState::Idle }));
 }
 
+#[cfg(feature = "perf")]
+pub use prepare::make_for_perf;
+
 pub fn start(audio: Audio) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     REQUESTS.set(Mutex::new(tx)).map_err(|_| anyhow!("agent started twice"))?;
     PLAYER.set(audio.player().clone()).ok();
+    prepare::begin();
     spawn(c"agent", Core::Core0, 4, Stack::Psram(48 * 1024), move || {
         crate::alloc::prefer_psram();
         Agent::new(audio).run(rx);
@@ -213,7 +223,8 @@ pub enum Heard {
     /// On the card (`crate::audio::spool`): its pieces came as `Request::SpeechPiece`, and this
     /// is the rest. `ms` is how long it was, `lost_ms` how much never reached the card, and `ok`
     /// false if writing it failed.
-    Spooled { generation: u32, last: Option<Piece>, ms: u32, lost_ms: u32, ok: bool },
+    /// `speech_end` is the sample the last speech ended at.
+    Spooled { generation: u32, last: Option<Piece>, speech_end: u64, ms: u32, lost_ms: u32, ok: bool },
 }
 
 /// The pieces of a spooled utterance transcribed so far (`None`: failed, tried again at the end).
@@ -221,9 +232,26 @@ pub enum Heard {
 struct Monologue {
     generation: u32,
     pieces: Vec<(Piece, Option<String>)>,
+    /// What came after them, as far as the last pause.
+    early: Option<(Piece, String)>,
 }
 
 impl Monologue {
+    fn new(generation: u32) -> Self {
+        Self { generation, ..Self::default() }
+    }
+
+    /// The text of `last` if it was transcribed during the pause that turned out to be the end:
+    /// nothing was said after it.
+    fn heard_early(&mut self, last: Piece, speech_end: u64) -> Option<String> {
+        let (piece, text) = self.early.take()?;
+        let whole = piece.start == last.start && piece.start + piece.len as u64 >= speech_end;
+        if !whole {
+            log::info!("something was heard after the pause: transcribing all of it");
+        }
+        whole.then_some(text)
+    }
+
     /// The text so far, a failed piece as "[…]".
     fn text(&self) -> String {
         let parts = self.pieces.iter().map(|(_, text)| text.as_deref().map_or("[…]", str::trim)).filter(|t| !t.is_empty());
@@ -270,10 +298,8 @@ struct Agent {
     fetches: u8,
     /// Searches made with `web_search` this turn.
     searches: u8,
-    /// MCP tools offered to the model this turn.
-    offered: Vec<crate::mcp::Offered>,
-    /// The offered tools that got the narration parameter (`voice_core::chat::NARRATION`).
-    narrated: Vec<String>,
+    /// The tools offered to the model this turn.
+    tools: Arc<ToolSet>,
     /// Writing a live program with the user (`live_start`): the authoring guide is in the prompt,
     /// more tool rounds are allowed, and follow-ups aren't capped (still checked). It ends when the
     /// test round is approved or dismissed, or the conversation closes.
@@ -307,8 +333,7 @@ impl Agent {
             last_reply: String::new(),
             fetches: 0,
             searches: 0,
-            offered: Vec::new(),
-            narrated: Vec::new(),
+            tools: Arc::default(),
             authoring: false,
             last_activity: Instant::now(),
             speaking: None,
@@ -351,8 +376,13 @@ impl Agent {
                 Ok(Request::SpeechStarted) => {
                     self.last_activity = Instant::now();
                     self.speaking = Some(Instant::now());
+                    log::info!("hearing speech");
+                    if self.dictation.is_none() {
+                        self.get_ready();
+                    }
                 }
                 Ok(Request::SpeechPiece { generation, piece }) => self.hear_piece(generation, piece),
+                Ok(Request::SpeechPause { generation, pause, piece }) => self.hear_early(generation, pause, piece),
                 // The button was let go with nothing said (Held to Busy dropped it).
                 Ok(Request::SpeechDiscarded) if crate::audio::capture_mode() == Capture::Busy => {
                     self.speaking = None;
@@ -411,7 +441,7 @@ impl Agent {
                     let waited = listen_for();
                     if listening && self.last_activity.elapsed() >= waited {
                         log::info!("no speech for {} s; closing the conversation", waited.as_secs());
-                        self.close_session();
+                        self.rest();
                         self.ui.send(UiEvent::Said {
                             speaker: Speaker::Notice,
                             text: format!(
@@ -528,6 +558,17 @@ impl Agent {
         self.player().play(clips::chime());
         set_capture(Capture::Listening);
         self.ui.send(UiEvent::Assistant(AssistantState::Listening));
+        self.get_ready();
+    }
+
+    /// Does what can be done before the question is known, on threads of their own: connects to
+    /// the model's server, and makes the tools part of the request.
+    fn get_ready(&self) {
+        crate::net::stay_awake(true);
+        let settings = crate::settings::current();
+        let Some(api) = Api::new(&settings) else { return };
+        api.warm();
+        prepare::start(self.authoring);
     }
 
     /// The microphone button (`w7c_ui::Talk`).
@@ -545,6 +586,7 @@ impl Agent {
                 set_capture(Capture::Held);
                 self.ui.send(UiEvent::Assistant(AssistantState::Listening));
                 self.ui.send(UiEvent::Line { speaker: Speaker::Notice, text: "Listening… let go to send".into() });
+                self.get_ready();
             }
             // A tap: listen until a pause, as before; the moment held is dropped.
             Talk::Tapped => {
@@ -558,19 +600,19 @@ impl Agent {
         }
     }
 
-    /// After a reply that asked something (or a hold with nothing said): listen for the answer, or
+    /// After a reply that may be followed up (or a hold with nothing said): listen for more, or
     /// wait for the wake word or button (`assistant.after_answer`; the conversation is remembered
     /// either way).
     fn listen_or_wait(&mut self) {
         match crate::settings::current().assistant.after_answer {
-            AfterAnswer::Listen => {
+            AfterAnswer::Listen | AfterAnswer::Question => {
                 set_capture(Capture::Listening);
                 self.ui.send(UiEvent::Assistant(AssistantState::Listening));
                 self.last_activity = Instant::now();
             }
             AfterAnswer::Wait => {
                 log::info!("waiting for the wake word or button");
-                self.close_session();
+                self.rest();
             }
         }
     }
@@ -595,7 +637,7 @@ impl Agent {
             return; // the utterance was dropped
         }
         if self.monologue.generation != generation {
-            self.monologue = Monologue { generation, pieces: Vec::new() };
+            self.monologue = Monologue::new(generation);
         }
         self.last_activity = Instant::now();
         let settings = crate::settings::current();
@@ -619,6 +661,28 @@ impl Agent {
         }
     }
 
+    /// Transcribes what the speaker has said since the last piece, during a pause.
+    fn hear_early(&mut self, generation: u32, pause: spool::Pause, piece: Piece) {
+        // Dropped, or already talking again (then the next pause has all of it).
+        if self.speaking.is_none() || !pause.lasts() {
+            return;
+        }
+        if self.monologue.generation != generation {
+            self.monologue = Monologue::new(generation);
+        }
+        let started = Instant::now();
+        let Some(api) = Api::new(&crate::settings::current()) else { return };
+        // Given up when the speaker goes on.
+        match api.with_cancel(spool::pause_over).transcribe_file(std::path::Path::new(spool::PATH), piece.start, piece.len) {
+            Ok(text) => {
+                log::info!("heard {} ms of speech during the pause, in {} ms", piece.len as u64 * 1000 / 16_000, started.elapsed().as_millis());
+                self.monologue.early = Some((piece, text));
+            }
+            Err(_) if spool::pause_over() => log::info!("the speaker went on after a pause"),
+            Err(e) => log::warn!("speech to text during the pause: {e:#} (tried again at the end)"),
+        }
+    }
+
     /// What was said, as text: transcribes the utterance, or the rest of it.
     fn hear(&mut self, api: &Api, heard: Heard) -> Hearing {
         let cant_reach = |e: &anyhow::Error| Hearing::Failed {
@@ -634,10 +698,14 @@ impl Agent {
                     Err(e) => cant_reach(&e),
                 }
             }
-            Heard::Spooled { generation, last, ms, lost_ms, ok } => {
-                let mut pieces =
-                    if self.monologue.generation == generation { std::mem::take(&mut self.monologue.pieces) } else { Vec::new() };
-                pieces.extend(last.map(|piece| (piece, None)));
+            Heard::Spooled { generation, last, speech_end, ms, lost_ms, ok } => {
+                let mut heard = std::mem::take(&mut self.monologue);
+                if heard.generation != generation {
+                    heard = Monologue::new(generation);
+                }
+                let last = last.map(|piece| (piece, heard.heard_early(piece, speech_end)));
+                let mut pieces = heard.pieces;
+                pieces.extend(last);
                 // The last piece, and any that failed while the speaker went on (once more; if
                 // speech to text is down, the rest aren't tried).
                 let mut failure = None;
@@ -656,7 +724,7 @@ impl Agent {
                 }
                 spool::clear(generation);
                 let count = pieces.len();
-                let monologue = Monologue { generation, pieces };
+                let monologue = Monologue { generation, pieces, early: None };
                 if monologue.pieces.iter().all(|(_, text)| text.is_none()) {
                     return match failure {
                         Some(e) => cant_reach(&e),
@@ -678,6 +746,9 @@ impl Agent {
     fn close_session(&mut self) {
         self.speaking = None;
         crate::chatlog::end();
+        http::keep_connection(false);
+        prepare::stop();
+        crate::net::stay_awake(false);
         self.session = false;
         self.authoring = false;
         set_capture(Capture::Off);
@@ -685,10 +756,21 @@ impl Agent {
         self.ui.send(UiEvent::Assistant(AssistantState::Idle));
     }
 
+    /// Closes the session until the user calls again. A test round still on screen is still being
+    /// worked on: its guide stays.
+    fn rest(&mut self) {
+        let testing = self.authoring && crate::live::preview_shown().is_some();
+        self.close_session();
+        self.authoring = testing;
+    }
+
     /// Ends the session because the endpoint failed; the error stays on screen.
     fn fail_session(&mut self, message: &str) {
         log::error!("{message}");
         crate::chatlog::end();
+        http::keep_connection(false);
+        prepare::stop();
+        crate::net::stay_awake(false);
         self.session = false;
         set_capture(Capture::Off);
         self.ui.send(UiEvent::Line { speaker: Speaker::Notice, text: message.to_owned() });
@@ -757,13 +839,9 @@ impl Agent {
         } else if outcome.close && !asked {
             log::info!("closing the conversation: {}", if outcome.answered { "end_conversation" } else { "not meant for me" });
             self.close_session();
-        } else if outcome.answered && !asked {
-            // Done, and nothing asked: an open microphone would only hear the room.
+        } else if outcome.answered && !asked && crate::settings::current().assistant.after_answer == AfterAnswer::Question {
             log::info!("answered without a question; waiting for the wake word or button");
-            // A test round still on screen is still being worked on: its guide stays.
-            let testing = self.authoring && crate::live::preview_shown().is_some();
-            self.close_session();
-            self.authoring = testing;
+            self.rest();
         } else if let Some(limit) = follow_ups
             && outcome.answered
             && !self.authoring
@@ -779,6 +857,8 @@ impl Agent {
     fn converse(&mut self, input: Input, follow_up: bool) -> Outcome {
         let settings = crate::settings::current();
         crate::chatlog::begin();
+        http::keep_connection(true);
+        crate::net::stay_awake(true);
         let Some(api) = Api::new(&settings) else {
             return Outcome {
                 error: Some("No chat model is set: choose one under Assistant on the web page.".into()),
@@ -836,6 +916,7 @@ impl Agent {
             user = format!("[On screen: {}] {user}", self.notes.join(" "));
             self.notes.clear();
         }
+        let preparing = Instant::now();
         let mut prompt = system_prompt(&settings, self.view.as_ref(), &self.home);
         if self.authoring {
             prompt.push_str("\n\n");
@@ -844,9 +925,9 @@ impl Agent {
         let system = Message::new(Role::System, prompt);
         self.history.expire(Instant::now());
         let mut exchange = vec![Message::new(Role::User, user)];
-        self.offered = crate::mcp::offered(&cancelled);
-        let mut tool_definitions = tools::definitions(&self.offered, self.authoring);
-        self.narrated = add_narration(&mut tool_definitions);
+        let prompt_ms = preparing.elapsed().as_millis();
+        self.tools = prepare::take(self.authoring, cancelled);
+        log::info!("request prepared in {} ms (instructions {prompt_ms} ms)", preparing.elapsed().as_millis());
         // Rounds that may call tools; one more, without tools, makes the model answer in words.
         let usual_rounds = usize::from(settings.assistant.max_tool_rounds.get());
         let rounds = |authoring: bool| if authoring { usual_rounds.max(AUTHORING_TOOL_ROUNDS) } else { usual_rounds };
@@ -867,10 +948,12 @@ impl Agent {
                 break;
             }
             // The last round offers no tools, so the model has to answer.
-            let tools: &[serde_json::Value] = if round == tool_rounds { &[] } else { &tool_definitions };
+            let toolset = self.tools.clone();
+            let (tools, tools_json): (&[serde_json::Value], &str) =
+                if round == tool_rounds { (&[], "") } else { (&toolset.definitions, &toolset.json) };
             // The history is read in place: a long conversation's is tens of kilobytes.
             let messages = std::iter::once(&system).chain(self.history.messages()).chain(&exchange);
-            let body = build_request(api.model_id(), messages, tools, api.options());
+            let body = build_request_with(api.model_id(), messages, tools_json, api.options());
             let (round_text, calls, markup) = match self.stream_reply(&api, &body) {
                 Ok(result) => result,
                 Err(e) if !cancelled() && self.spoken.is_empty() && exchange.iter().any(|m| m.image.is_some()) => {
@@ -883,7 +966,7 @@ impl Agent {
                             message.content = "The picture couldn't be sent: this model doesn't take pictures.".into();
                         }
                     }
-                    tool_definitions = tools::definitions(&self.offered, self.authoring);
+                    self.tools = prepare::again(&toolset, self.authoring);
                     continue;
                 }
                 Err(e) => {
@@ -938,7 +1021,7 @@ impl Agent {
             let mut narrate_next = round_spoke.is_empty() && !cancelled();
             for call in calls {
                 let (arguments, said) =
-                    if self.narrated.contains(&call.name) { take_narration(&call.arguments) } else { (call.arguments.clone(), None) };
+                    if self.tools.narrated.contains(&call.name) { take_narration(&call.arguments) } else { (call.arguments.clone(), None) };
                 if let Some(words) = said.as_deref().filter(|_| narrate_next && !tools::QUIET.contains(&call.name.as_str())) {
                     narrate_next = false;
                     log::info!("saying: {words:?}");
@@ -973,8 +1056,7 @@ impl Agent {
             answered = true;
             if self.authoring && !preview_offered {
                 // live_start turned authoring on: offer live_preview, and its rounds, this turn.
-                tool_definitions = tools::definitions(&self.offered, true);
-                self.narrated = add_narration(&mut tool_definitions);
+                self.tools = prepare::again(&toolset, true);
                 tool_rounds = rounds(true);
                 preview_offered = true;
             }
@@ -1085,6 +1167,10 @@ impl Agent {
             if stream_error.is_some() || chat.done() {
                 break;
             }
+        }
+        if chat.done() && stream_error.is_none() && !cancelled() {
+            // So the next round goes over the same connection.
+            response.finish(Duration::from_millis(300));
         }
         let calls = chat.take_tool_calls();
         let usage = api.count_usage(chat.usage_or_estimate(body.len()));
@@ -1292,7 +1378,7 @@ fn system_prompt(settings: &Settings, view: Option<&OpenView>, home: &Scene) -> 
     prompt.push_str("\n\n");
     prompt.push_str(NARRATION_GUIDE);
     prompt.push_str("\n\n");
-    prompt.push_str(LISTENING_GUIDE);
+    prompt.push_str(listening_guide(settings.assistant.after_answer));
     if let Some(t) = crate::clock::local_time() {
         prompt.push_str("\n\n");
         prompt.push_str(&time_line(t.year, t.month, t.day, t.weekday, t.hour, t.minute));

@@ -1308,6 +1308,45 @@ pub fn transcript_line(ms: u64, text: &str) -> String {
     format!("[{}] {}", timestamp(ms), text.trim())
 }
 
+/// How a line that stands for untranscribed pieces starts.
+const MISSED: &str = "(couldn't transcribe ";
+
+/// The transcript line for `pieces` pieces, the first at `ms`, that couldn't be transcribed.
+pub fn missed_line(ms: u64, pieces: usize) -> String {
+    let what = if pieces == 1 { "this part)".to_owned() } else { format!("{pieces} parts from here on)") };
+    transcript_line(ms, &format!("{MISSED}{what}"))
+}
+
+/// A transcript with the lines (`transcript_line`) of pieces transcribed later put where they
+/// belong, and one line for the pieces still `missed` (where they start). Filling in the same
+/// lines twice changes nothing.
+pub fn fill_in(transcript: &str, recovered: &[String], missed: &[u64]) -> String {
+    let at = |line: &str| line.split_once(' ').and_then(|(at, _)| parse_at(at));
+    let new: Vec<Option<u64>> = recovered.iter().map(|l| at(l)).collect();
+    let mut lines: Vec<(u64, String)> = Vec::new();
+    let mut last = 0;
+    for line in transcript.lines() {
+        let when = at(line);
+        let stands_for_missed = line.split_once(' ').is_some_and(|(_, text)| text.starts_with(MISSED));
+        if stands_for_missed || (when.is_some() && new.contains(&when)) {
+            continue;
+        }
+        last = when.unwrap_or(last);
+        lines.push((last, line.to_owned()));
+    }
+    lines.extend(recovered.iter().map(|l| (at(l).unwrap_or(last), l.clone())));
+    if let Some(first) = missed.iter().min() {
+        lines.push((*first, missed_line(*first, missed.len())));
+    }
+    lines.sort_by_key(|(at, _)| *at);
+    lines.into_iter().map(|(_, line)| line + "\n").collect()
+}
+
+/// Whether a transcript has anything that was said.
+pub fn has_speech(transcript: &str) -> bool {
+    transcript.lines().any(|l| l.split_once(' ').is_some_and(|(_, text)| !text.starts_with(MISSED)))
+}
+
 /// What one `notes_list` page holds at most, its first and last lines included: under the 4 KB
 /// the assistant reads of a tool's answer, so the line saying how to go on is never cut off.
 pub const LIST_PAGE_MAX: usize = 3584;
@@ -1357,6 +1396,24 @@ pub fn list_page(offset: usize, rows: impl IntoIterator<Item = String>, older: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pieces_transcribed_later_go_where_they_belong() {
+        let transcript = format!(
+            "{}\n{}\n{}\n",
+            transcript_line(5_000, "Hello."),
+            missed_line(20_000, 1),
+            transcript_line(40_000, "Bye."),
+        );
+        let recovered = [transcript_line(20_400, "The launch moves.")];
+        let filled = fill_in(&transcript, &recovered, &[]);
+        assert_eq!(filled, "[00:00:05] Hello.\n[00:00:20] The launch moves.\n[00:00:40] Bye.\n");
+        assert_eq!(fill_in(&filled, &recovered, &[]), filled, "again, after a restart");
+        let partly = fill_in(&transcript, &recovered, &[70_000, 60_000]);
+        assert!(partly.ends_with("[00:01:00] (couldn't transcribe 2 parts from here on)\n"), "{partly}");
+        assert!(has_speech(&partly));
+        assert!(!has_speech(&fill_in("", &[], &[1_000])));
+    }
 
     fn update(answer: Value) -> Update {
         Update::parse(&answer.to_string()).unwrap()

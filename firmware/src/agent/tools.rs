@@ -60,7 +60,7 @@ pub const READ_TOOLS: [&str; 8] =
 
 /// The definitions of [`READ_TOOLS`], as chat requests take them.
 pub fn read_definitions() -> Vec<Value> {
-    let mut tools = definitions(&[], false);
+    let mut tools = definitions(&[], &Basis::current(false));
     tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str).is_some_and(|name| READ_TOOLS.contains(&name)));
     tools
 }
@@ -130,14 +130,45 @@ pub const QUIET: &[&str] = &[
     "view_open", "view_delete",
 ];
 
+/// What the device's own tool definitions depend on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Basis {
+    custom_colors: bool,
+    automatic_placing: bool,
+    search: bool,
+    fetch: bool,
+    pictures: bool,
+    /// Writing a live program with the user.
+    authoring: bool,
+}
+
+impl Basis {
+    pub fn current(authoring: bool) -> Self {
+        let settings = crate::settings::current();
+        Self {
+            custom_colors: settings.display.custom_colors,
+            automatic_placing: settings.assistant.placing() == Placing::Automatic,
+            search: settings.fetch.search,
+            fetch: settings.fetch.enabled,
+            pictures: !super::images_refused(),
+            authoring,
+        }
+    }
+
+    fn placing(&self) -> Placing {
+        if self.automatic_placing { Placing::Automatic } else { Placing::Positions }
+    }
+}
+
 /// The tool definitions sent with every chat request: the device's own, then the approved tools
-/// of MCP servers (`offered`).
-pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Value> {
+/// of MCP servers (`offered`). They depend on nothing else (`prepare` keeps them).
+pub fn definitions(offered: &[crate::mcp::Offered], basis: &Basis) -> Vec<Value> {
     let mut tools = vec![
         function_tool(
             "get_device_status",
-            "The device's time, Wi-Fi, battery, volume, brightness, theme, running timers and any recording. For \
-             questions like \"how much battery is left?\" or \"what's the volume?\".",
+            "The device's Wi-Fi, battery, volume, brightness, theme, running timers and any recording. For \
+             questions like \"how much battery is left?\" or \"what's the volume?\". Not for the time or date: you \
+             already have those, so answer straight away.",
             no_parameters(),
         ),
         function_tool(
@@ -169,8 +200,8 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
         ),
         function_tool(
             "ui_show",
-            &scene::guide::ui_show_description(crate::settings::current().display.custom_colors, crate::settings::current().assistant.placing()),
-            scene::schema(crate::settings::current().display.custom_colors, crate::settings::current().assistant.placing()),
+            &scene::guide::ui_show_description(basis.custom_colors, basis.placing()),
+            scene::schema(basis.custom_colors, basis.placing()),
         ),
         function_tool(
             "ui_layout",
@@ -233,7 +264,7 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
             }),
         ),
     ];
-    if !super::images_refused() {
+    if basis.pictures {
         tools.push(function_tool(
             "screen_look",
             "See the device's screen as it looks now (a picture). Use it when the user says something on screen \
@@ -481,8 +512,7 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
             no_parameters(),
         ),
     ]);
-    let fetch = crate::settings::current().fetch;
-    if fetch.search {
+    if basis.search {
         tools.push(function_tool(
             "web_search",
             "Search the web (DuckDuckGo) for current information: titles, links and snippets of the top results. Use \
@@ -497,7 +527,7 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
             }),
         ));
     }
-    if fetch.enabled {
+    if basis.fetch {
         tools.push(function_tool(
             "web_fetch",
             "Read a web page (http or https): its title, main text, any structured data and its links. Use it \
@@ -510,7 +540,7 @@ pub fn definitions(offered: &[crate::mcp::Offered], authoring: bool) -> Vec<Valu
             }),
         ));
     }
-    tools.extend(live_tools(authoring));
+    tools.extend(live_tools(basis.authoring));
     for o in offered {
         let description = format!("[{}] {}", o.server, o.tool.title.as_deref().unwrap_or(&o.tool.description));
         let description = if o.tool.title.is_some() && !o.tool.description.is_empty() {
@@ -1211,7 +1241,7 @@ impl Agent {
                     Err(e) => ToolResult::error(format!("{e:#}")),
                 }
             }
-            other => match self.offered.iter().find(|o| o.name == other).cloned() {
+            other => match self.tools.offered.iter().find(|o| o.name == other).cloned() {
                 Some(offered) => self.call_connector(&offered, args),
                 None => ToolResult::error(format!("unknown tool {other}")),
             },

@@ -129,6 +129,7 @@ pub fn run(
     }
 
     let timer = slint::Timer::default();
+    let mut irregular_logged = 0;
     timer.start(slint::TimerMode::Repeated, STATS_EVERY, move || {
         let mut s = stats.borrow_mut();
         let frames = s.frames.max(1);
@@ -144,6 +145,11 @@ pub fn run(
             s.copy_time.as_secs_f32() * 1000.0 / frames as f32,
             s.wait_time.as_secs_f32() * 1000.0 / frames as f32,
         );
+        let irregular = crate::board::lcd::irregular_frames();
+        if irregular != irregular_logged {
+            log::warn!("the panel showed {} frames wrong (its data came late), {irregular} since start", irregular.wrapping_sub(irregular_logged));
+            irregular_logged = irregular;
+        }
         let touch_errors = s.touch_errors;
         *s = Stats { touch_errors, ..Stats::default() };
     });

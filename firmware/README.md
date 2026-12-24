@@ -39,9 +39,13 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 | `playback` | 1 | 6 | PSRAM | speaker output |
 | `agent` | 0 | 4 | PSRAM 16 KB | conversation turns, HTTP, tools |
 | `http-pump` | 1 | 4 | PSRAM 8 KB | reads the chat stream as it arrives (see below) |
+| `chat-connect` | 1 | 3 | PSRAM 24 KB | connects to the chat model's server from the wake word on (ends once connected) |
+| `chat-tools` | 1 | 3 | PSRAM 32 KB | after start, makes the tools part of the chat request, which is kept; from the wake word on, asks the MCP servers for theirs and makes it again if something changed (`agent/prepare.rs`; ends once done) |
+| `chat-log` | 1 | 2 | PSRAM 8 KB | writes saved chats to the card, so a turn never waits for it |
 | `timers` | 0 | 3 | PSRAM 4 KB | timer deadlines and alarms |
 | `reminders` | 1 | 3 | PSRAM 6 KB | checks reminders against the local clock every 10 s |
 | `recorder` | 1 | 3 | PSRAM 8 KB | writes a recording to the card (one per session) |
+| `health` | 1 | 2 | PSRAM 24 KB | asks the servers for their models, to warn about ones that don't work |
 | `notes` | 1 | 3 | PSRAM 16 KB | the note taker: transcribes pieces, updates the notes (one per session) |
 | `ask` | 1 | 3 | PSRAM 16 KB | answers questions typed on the web page (started with the first one) |
 | `net` | 0 | 4 | PSRAM 12 KB | Wi-Fi state machine, setup hotspot |
@@ -49,6 +53,10 @@ scenes, display text, captive-portal parsing) and [`../crates/w7c-ui`](../crates
 | `httpd` (HTTPS) | 1 | 4 | PSRAM 12 KB | the web page (while Wi-Fi is up) |
 | `httpd` (HTTP) | 1 | 3 | PSRAM 4 KB | redirects port 80 to HTTPS |
 | `mdns` | any | ESP-IDF's | PSRAM | answers for `w7c-xxxx.local` |
+
+The panel's interrupts, which copy the picture out of PSRAM all the time (about a tenth of a core),
+are on core 1 too: `Lcd::new` creates the panel from a passing thread there. Core 0 is for the
+speech front end.
 
 Other threads reach the UI with `w7c_ui::UiHandle::send(UiEvent)`.
 
@@ -59,6 +67,7 @@ Everything runs in the `espressif/idf-rust:esp32s3_latest` container:
 ```sh
 scripts/build.sh                          # release build
 scripts/build.sh --features scroll-bench  # with the scripted scrolling benchmark
+scripts/build.sh --features perf          # measures processor time and memory after boot
 scripts/flash.sh                          # flash the app (and speech models when they change)
 ```
 
@@ -115,9 +124,10 @@ transcript is longer than that).
   shows.
 - **Conversation line:** the current line of the conversation. Say "Computer" or tap the
   microphone, then talk, or hold the microphone while you talk and let go to send (pauses don't
-  end a held question; it turns red while held). The assistant answers out loud, sentence by sentence. If its reply
-  asked you something it listens for your answer (30 s); otherwise it stops listening until you
-  say "Computer" or use the microphone again (the conversation is remembered). Say "Computer" or
+  end a held question; it turns red while held). The assistant answers out loud, sentence by sentence. It then
+  keeps listening for what you say next (20 s; Settings → Sound → After an answer makes that only
+  when it asked you something, or never); after that, say "Computer" or use the microphone again
+  (the conversation is remembered). Say "Computer" or
   tap the stop button to interrupt; "goodbye" ends the
   conversation. Swipe up for the whole transcript. An answer comes without the wake word, so a
   quick yes/no request (about 0.2 s) first asks the model whether it was meant for the assistant;
@@ -251,7 +261,7 @@ transcript is longer than that).
   `text-to-speech`, sending the same requests as before.
 - **Wake word and button:** `assistant.wake_word` (Settings → Sound, or the web page) turns
   "Computer" off, so only the microphone button starts a question; `assistant.after_answer` set to
-  `wait` stops hands-free follow-ups, so after an answer the microphone stays closed until the wake
+  `question` listens on only after a reply that asks something, and `wait` never, so after an answer the microphone stays closed until the wake
   word or button (the conversation is still remembered for 10 minutes). Both off, the device only
   hears a question while the button is held or after it's tapped. The button: pressed while idle,
   listening starts at once (`Capture::Held`, no chime) and letting go sends it; let go within
@@ -273,7 +283,10 @@ transcript is longer than that).
   (`/sdcard/w7c/utterance.wav`, `src/audio/spool.rs`), so one request can be a monologue of up to
   10 minutes. It is cut at pauses into pieces of 20–30 s, each transcribed while you go on (the
   conversation line shows the end of what's been heard), so only the last piece is left when you
-  stop. A piece that fails is tried again at the end; if some never transcribe, the rest is
+  stop. A pause of 0.4 s might be the end, so what was said since the last piece (up to 12 s) is
+  transcribed during the rest of it: if nothing more is said, the text is there when the pause is
+  over (the log's `heard … during the pause`); if the speaker goes on, it's dropped and the next
+  pause has all of it. A piece that fails is tried again at the end; if some never transcribe, the rest is
   answered and the screen says part couldn't be heard. The file is emptied once the transcript is
   made. Without a card (or after writing to it failed) a request is held in memory, up to 30 s.
   Pieces are read back from a sector boundary into internal RAM (`sdcard::DmaBuffer`), where the
@@ -349,9 +362,15 @@ transcript is longer than that).
   and the newest lines go to the model each time, so long meetings don't grow the prompt.
   Everything is kept on the card as it goes: each transcript line is appended when it's
   transcribed, and `notes.md` is replaced (written beside, then swapped in) at every update. If
-  the server is busy or unreachable, pieces wait in order and are retried (5 tries, backing off);
-  only then is a piece marked "(couldn't transcribe this part)" — its audio is still in
-  `audio.wav` unless audio was turned off. Waiting pieces are only positions, so a slow server
+  the server is busy, unreachable or has no such model, pieces wait in order until it's back, for as
+  long as the session runs (the notes screen says "Not transcribing"). A piece the server itself
+  refuses 5 times, or whatever is left when a session ends with the server still down, is marked
+  as not transcribed; `audio.wav` is then kept even if keeping audio is off, and the closing
+  message says the notes are incomplete. What such a session still needs is kept on the card
+  (`w7c/unfinished-notes.json`, `src/capture/unfinished.rs`): once the models work again and
+  nobody is talking to the device or having notes taken, the missed pieces are transcribed into
+  their place, the notes are written again, and the audio goes if it wasn't meant to be kept.
+  It's tried after a minute, then at doubling waits up to half an hour. Waiting pieces are only positions, so a slow server
   costs no memory.
 - **Questions on the web page (Ask):** type a question on the page and the answer streams in
   there: nothing is spoken and the device carries on (a conversation, a recording, the note
@@ -395,6 +414,13 @@ transcript is longer than that).
   copy times, pixels and lines shifted (copied from the frame before while scrolling), and frame totals (`frames`) to time a scripted scroll. The assistant's
   `screen_look` tool sends the same screenshot to the chat model as a picture (offered unless the
   model refuses pictures).
+- **Models that don't work** (`src/health.rs`, `voice_core::health`): at start, when the settings
+  for them change, and every minute while something is wrong, the device asks each part's server
+  for its models (`GET /models`); every real request also reports how it went. A server that
+  doesn't answer, refuses the key or has no such model puts a warning in the top bar until it
+  works again (a tap opens Settings → Assistant, which says what's wrong and what that breaks);
+  the web page's Status tab and `/api/status` (`problems`) have it too. A model that isn't listed
+  but answers is fine.
 - **Tokens used** (`src/usage.rs`, always on): every answer from a language model adds its
   token counts (the server's `usage`, else the same estimate the saved chats use) to the day's
   total for that model, kept in `/sdcard/w7c/usage.json` for the last 31 days with any. The web
@@ -408,6 +434,13 @@ transcript is longer than that).
   prices, so they're typed in) add the cost, worked out from the current prices when shown.
   Speech-to-text and text-to-speech aren't counted: they aren't billed by the token. Nothing is
   counted before the clock is set.
+- **Where a slow answer's time goes**: a turn logs `speech to text`, `request prepared`, `chat request` (its size, the
+  connection's setup or `on the open connection`, how long sending it took, and when the answer started), `model replied`
+  and `first audio queued`. Chat requests in one conversation share a connection
+  (`agent/http.rs`, `post_kept`), opened at the wake word and closed with the conversation.
+  The Wi-Fi radio stays awake during a conversation (`net::stay_awake`): asleep between beacons,
+  as it otherwise is, it answered pings in 90 ms on average. A connection that takes over a second
+  to open is logged.
 - **Saved chats** (Settings → Debugging → Save chats, off by default; `src/chatlog.rs`): every
   request to the language models and its answer, as JSON lines in `/sdcard/w7c/chats/`. A
   conversation with the assistant gets its own file (`<date>-<time>-conversation.jsonl`: what was
@@ -462,12 +495,25 @@ Carried over from the xiaozhi board code and confirmed here:
   ~37 ms.
 - Scrolling the full-width transcript renders at about 13 fps (295 kpx per frame at ~72 ms); the
   narrower S2 list reached 30 fps. Bubble style and wrapping don't change it; text density does.
-- Under heavy scrolling with every AFE stage on (only while listening), core 0 can be saturated
-  for seconds (the task watchdog reports it; audio keeps running). M2 throttles the UI while
-  listening.
+- What slows the device down is waiting for PSRAM, more than work: code, constants, the picture
+  and most data are there, and both cores and the panel share it. Copying PSRAM on core 1 alone
+  can stop the speech front end on core 0. With the panel's interrupts on core 0, scrolling while
+  listening left its input ring 16% free and kept a thread of the agent's priority from running
+  for 27 s; with them on core 1, 96% and 0.16 s. The cost is a slower scroll while listening
+  (about 7 frames/s, from 12). `--features perf` measures this a minute after boot, and logs it
+  as `perf:` lines (`src/perf.rs`).
+- The panel driver has about half a millisecond to refill each bounce buffer. When it is too late,
+  part of a frame is wrong until the driver starts the next (which it does by itself; with
+  `CONFIG_LCD_RGB_RESTART_IN_VSYNC` it would stop counting refills, so leave that off). The log
+  says so: `the panel showed … frames wrong`. Anything that holds interrupts off that long does it:
+  ESP-IDF's `realloc` copies a growing block with them off (so `alloc.rs` grows blocks of 4 KB and
+  more itself), and `heap_caps_get_largest_free_block` walks every block of the heap (so not on
+  PSRAM while the screen is on, but for a screenshot).
 - Internal RAM: the UI, agent and network tasks allocate from PSRAM (`alloc.rs`). Before that,
-  one card of widgets cost ~14 KB of internal RAM and 100 transcript entries ~28 KB; now about
-  80 KB stays free during conversations, with no change in render speed.
+  one card of widgets cost ~14 KB of internal RAM and 100 transcript entries ~28 KB. The main
+  task does too, and once everything has started, `malloc` keeps only blocks of up to 64 bytes in
+  internal RAM (`SMALLEST_BLOCKS` in `main.rs`; 1 KB before that, so the drivers and the speech
+  front end have theirs there). Together that left 66 KB free once the web page is up, from 23 KB.
 - Code and read-only data execute from PSRAM: the whole firmware image is copied there at boot,
   so of the 16 MiB, what the image doesn't take is the heap (an 11.4 MB image left 5.4 MB). Every
   byte of firmware is a byte of PSRAM. The embedded fonts are most of the read-only data: every

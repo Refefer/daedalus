@@ -32,7 +32,7 @@ use voice_core::chat::{build_request, build_request_once};
 use voice_core::lists::{FromNotes, NewItem};
 use voice_core::notes::{
     ActionItem, FinalNotes, Noted, Notes, Query, Reconciled, Tracking, Update, excerpt, final_messages, list_page,
-    parse_at, part_bytes, reconcile_messages, split_transcript, timestamp, transcript_line,
+    parse_at, part_bytes, reconcile_messages, split_transcript, timestamp, transcript_line, fill_in, has_speech, missed_line,
 };
 use voice_core::reminders::LocalDate;
 use voice_core::settings::{Correction, Corrections};
@@ -41,16 +41,19 @@ use voice_core::web::RecordingId;
 use w7c_ui::{NoteContext, NoteSessionRow, NotesShown, NotesState, SessionPage, Speaker, UiEvent, UiHandle};
 
 use super::{RecordingFile, path};
-use crate::agent::api::Api;
+use crate::agent::api::{Api, HttpStatus};
 
 /// Transcript lines kept in memory (for questions about the conversation).
 const TAIL: usize = 200;
 /// New lines kept for the next update while the server is unreachable.
 const MAX_PENDING: usize = 300;
-/// Pieces waiting to be transcribed (8–30 s each): about half an hour or more.
-const MAX_QUEUED: usize = 120;
-/// Attempts at a piece before it's marked as lost.
+/// Pieces waiting to be transcribed (8–30 s each, a few bytes here: the audio is on the card):
+/// more than the longest session has.
+const MAX_QUEUED: usize = 8192;
+/// Attempts at a piece the server itself refuses before it's marked as lost.
 const MAX_TRIES: u32 = 5;
+/// The longest wait before the next attempt, in `RETRY_AFTER`s.
+const MAX_WAITS: u32 = 4;
 /// Wait before the next attempt, times the failures so far.
 const RETRY_AFTER: Duration = Duration::from_secs(15);
 /// New lines that are enough for a notes update...
@@ -69,6 +72,9 @@ pub struct Live {
     pub notes: Notes,
     pub tail: VecDeque<String>,
     pub lines: usize,
+    /// The last transcription, or update of the notes, failed.
+    not_transcribing: bool,
+    not_writing: bool,
     pub started: Instant,
     /// Corrections for this session only (not remembered in settings).
     pub extra: Corrections,
@@ -487,6 +493,12 @@ fn title_for(own: Option<&str>, notes: &Notes) -> String {
 
 fn live_shown(live: &Live) -> NotesShown {
     let (state, status) = match live.phase {
+        Phase::Taking if live.not_transcribing => {
+            (NotesState::Taking, "Not transcribing · retrying".to_owned())
+        }
+        Phase::Taking if live.not_writing => {
+            (NotesState::Taking, "Notes not updating · retrying".to_owned())
+        }
         Phase::Taking => (
             NotesState::Taking,
             format!(
@@ -509,6 +521,8 @@ pub(super) fn begin(meta: &RecordingMeta) {
         notes: Notes::default(),
         tail: VecDeque::new(),
         lines: 0,
+        not_transcribing: false,
+        not_writing: false,
         started: Instant::now(),
         extra: Corrections::default(),
         phase: Phase::Taking,
@@ -567,13 +581,66 @@ fn save_notes(id: &RecordingId, notes: &Notes, title: &str, started: Option<&str
     }
 }
 
+/// The segment's text as a transcript line, `None` for noise; an error if the server didn't
+/// answer (the piece is tried again).
+pub(super) fn transcribe(id: &RecordingId, segment: &Segment) -> anyhow::Result<Option<String>> {
+    let api = api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
+    let started = Instant::now();
+    let heard = api.transcribe_file(&path(id, RecordingFile::Audio), segment.start, segment.len)?;
+    let text = corrections(id.as_str()).apply(heard.trim()).into_owned();
+    log::info!(
+        "notes: {} s of speech in {} ms: {text:?}",
+        segment.len / super::RATE as usize,
+        started.elapsed().as_millis()
+    );
+    // The cleaned-up form (lower case, no punctuation) only decides what is noise.
+    let plain = normalize_transcript(&text);
+    if plain.is_empty() || is_noise(&plain) {
+        return Ok(None);
+    }
+    Ok(Some(transcript_line(segment.start_ms, &text)))
+}
+
+/// Whether the server answered but won't take this piece (others may do better), rather than
+/// being unreachable, failing or without the model.
+pub(super) fn refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<HttpStatus>().is_some_and(|s| matches!(s.status, 400 | 413 | 415 | 422 | 500))
+}
+
+/// Puts lines transcribed later into a finished session's transcript (`voice_core::notes::fill_in`);
+/// whether it now has anything that was said.
+pub(super) fn fill_transcript(id: &RecordingId, recovered: &[String], missed: &[u64]) -> std::io::Result<bool> {
+    let _transcript = TRANSCRIPT.lock().expect("transcript lock");
+    let file = path(id, RecordingFile::Transcript);
+    // (A crash may have left it half swapped.)
+    let old = match crate::board::sdcard::read_replaced(&file) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let new = fill_in(&old, recovered, missed);
+    if new != old {
+        crate::board::sdcard::write_replacing(&file, new.as_bytes())?;
+    }
+    Ok(has_speech(&new))
+}
+
+/// What a transcript line stands for.
+pub(super) enum Said {
+    Heard,
+    /// Pieces that couldn't be transcribed.
+    Lost(Vec<Segment>),
+}
+
 /// The transcriber: turns the recorder's pieces into transcript lines, and hands them to the
 /// writer.
 pub(super) struct Worker {
     pub meta: RecordingMeta,
     pub segments: Receiver<Segment>,
     /// To the writer; dropped once everything is transcribed.
-    pub lines: Option<Sender<String>>,
+    pub lines: Option<Sender<(String, Said)>>,
+    /// Pieces that couldn't be transcribed.
+    pub lost: usize,
 }
 
 impl Worker {
@@ -610,34 +677,43 @@ impl Worker {
                 for text in typed::take() {
                     let at = with_live(|l| l.started.elapsed().as_millis() as u64).unwrap_or(0);
                     let line = transcript_line(at, &corrections(&self.meta.id).apply(&text));
-                    self.append(&id, &line);
+                    self.append(&id, &line, Said::Heard);
                 }
                 while queue.len() > MAX_QUEUED {
                     let lost = queue.pop_front().expect("not empty");
-                    self.append(&id, &transcript_line(lost.start_ms, "(not transcribed: the server fell too far behind)"));
+                    self.append(&id, &missed_line(lost.start_ms, 1), Said::Lost(vec![lost]));
                 }
             }
             if let Some(segment) = queue.front()
                 && Instant::now() >= retry_at
             {
-                match self.transcribe(&id, segment) {
+                match transcribe(&id, segment) {
                     Ok(line) => {
                         failures = 0;
+                        self.transcribing(true);
                         if let Some(line) = line {
-                            self.append(&id, &line);
+                            self.append(&id, &line, Said::Heard);
                         }
                         queue.pop_front();
                     }
                     Err(e) => {
                         failures += 1;
                         log::warn!("notes {}: transcription failed ({failures}): {e:#}", self.meta.id);
-                        // After the session, don't keep a dead server's queue waiting long.
-                        if failures >= if ended { 2 } else { MAX_TRIES } {
+                        self.transcribing(false);
+                        // The server answers, but not for this piece: the others may do better.
+                        let refused = refused(&e);
+                        if refused && failures >= if ended { 2 } else { MAX_TRIES } {
                             failures = 0;
                             let lost = queue.pop_front().expect("not empty");
-                            self.append(&id, &transcript_line(lost.start_ms, "(couldn't transcribe this part)"));
+                            self.append(&id, &missed_line(lost.start_ms, 1), Said::Lost(vec![lost]));
+                        } else if !refused && ended && failures >= 2 {
+                            // After the session a dead server isn't waited for: the audio is kept,
+                            // and the rest is done once it's back (`super::unfinished`).
+                            let line = missed_line(segment.start_ms, queue.len());
+                            self.append(&id, &line, Said::Lost(queue.drain(..).collect()));
                         } else {
-                            retry_at = Instant::now() + RETRY_AFTER * failures;
+                            // While it lasts, everything waits for the server to come back.
+                            retry_at = Instant::now() + RETRY_AFTER * failures.min(MAX_WAITS);
                         }
                     }
                 }
@@ -647,8 +723,18 @@ impl Worker {
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
-        // Everything is transcribed; without "keep the audio", the file was only for that.
-        if !self.meta.audio
+        // Without "keep the audio", the file was only for transcribing; it's all there is of the
+        // parts that couldn't be.
+        let lost = self.lost;
+        if lost > 0 && !self.meta.audio {
+            log::warn!("notes {}: {lost} parts weren't transcribed; keeping the audio", self.meta.id);
+            if let Some(mut meta) = super::read_meta(&id) {
+                meta.audio = true;
+                if let Err(e) = super::write_meta(&meta) {
+                    log::warn!("notes {}: {e:#}", self.meta.id);
+                }
+            }
+        } else if !self.meta.audio
             && let Err(e) = std::fs::remove_file(path(&id, RecordingFile::Audio))
         {
             log::warn!("notes {}: removing the audio: {e}", self.meta.id);
@@ -660,28 +746,18 @@ impl Worker {
         crate::alloc::release_task(unsafe { esp_idf_svc::sys::xTaskGetCurrentTaskHandle() }.cast());
     }
 
-    /// The segment's text as a transcript line, `None` for noise; an error if the server didn't
-    /// answer (the piece is tried again).
-    fn transcribe(&self, id: &RecordingId, segment: &Segment) -> anyhow::Result<Option<String>> {
-        let api = api().ok_or_else(|| anyhow::anyhow!("no assistant endpoint is set"))?;
-        let started = Instant::now();
-        let heard = api.transcribe_file(&path(id, RecordingFile::Audio), segment.start, segment.len)?;
-        let text = corrections(&self.meta.id).apply(heard.trim()).into_owned();
-        log::info!(
-            "notes: {} s of speech in {} ms: {text:?}",
-            segment.len / super::RATE as usize,
-            started.elapsed().as_millis()
-        );
-        // The cleaned-up form (lower case, no punctuation) only decides what is noise.
-        let plain = normalize_transcript(&text);
-        if plain.is_empty() || is_noise(&plain) {
-            return Ok(None);
+    /// Shows whether transcribing works, when that changes.
+    fn transcribing(&self, works: bool) {
+        if with_live(|l| l.not_transcribing) == Some(works) {
+            change_live(&self.meta.id, |l| l.not_transcribing = !works);
         }
-        Ok(Some(transcript_line(segment.start_ms, &text)))
     }
 
     /// Adds a line to the transcript (on the card and in memory) and hands it to the writer.
-    fn append(&self, id: &RecordingId, line: &str) {
+    fn append(&mut self, id: &RecordingId, line: &str, said: Said) {
+        if let Said::Lost(pieces) = &said {
+            self.lost += pieces.len();
+        }
         let _transcript = TRANSCRIPT.lock().expect("transcript lock");
         let written = OpenOptions::new()
             .create(true)
@@ -699,7 +775,7 @@ impl Worker {
             live.lines += 1;
         }
         if let Some(lines) = &self.lines {
-            lines.send(line.to_owned()).ok();
+            lines.send((line.to_owned(), said)).ok();
         }
     }
 }
@@ -707,11 +783,14 @@ impl Worker {
 /// The writer: keeps the notes up to date as lines come, and writes the final notes at the end.
 pub(super) struct Writer {
     pub meta: RecordingMeta,
-    pub lines: Receiver<String>,
+    pub lines: Receiver<(String, Said)>,
+    /// Whether anything said was transcribed, and the pieces that couldn't be.
+    pub heard: bool,
+    pub lost: Vec<Segment>,
 }
 
 impl Writer {
-    pub fn run(self) {
+    pub fn run(mut self) {
         crate::alloc::prefer_psram();
         let Some(id) = RecordingId::parse(&self.meta.id) else { return };
         let every = Duration::from_secs(u64::from(crate::settings::current().recording.notes_every_s.get()));
@@ -723,12 +802,22 @@ impl Writer {
         let mut last_update: Option<Instant> = None;
         loop {
             let mut ended = false;
-            match self.lines.recv_timeout(Duration::from_secs(1)) {
-                Ok(line) => pending.push(line),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => ended = true,
+            let mut next = match self.lines.recv_timeout(Duration::from_secs(1)) {
+                Ok(line) => Some(line),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    ended = true;
+                    None
+                }
+            };
+            while let Some((line, said)) = next {
+                match said {
+                    Said::Heard => self.heard = true,
+                    Said::Lost(pieces) => self.lost.extend(pieces),
+                }
+                pending.push(line);
+                next = self.lines.try_recv().ok();
             }
-            pending.extend(self.lines.try_iter());
             if ended {
                 break;
             }
@@ -744,7 +833,9 @@ impl Writer {
             if !enough && now.duration_since(since) < every {
                 continue;
             }
-            if self.update(&mut notes, &pending, false) {
+            let updated = self.update(&mut notes, &pending, false);
+            change_live(&self.meta.id, |l| l.not_writing = !updated);
+            if updated {
                 pending.clear();
                 waiting_since = None;
                 save_notes(&id, &notes, &self.title(&notes), self.meta.started.as_deref());
@@ -753,7 +844,6 @@ impl Writer {
                 waiting_since = Some(Instant::now());
             }
             last_update = Some(Instant::now());
-            show_live(&self.meta.id);
         }
         self.finish(&id, notes, &pending);
     }
@@ -806,15 +896,17 @@ impl Writer {
 
     /// The session ended and everything is transcribed: the final notes, from the whole
     /// transcript (or, if that fails, the live notes with the last lines added).
-    fn finish(self, id: &RecordingId, mut notes: Notes, pending: &[String]) {
-        let had_lines = with_live(|l| l.lines > 0).unwrap_or(false);
-        if had_lines {
+    fn finish(mut self, id: &RecordingId, mut notes: Notes, pending: &[String]) {
+        let missed = std::mem::take(&mut self.lost);
+        let (heard, lost) = (self.heard, missed.len());
+        let mut written = true;
+        if heard {
             change_live(&self.meta.id, |l| l.phase = Phase::Writing);
             match final_notes(&self.meta.id, id, self.meta.started.as_deref()) {
                 Ok(written) => notes = written,
                 Err(e) => {
                     log::warn!("notes {}: final notes from the transcript failed ({e:#}); finishing the live notes", self.meta.id);
-                    self.update(&mut notes, pending, true);
+                    written = self.update(&mut notes, pending, true);
                 }
             }
             let title = self.title(&notes);
@@ -836,9 +928,10 @@ impl Writer {
         let mine = LIVE.lock().expect("notes lock").take_if(|l| l.id == self.meta.id).is_some();
         if mine {
             // The notes screen keeps showing them, now final (if it's open).
+            let what = if written && lost == 0 { "Final notes" } else { "Incomplete notes" };
             let status = match &self.meta.started {
-                Some(started) => format!("Final notes · {started}"),
-                None => "Final notes".into(),
+                Some(started) => format!("{what} · {started}"),
+                None => what.into(),
             };
             UiHandle.send(UiEvent::Notes(Box::new(NotesShown {
                 id: self.meta.id.clone(),
@@ -849,7 +942,18 @@ impl Writer {
             })));
         }
         // Its to-dos stay in the notes: the user ticks the ones they want on the To-do list.
-        let line = if had_lines { "The final notes are ready." } else { "Nothing was said, so there are no notes." }.to_owned();
+        let line = match (heard, written, lost) {
+            (false, _, 0) => "Nothing was said, so there are no notes.".to_owned(),
+            (false, ..) => "Speech to text didn't work, so there are no notes yet. The audio is kept, and they'll be written once it works.".into(),
+            (true, true, 0) => "The final notes are ready.".into(),
+            (true, true, n) => format!("The notes are ready, but {n} parts couldn't be transcribed. The audio is kept, and they'll be added once it works."),
+            (true, false, 0) => "The chat model didn't work, so the notes are incomplete. The transcript is saved, and they'll be finished once it works.".into(),
+            (true, false, n) => format!("The notes are incomplete, and {n} parts couldn't be transcribed. The transcript and the audio are saved, and they'll be finished once it works."),
+        };
+        if !written || lost > 0 {
+            super::unfinished::add(&self.meta, missed);
+            UiHandle.send(UiEvent::Wake);
+        }
         UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: line });
         log::info!("notes {}: done (stack left {} B)", self.meta.id, crate::task::stack_left());
         #[cfg(feature = "dev-console")]
@@ -922,7 +1026,6 @@ fn final_notes(session: &str, id: &RecordingId, started: Option<&str>) -> anyhow
 /// good); those on the list follow the notes, and ones the notes no longer have come off it (new
 /// ones wait in the notes to be ticked, as always). If the notes can't be written or the list can't
 /// be changed, the saved notes and the list stay as they were. Says what changed.
-#[cfg(feature = "dev-console")]
 pub fn rewrite(session: &str) -> Result<String, String> {
     if with_live(|l| l.id == session).unwrap_or(false) {
         return Err("these notes are still being taken".into());

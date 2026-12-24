@@ -11,26 +11,92 @@
 //!   one, on the agent's thread, go in the conversation's file: see [`begin`].)
 //!
 //! Each line is `{"at": local time, "event": …, …}`; a request's `body` is exactly what was sent,
-//! so it can be replayed. Every line is appended and closed right away, so a crash keeps what came
-//! before it. The oldest files go once there are more than [`MAX_FILES`] or [`MAX_BYTES`].
+//! so it can be replayed. Lines are written by a thread of their own, so a conversation never
+//! waits for the card; each is appended and closed as it is written, so a crash loses only the last
+//! few. The oldest files go once there are more than [`MAX_FILES`] or [`MAX_BYTES`].
 
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
+use esp_idf_svc::hal::cpu::Core;
 use serde_json::{Map, Value, json};
 
 use crate::board::sdcard;
+use crate::task::{Stack, spawn};
 
 /// The folder on the card.
 const DIR: &str = "chats";
 const MAX_FILES: usize = 200;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Serialises appends, so lines from two threads (a check during a turn) never interleave.
+/// Lines waiting for the card. A request is tens of kilobytes, so not many; past this (a card
+/// that stopped answering) lines are dropped rather than holding up the conversation.
+const WAITING: usize = 16;
+
+/// Held while the folder changes: a line being written, or files being deleted.
 static WRITING: Mutex<()> = Mutex::new(());
+/// To the writer thread.
+static LINES: OnceLock<SyncSender<Line>> = OnceLock::new();
+
+/// A whole line (with its newline) for the end of the file at `path`.
+struct Line {
+    path: PathBuf,
+    text: Vec<u8>,
+}
+
+/// Starts the writer thread. It runs even while chats aren't saved: the setting may change.
+pub fn init() -> Result<()> {
+    if !sdcard::mounted() {
+        return Ok(());
+    }
+    let (tx, rx) = mpsc::sync_channel(WAITING);
+    spawn(c"chat-log", Core::Core1, 2, Stack::Psram(8 * 1024), move || {
+        crate::alloc::prefer_psram();
+        run(&rx);
+    })?;
+    LINES.set(tx).ok();
+    Ok(())
+}
+
+fn run(lines: &Receiver<Line>) {
+    // Looking up every file's size takes seconds with a full folder (FAT searches the folder
+    // from its start for each), so it's done once and kept up to date from then on.
+    let mut files: Option<Vec<(String, u64)>> = enabled().then(|| list().ok()).flatten();
+    for line in lines {
+        let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = append(&mut files, &line) {
+            log::warn!("chat log {}: {e}", line.path.display());
+        }
+    }
+}
+
+/// Appends `line` to its file; before making a new file, makes room for it.
+fn append(files: &mut Option<Vec<(String, u64)>>, line: &Line) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (line.path.parent(), line.path.file_name().and_then(|n| n.to_str())) else {
+        return Ok(());
+    };
+    let files = match files {
+        Some(files) => files,
+        None => files.insert(list().map_err(std::io::Error::other)?),
+    };
+    let at = match files.iter().position(|(n, _)| n == name) {
+        Some(at) => at,
+        None => {
+            std::fs::create_dir_all(dir)?;
+            prune(dir, files);
+            files.push((name.to_owned(), 0));
+            files.len() - 1
+        }
+    };
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&line.path)?;
+    file.write_all(&line.text)?;
+    files[at].1 += line.text.len() as u64;
+    Ok(())
+}
 
 /// A chat file being written; cheap to clone (just its path).
 #[derive(Clone, Debug)]
@@ -75,15 +141,8 @@ impl ChatLog {
         if !enabled() {
             return None;
         }
-        let dir = dir().map_err(|e| log::warn!("chat log: {e:#}")).ok()?;
-        let stamp = stamp(true);
-        let mut path = dir.join(format!("{stamp}-conversation.jsonl"));
-        let mut n = 2;
-        while path.exists() {
-            path = dir.join(format!("{stamp}-conversation-{n}.jsonl"));
-            n += 1;
-        }
-        let log = Self { path };
+        // Named to the second, and one conversation at a time: no other file has this name.
+        let log = Self { path: dir_path().join(format!("{}-conversation.jsonl", stamp(true))) };
         log.write("start", json!({ "firmware": env!("CARGO_PKG_VERSION") }));
         Some(log)
     }
@@ -100,7 +159,7 @@ impl ChatLog {
         Some(Self { path: dir_path().join(format!("{}-{source}.jsonl", stamp(false))) })
     }
 
-    /// Appends `{"at", "event", ...fields}`; `fields` is an object (anything else goes under `data`).
+    /// Queues `{"at", "event", ...fields}`; `fields` is an object (anything else goes under `data`).
     pub fn write(&self, event: &str, fields: Value) {
         let mut line = Map::new();
         line.insert("at".into(), now().into());
@@ -114,45 +173,30 @@ impl ChatLog {
         }
         let mut text = Value::Object(line).to_string();
         text.push('\n');
-        self.append(text.as_bytes());
+        self.queue(text.into_bytes());
     }
 
-    /// Appends a request: `body` is our own JSON, written as it was sent (re-encoded only if it
+    /// Queues a request: `body` is our own JSON, written as it was sent (re-encoded only if it
     /// somehow isn't one line).
     pub fn request(&self, to: &str, body: &str) {
         if body.contains('\n') || serde_json::from_str::<serde::de::IgnoredAny>(body).is_err() {
             let body = serde_json::from_str::<Value>(body).unwrap_or_else(|_| body.into());
             return self.write("request", json!({ "to": to, "body": body }));
         }
-        // Written in parts, so the body (tens of kilobytes) isn't copied into the line.
         let head = json!({ "at": now(), "event": "request", "to": to }).to_string();
-        self.append_parts(&[&head.as_bytes()[..head.len() - 1], b",\"body\":", body.as_bytes(), b"}\n"]);
+        let mut text = Vec::with_capacity(head.len() + body.len() + 16);
+        text.extend_from_slice(&head.as_bytes()[..head.len() - 1]);
+        text.extend_from_slice(b",\"body\":");
+        text.extend_from_slice(body.as_bytes());
+        text.extend_from_slice(b"}\n");
+        self.queue(text);
     }
 
-    fn append(&self, bytes: &[u8]) {
-        self.append_parts(&[bytes]);
-    }
-
-    /// Appends `parts` as one line, under the lock so no other line lands between them.
-    fn append_parts(&self, parts: &[&[u8]]) {
-        let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-        // A new file: make room for it first.
-        if !self.path.exists()
-            && let Some(dir) = self.path.parent()
-        {
-            if let Err(e) = std::fs::create_dir_all(dir) {
-                log::warn!("chat log {}: {e}", dir.display());
-                return;
-            }
-            prune(dir);
-        }
-        let result = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| parts.iter().try_for_each(|part| f.write_all(part)));
-        if let Err(e) = result {
-            log::warn!("chat log {}: {e}", self.path.display());
+    /// Hands a line to the writer thread; never waits.
+    fn queue(&self, text: Vec<u8>) {
+        let Some(lines) = LINES.get() else { return };
+        if lines.try_send(Line { path: self.path.clone(), text }).is_err() {
+            log::warn!("chat log: the card is behind; a line was dropped");
         }
     }
 }
@@ -214,9 +258,10 @@ pub fn delete(name: Option<&str>) -> Result<usize> {
     Ok(names.len())
 }
 
-/// Removes the oldest files beyond the limits (keeping room for the one about to be made).
-fn prune(dir: &Path) {
-    let Ok(mut files) = list() else { return };
+/// Removes the oldest of `files` beyond the limits (keeping room for the one about to be made).
+/// One already deleted from the web page only leaves the list.
+fn prune(dir: &Path, files: &mut Vec<(String, u64)>) {
+    files.sort();
     let mut total: u64 = files.iter().map(|(_, len)| len).sum();
     let mut removed = 0;
     while !files.is_empty() && (files.len() >= MAX_FILES || total > MAX_BYTES) {

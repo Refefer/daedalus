@@ -8,6 +8,7 @@
 //! crash or power cut loses at most that much.
 
 pub mod notes;
+pub mod unfinished;
 
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use voice_core::capture::{
     PageFrom, RecordingMeta, Segment, Segmenter, SegmenterConfig, SessionKind, clean_title, newest_first, page, wav_header,
 };
+use voice_core::health::Part;
 use voice_core::settings::WakeWhileRecording;
 use voice_core::web::RecordingId;
 use w7c_ui::{CaptureKind, CaptureStatus, Speaker, UiEvent, UiHandle};
@@ -247,9 +249,9 @@ pub fn start(kind: SessionKind, title: Option<&str>, keep_audio: bool) -> Result
         let (tx, rx) = mpsc::sync_channel(NOTES_QUEUE);
         let (lines_tx, lines_rx) = mpsc::channel();
         notes::begin(&meta);
-        let writer = notes::Writer { meta: meta.clone(), lines: lines_rx };
+        let writer = notes::Writer { meta: meta.clone(), lines: lines_rx, heard: false, lost: Vec::new() };
         spawn(c"notes-write", Core::Core1, 3, Stack::Psram(24 * 1024), move || writer.run())?;
-        let worker = notes::Worker { meta: meta.clone(), segments: rx, lines: Some(lines_tx) };
+        let worker = notes::Worker { meta: meta.clone(), segments: rx, lines: Some(lines_tx), lost: 0 };
         spawn(c"notes", Core::Core1, 3, Stack::Psram(16 * 1024), move || worker.run())?;
         Some((Segmenter::new(SegmenterConfig::default(), RATE), tx))
     } else {
@@ -267,6 +269,20 @@ pub fn start(kind: SessionKind, title: Option<&str>, keep_audio: bool) -> Result
     drop(running);
     UiHandle.send(UiEvent::Capture(Some(CaptureStatus { kind: ui_kind(kind), elapsed_s: 0 })));
     log::info!("{} {} started", describe_kind(kind), meta.id);
+    if kind == SessionKind::Notes {
+        // Said now, while something can be done about it.
+        let broken = |part| crate::health::problem(part).is_some();
+        let trouble = if broken(Part::SpeechToText) {
+            Some("Recording, but speech to text isn't working: there may be no notes until it's fixed.")
+        } else if broken(Part::Chat) {
+            Some("Recording and transcribing, but the chat model isn't working: there may be no notes until it's fixed.")
+        } else {
+            None
+        };
+        if let Some(text) = trouble {
+            UiHandle.send(UiEvent::Said { speaker: Speaker::Notice, text: text.into() });
+        }
+    }
     Ok(meta)
 }
 

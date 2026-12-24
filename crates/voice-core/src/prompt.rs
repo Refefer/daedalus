@@ -1,5 +1,7 @@
 //! The assistant's default instructions and the per-turn time line.
 
+use crate::settings::AfterAnswer;
+
 /// Used when no system prompt is configured.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a voice assistant on a small device with a 7-inch touch screen and a \
 speaker. Your replies are spoken aloud: answer in natural spoken English, usually one to three sentences, with no \
@@ -11,9 +13,23 @@ web_fetch reads a page. If you don't know something, say so briefly. When the us
 or is done, call end_conversation.";
 
 /// Added to every system prompt: when the device listens after a reply.
-pub const LISTENING_GUIDE: &str = "The microphone stays open after your reply only when the reply ends with a question. \
-End with one when you need an answer or a choice from the user; otherwise don't (no \"anything else?\"), and the \
-device waits for the user to call you again.";
+pub fn listening_guide(after: AfterAnswer) -> &'static str {
+    match after {
+        AfterAnswer::Listen => {
+            "The microphone stays open for a while after your reply, so the user can go on talking without calling you \
+             again. Ask a question only when you need an answer or a choice (no \"anything else?\")."
+        }
+        AfterAnswer::Question => {
+            "The microphone stays open after your reply only when the reply ends with a question. End with one when you \
+             need an answer or a choice from the user; otherwise don't (no \"anything else?\"), and the device waits for \
+             the user to call you again."
+        }
+        AfterAnswer::Wait => {
+            "The microphone closes after your reply: the user has to call you again to say more, even to answer a \
+             question. Ask one only when you can't go on without the answer."
+        }
+    }
+}
 
 pub(crate) const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 pub(crate) const MONTHS: [&str; 12] = [

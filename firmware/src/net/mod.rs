@@ -308,3 +308,14 @@ fn stay_connected(
         }
     }
 }
+
+/// Keeps the radio awake during a conversation. Otherwise it sleeps between the access point's
+/// beacons (ESP-IDF's default), which made every round trip up to a tenth of a second longer, and
+/// an answer takes a dozen or more.
+pub fn stay_awake(on: bool) {
+    let mode = if on { sys::wifi_ps_type_t_WIFI_PS_NONE } else { sys::wifi_ps_type_t_WIFI_PS_MIN_MODEM };
+    // SAFETY: plain driver call; without Wi-Fi it only returns an error.
+    if let Err(e) = sys::esp!(unsafe { sys::esp_wifi_set_ps(mode) }) {
+        log::warn!("Wi-Fi power saving: {e}");
+    }
+}

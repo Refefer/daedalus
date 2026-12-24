@@ -2,7 +2,11 @@
 //! framebuffers in PSRAM. Frames are rendered into a free buffer and handed to the driver without
 //! waiting; the driver switches to the newest one at the end of the frame it is scanning.
 //!
-//! When is a buffer free again? The driver's bounce-buffer interrupt (core 0) reads which buffer
+//! The driver's interrupts copy the picture from PSRAM into its bounce buffers, 30 MB a second:
+//! about a tenth of a core, on the core that creates the panel. That is core 1 ([`Lcd::new`]):
+//! on core 0 they took the time the speech front end needs.
+//!
+//! When is a buffer free again? The driver's bounce-buffer interrupt reads which buffer
 //! to show next when it wraps at the end of a frame, and calls `on_frame_buf_complete` right
 //! after. A wrap that read the index just before our present can call back just after it, so the
 //! replaced buffer is only known to be unused after a wrap callback well after the present: the
@@ -12,9 +16,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys::{self, esp};
 
 use super::{LCD_HEIGHT, LCD_WIDTH};
+use crate::task::{Stack, spawn};
 
 const PCLK_HZ: u32 = 16_000_000;
 const PIN_VSYNC: i32 = 3;
@@ -36,6 +42,18 @@ pub const REFRESH_PERIOD: Duration = Duration::from_micros(25_625);
 /// Low 32 bits of `esp_timer_get_time()` at the latest end-of-frame wrap.
 static LAST_WRAP_US: AtomicU32 = AtomicU32::new(0);
 
+/// Frames that didn't end when they should have, since start: the interrupt that refills the
+/// driver's bounce buffers came too late (it has about half a millisecond), so part of the
+/// picture was wrong until the driver restarted the transfer at the next frame.
+static IRREGULAR: AtomicU32 = AtomicU32::new(0);
+/// How far off a frame's end may be: more than interrupts are ever delayed.
+const IRREGULAR_US: u32 = 3_000;
+
+/// Frames shown wrong since start (see [`IRREGULAR`]).
+pub fn irregular_frames() -> u32 {
+    IRREGULAR.load(Ordering::Relaxed)
+}
+
 fn now_us() -> u32 {
     // SAFETY: plain timer read; usable from ISRs.
     unsafe { sys::esp_timer_get_time() as u32 }
@@ -46,7 +64,12 @@ unsafe extern "C" fn on_frame_buf_complete(
     _data: *const sys::esp_lcd_rgb_panel_event_data_t,
     _ctx: *mut core::ffi::c_void,
 ) -> bool {
-    LAST_WRAP_US.store(now_us(), Ordering::Release);
+    let (last, now) = (LAST_WRAP_US.load(Ordering::Relaxed), now_us());
+    if last != 0 && now.wrapping_sub(last).abs_diff(REFRESH_PERIOD.as_micros() as u32) > IRREGULAR_US {
+        // Only this interrupt writes it.
+        IRREGULAR.store(IRREGULAR.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+    }
+    LAST_WRAP_US.store(now, Ordering::Release);
     false
 }
 
@@ -79,7 +102,22 @@ pub struct Lcd {
 unsafe impl Send for Lcd {}
 
 impl Lcd {
+    /// Creates the panel, from a passing thread on core 1: the driver's interrupts stay on the core
+    /// that creates it.
     pub fn new() -> Result<Self> {
+        let (created, lcd) = std::sync::mpsc::channel();
+        // The measuring build compares both cores (`perf.rs`).
+        #[cfg(feature = "perf")]
+        let core = if crate::perf::restarted() { Core::Core0 } else { Core::Core1 };
+        #[cfg(not(feature = "perf"))]
+        let core = Core::Core1;
+        spawn(c"panel", core, 5, Stack::Internal(6 * 1024), move || {
+            created.send(Self::create()).ok();
+        })?;
+        lcd.recv().context("the panel thread stopped")?
+    }
+
+    fn create() -> Result<Self> {
         let mut config: sys::esp_lcd_rgb_panel_config_t = Default::default();
         config.clk_src = sys::soc_periph_lcd_clk_src_t_LCD_CLK_SRC_DEFAULT;
         config.timings.pclk_hz = PCLK_HZ;

@@ -221,7 +221,7 @@ pub fn catalog(name: &str, refresh: bool, cancel: Cancel<'_>) -> Result<Vec<Tool
 }
 
 /// A tool the model may call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Offered {
     /// `<server>__<tool>`.
     pub name: String,
